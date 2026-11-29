@@ -1772,7 +1772,7 @@ BT_PARAM_DEFAULTS = {
     # 仓位 75%→95% 减少现金拖累, 偏差 4%→15% 减少噪声交易, 关闭年度换股避免追高;
     # 后续 95%→90%: 对照回测 85/90/95% 补仓放弃 0/1/76 次, 90% 为收益与现金垫折中
     "erc_metric": "momentum", "erc_top_n": 2, "erc_weight_pct": 90,
-    "erc_dev_pct": 15, "erc_dev_basis": "dynamic",
+    "erc_dev_pct": 15, "erc_dev_basis": "center",
     "erc_rank_freq": "off", "erc_rebal_period": "1y",
     "erc_min_amount": 0.01, "erc_min_history": 250,
     # 现金安全垫保护: 余额低于「倍数 × 单次偏差调仓所需资金」时, 卖出调仓额外加卖
@@ -1800,7 +1800,7 @@ def _bt_settings_snapshot() -> dict:
 # 迁移版本号: 一次性迁移守卫。
 # 旧实现每次会话都按「值 == 旧默认值」改写, 用户手动选成旧默认值(如 MA30回看=8、
 # 持仓数=2)会被静默改回, 表现为「改了设置没用」——必须只迁移一次。
-_BT_MIG_VER = "v19"
+_BT_MIG_VER = "v20"
 
 
 def _load_bt_settings():
@@ -1849,6 +1849,11 @@ def _load_bt_settings():
             # v14: 仅迁移旧默认流动性门槛; 早期跨境 ETF 成交额远低于 0.5 亿
             if saved.get("etf_min_amount", 0.01) == 0.5:
                 saved["etf_min_amount"] = 0.01
+        # 2026-11-29 基准回退迁移: v18 曾把 erc_dev_basis 默认设为 dynamic, 但小阈值
+        # 配置下网格会被钝化(用户参数 375.18% → 359.66%), 已回退默认; 被动存下的
+        # dynamic 一并改回 center, 用户后续手动选择不再被覆盖(迁移只跑一次)
+        if saved.get("erc_dev_basis") == "dynamic":
+            saved["erc_dev_basis"] = "center"
         # 2026-11-28 参数包迁移: 「ETF调仓策略」旧默认 (3只/75%/4%/每年换股)
         # 升级为 (2只/95%/15%/不换股); 只迁移仍等于旧默认的值, 用户自定义值不动
         if saved.get("erc_top_n") == 3:
@@ -2177,7 +2182,10 @@ def _cost_str() -> str:
             f"|limit:{int(lr['enforce'])}{int(lr['strict_open'])}{int(lr['use_st'])}")
 
 
-BACKTEST_LOGIC_VERSION = 18  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
+BACKTEST_LOGIC_VERSION = 19  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
+# v19: 偏差基准默认回退为 center。v18 的 dynamic 在小阈值配置下会把偏离按总资产
+#      稀释(5% 阈值≈价格涨 31% 才触发), 实测用户参数 375.18% → 359.66%;
+#      仅 top_n=2/15%/年再平衡的大阈值配置下 dynamic 更优。default_params 同步回退。
 # v18: 「ETF调仓策略」偏差基准默认改为 dynamic(当日总资产×仓位/持仓数, 跟随净值),
 #      替代会持续削仓的固定市值中枢; 同时修复 _rank_swap 沿用旧 center_mv 导致
 #      换股后仓位衰减; 验收清单的偏差校验改为按实际阈值匹配(原先硬编码 4% 已失效)
@@ -2273,8 +2281,9 @@ def _bt_params(strategy_key, initial, hold, top, lu_pct, start_d, end_d) -> dict
             "top_n": int(ss.get("erc_top_n", 2)),
             "weight_fraction": float(ss.get("erc_weight_pct", 90)) / 100.0,
             "deviation_threshold": float(ss.get("erc_dev_pct", 15)) / 100.0,
-            # 偏差基准: dynamic = 当日总资产×仓位/持仓数(跟随净值, 默认); center = 固定中枢
-            "deviation_basis": str(ss.get("erc_dev_basis", "dynamic")),
+            # 偏差基准: center = 固定市值中枢(默认); dynamic = 当日总资产×仓位/持仓数
+            # (不削仓, 但会把偏离按总资产稀释, 小阈值下网格近乎失效, 仅大阈值更优)
+            "deviation_basis": str(ss.get("erc_dev_basis", "center")),
             "rank_metric": str(ss.get("erc_metric", "momentum")),
             "rank_check_freq": str(ss.get("erc_rank_freq", "off")),
             "rebalance_period": str(ss.get("erc_rebal_period", "1y")),
@@ -4404,7 +4413,7 @@ elif page == "backtest":
         _summary_parts.append(f"排序:{_mlabel}")
         _summary_parts.append(f"仓位{int(st.session_state.get('erc_weight_pct', 90))}%")
         _summary_parts.append(f"±{int(st.session_state.get('erc_dev_pct', 15))}%调仓")
-        if st.session_state.get("erc_dev_basis", "dynamic") == "dynamic":
+        if st.session_state.get("erc_dev_basis", "center") == "dynamic":
             _summary_parts.append("偏差基准:跟随净值")
         _rk_lbl = {"1y": "每年换股", "6m": "每半年换股", "3m": "每季换股",
                    "1m": "每月换股", "off": "不换股",
@@ -4701,13 +4710,15 @@ elif page == "backtest":
                                                "周期按实际持有时间计算")
                 _bs = st.columns([1.4, 2.6])
                 _bs[0].selectbox(
-                    "偏差基准", options=["dynamic", "center"],
-                    format_func=lambda v: {"dynamic": "跟随总资产（推荐）",
-                                           "center": "固定市值中枢（旧口径）"}[v],
-                    key=_draft("erc_dev_basis", "dynamic"),
-                    help="dynamic: 基准 = 当日总资产 × 仓位 / 持仓数, 随净值抬升, "
-                         "单边上涨只卖超出目标权重的部分, 现金垫不会被抽干; "
-                         "center: 固定在建仓市值, 上涨时会被反复削仓。")
+                    "偏差基准", options=["center", "dynamic"],
+                    format_func=lambda v: {"center": "固定市值中枢（默认）",
+                                           "dynamic": "跟随总资产（仅大阈值）"}[v],
+                    key=_draft("erc_dev_basis", "center"),
+                    help="center: 基准固定在建仓/换股/再平衡时的市值, 卖出金额 = 市值 - "
+                         "中枢, 网格振幅大; 不换股也不再平衡时仓位会被削薄。"
+                         "dynamic: 基准 = 当日总资产 × 仓位 / 持仓数, 不削仓, 但偏离被"
+                         "总资产稀释(90%仓位/2只时 15% 阈值要涨约 30%), 小阈值(5%)下"
+                         "基本不触发。实测: 大阈值 dynamic 高 35.9pp, 小阈值低 15.5pp。")
                 _bs[1].caption("本策略不设趋势止损（用户确认口径），仅靠偏差调仓 + 定期换股 + 定期再平衡控制风险。")
                 _g = st.columns([1.2, 1, 1, 1.6])
                 _g[0].checkbox("现金安全垫保护", key=_draft("erc_cash_guard", True),

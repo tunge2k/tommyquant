@@ -472,7 +472,12 @@ class CashGuardTest(unittest.TestCase):
 
 
 class DynamicBasisTest(unittest.TestCase):
-    """偏差基准口径 (2026-11-29): dynamic 跟随总资产 / center 固定在建仓市值"""
+    """偏差基准口径 (2026-11-29): 默认 center 固定中枢 / dynamic 跟随总资产
+
+    两者阈值语义不同: center 的偏离 = 市值 / 固定中枢 - 1; dynamic 的偏离被总资产
+    分母稀释(90%仓位/1只时偏离上限仅 11.1%), 小阈值下几乎不触发。2026-11-29 曾把
+    dynamic 设为默认, 实测用户参数(5%/80%/单只)从 375.18% 降到 359.66%, 已回退。
+    """
 
     def setUp(self):
         self._p_name = mock.patch.object(er, "_etf_name_map", return_value=NAMES)
@@ -487,8 +492,26 @@ class DynamicBasisTest(unittest.TestCase):
         self._p_prem.stop()
         self._p_val.stop()
 
-    def test_default_basis_is_dynamic(self):
-        self.assertEqual(er.default_params()["deviation_basis"], "dynamic")
+    def test_default_basis_is_center(self):
+        self.assertEqual(er.default_params()["deviation_basis"], "center")
+
+    def test_small_threshold_dynamic_is_dulled(self):
+        """80% 仓位 / 5% 阈值下: center 触发, dynamic 因偏离被总资产稀释而不触发"""
+        dates = pd.bdate_range("2019-01-01", periods=400)
+        up = np.ones(400)
+        up[150:] *= 1.20          # 一次 20% 上涨; 90% 仓位下 dynamic 偏离仅 3.45%
+        feat = build_feat(dates, {"sh513100": up}, amounts={"sh513100": 5e8})
+        base_p = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
+                      top_n=1, weight_fraction=0.80, deviation_threshold=0.05,
+                      min_history=40, cash_guard_enabled=False,
+                      rank_check_freq="off", rebalance_period="off")
+        n = {}
+        for basis in ("center", "dynamic"):
+            r = er.run_etf_rebalance(feat, dict(base_p, deviation_basis=basis))
+            n[basis] = r["meta"]["deviation_trades"]
+        self.assertGreaterEqual(n["center"], 1, f"center 应触发: {n}")
+        self.assertEqual(n["dynamic"], 0,
+                         f"dynamic 在小阈值场景应钝化(这正是默认回退的原因): {n}")
 
     def test_dynamic_basis_follows_total_assets(self):
         """暴涨后调仓, 基准 = 当日总资产 × 仓位 / 持仓数 (而非建仓时的固定市值)"""

@@ -9,13 +9,17 @@
   3. 偏差调仓: 非周期、逐日检查。单标的持仓市值相对「基准市值」的偏离
      > `deviation_threshold`(默认 0.15) 时，调回基准市值。基准由
      `deviation_basis` 决定:
-       - "dynamic"(默认, 2026-11-29 起): 基准 = 当日总资产 × weight_fraction /
-         实际持仓数，逐日跟随账户净值。单边上涨时只卖「超出当前目标权重」的
-         部分，基准随净值抬升，仓位不会被反复削薄，补仓资金也因基准同步下移
-         而始终可得。
-       - "center"(旧口径): 基准 = 最近一次建仓/换股/定期再平衡确定的目标市值
-         (建仓时 100 万 × 90% / 2 = 45 万)，只在定期再平衡时重置。单边上涨中
-         每涨过一个阈值就卖回固定 45 万，平均仓位被持续削低、现金垫最终归零。
+       - "center"(默认): 基准 = 最近一次建仓/换股/定期再平衡确定的目标市值
+         (建仓时 100 万 × 90% / 2 = 45 万)。卖出金额 = 市值 - 固定中枢，单边
+         上涨时卖出量大、网格振幅大；代价是若不换股也不定期再平衡，仓位会被
+         持续削薄(实测 10 年期末仅 30%)，必须靠定期再平衡回补。
+       - "dynamic"(可选, 2026-11-29 加入): 基准 = 当日总资产 × weight_fraction
+         / 实际持仓数，不会削薄仓位。但**阈值语义随之改变**——偏离变成「权重
+         偏离」，被总资产分母稀释: 90% 仓位 / 2 只时价格要涨约 30% 才偏离 15%。
+         实测: 大阈值配置(top_n=2 / 15% / 年再平衡) 比 center 高 35.9pp；
+         小阈值配置(top_n=1 / 5% / 季度再平衡) 反而低 15.5pp
+         (375.18% → 359.66%)，因为 5% 网格被钝化成约 31% 的价格阈值。
+         故默认保持 center，dynamic 只适合大阈值场景。
      注意: 偏离按「市值/基准-1」计算，不是权重百分点——90% 仓位下价格涨 15%
      权重只变动约 1.3 个百分点，若按权重偏离判定会长期空转。
      这是「低买高卖」触发: 涨过阈值卖出超出部分、跌破阈值用现金补足。
@@ -170,9 +174,10 @@ def default_params() -> dict:
         "top_n": 2,
         "weight_fraction": 0.90,
         "deviation_threshold": 0.15,
-        # 偏差基准: "dynamic" = 当日总资产 × 仓位 / 持仓数 (跟随净值, 默认);
-        # "center" = 建仓时固定的市值中枢 (旧口径, 单边上涨会把仓位越削越薄)
-        "deviation_basis": "dynamic",
+        # 偏差基准: "center" = 建仓/换股/再平衡时确定的固定市值中枢 (默认);
+        # "dynamic" = 当日总资产 × 仓位 / 持仓数 (不削仓, 但会把偏离按总资产
+        #             稀释, 小阈值下网格近乎失效, 仅大阈值配置更优)
+        "deviation_basis": "center",
         "rank_metric": DEFAULT_METRIC,
         "rank_check_freq": "off",
         "rebalance_period": "1y",
@@ -458,10 +463,10 @@ class _RebalanceEngine:
         self.top_n = max(int(params["top_n"]), 1)
         self.weight_fraction = float(params["weight_fraction"])
         self.dev_threshold = float(params["deviation_threshold"])
-        # 偏差基准口径: dynamic(跟随总资产, 默认) / center(固定市值中枢, 旧行为)
-        self.dev_basis = str(params.get("deviation_basis") or "dynamic").strip().lower()
+        # 偏差基准口径: center(固定市值中枢, 默认) / dynamic(跟随总资产)
+        self.dev_basis = str(params.get("deviation_basis") or "center").strip().lower()
         if self.dev_basis not in ("center", "dynamic"):
-            self.dev_basis = "dynamic"
+            self.dev_basis = "center"
         self.min_amount = float(params["min_amount"])
         self.min_history = int(params["min_history"])
         self.rank_period = _parse_period(params["rank_check_freq"])
@@ -778,13 +783,10 @@ class _RebalanceEngine:
         for code in list(self.positions):
             if code not in picks:
                 self._sell(code, self.positions[code]["qty"], d, reason)
-        # 再买入新目标标的到「当日基准市值」。旧实现固定沿用建仓时的 center_mv,
+        # 再买入新目标标的到「当日目标市值」。旧实现固定沿用建仓时的 center_mv,
         # 总资产增长后每换一次股就少买一截, 仓位被反复削薄(实测期末仅 37.8%)
         tv = self._total_value(d)
-        if self.dev_basis == "center" and self.center_mv > 0:
-            per = self.center_mv
-        else:
-            per = tv * self.weight_fraction / max(len(picks), 1)
+        per = tv * self.weight_fraction / max(len(picks), 1)
         self.center_mv = per
         for code in picks:
             if code not in self.positions:
@@ -842,13 +844,12 @@ class _RebalanceEngine:
           - 定期再平衡: 周期触发、按「占总资产比例」判定，用于把仓位拉回目标比例。
         关键口径: 偏离 = 当前持仓市值 / 基准市值 - 1 (相对市值, 非权重百分点)。
         基准由 deviation_basis 决定:
-          - dynamic(默认): 基准 = 当日总资产 × weight_fraction / 实际持仓数,
-            逐日刷新并回写 center_mv, 换股与现金保护沿用同一口径;
-          - center(旧口径): 基准 = 建仓/换股/再平衡时确定的固定市值中枢, 不随净值变动。
-        例(dynamic): 总资产从 100 万涨到 115 万, 2 只持仓 → 基准从 45 万升到 51.75 万,
-        只有市值超过 51.75 万 × 1.15 才卖出超出部分; 不会像固定 45 万那样把仓位逐步卖空。
-        这样单边上涨/下跌行情也能持续触发, 不会像「权重偏离」那样因 90% 仓位下
-        价格涨 15% 权重只变动约 1 个百分点而长期空转。
+          - center(默认): 基准 = 建仓/换股/再平衡时确定的固定市值中枢, 不随净值
+            变动。卖出金额 = 市值 - 固定中枢, 单边上涨时卖出量大, 网格振幅大。
+          - dynamic(可选): 基准 = 当日总资产 × weight_fraction / 实际持仓数。
+            不削薄仓位, 但偏离被「总资产」分母稀释: 90% 仓位 / 2 只时价格
+            涨 15% 只产生约 1.3% 的偏离, 需涨约 30% 才到 15% 阈值。因此小阈值
+            (5%) 配置下网格近乎失效, 只有大阈值(15%) 才有意义。
         """
         if self.dev_basis == "dynamic":
             tv = self._total_value(d)
