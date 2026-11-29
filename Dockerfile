@@ -22,6 +22,7 @@ COPY streamlit_app.py .
 COPY backtest_engine.py .
 COPY etf_rebalance.py .
 COPY etf_grid.py .
+COPY paper_trading.py .
 COPY fast_backtest.py .
 COPY price_limits.py .
 COPY robust_backtest.py .
