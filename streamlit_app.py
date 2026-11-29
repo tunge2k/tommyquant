@@ -1804,7 +1804,7 @@ def _bt_settings_snapshot() -> dict:
 # 迁移版本号: 一次性迁移守卫。
 # 旧实现每次会话都按「值 == 旧默认值」改写, 用户手动选成旧默认值(如 MA30回看=8、
 # 持仓数=2)会被静默改回, 表现为「改了设置没用」——必须只迁移一次。
-_BT_MIG_VER = "v20"
+_BT_MIG_VER = "v21"
 
 
 def _load_bt_settings():
@@ -1856,6 +1856,10 @@ def _load_bt_settings():
         # 2026-11-29 基准回退迁移: v18 曾把 erc_dev_basis 默认设为 dynamic, 但小阈值
         # 配置下网格会被钝化(用户参数 375.18% → 359.66%), 已回退默认; 被动存下的
         # dynamic 一并改回 center, 用户后续手动选择不再被覆盖(迁移只跑一次)
+        # 2026-11-29: 「ETF网格策略」首次注册, eg_* 必须从默认值起步;
+        # 旧版本反推曾把调仓策略参数写成 eg_*(1只/80%底仓/N0=1), 一次性清掉
+        for _egk in [k for k in saved if k.startswith("eg_")]:
+            saved.pop(_egk)
         if saved.get("erc_dev_basis") == "dynamic":
             saved["erc_dev_basis"] = "center"
         # 2026-11-28 参数包迁移: 「ETF调仓策略」旧默认 (3只/75%/4%/每年换股)
@@ -1951,21 +1955,8 @@ def _settings_from_params(strategy_key: str, p: dict) -> dict:
             out["erc_guard_mult"] = float(p["cash_guard_mult"])
         if p.get("cash_guard_max_extra") is not None:
             out["erc_guard_max_extra"] = int(round(float(p["cash_guard_max_extra"]) * 100))
-    elif strategy_key == "ETF网格策略":
-        if p.get("top_n") is not None:
-            out["eg_top_n"] = int(p["top_n"])
-        if p.get("base_weight") is not None:
-            out["eg_base_weight_pct"] = int(round(float(p["base_weight"]) * 100))
-        if p.get("grid_size") is not None:
-            out["eg_grid_pct"] = int(round(float(p["grid_size"]) * 100))
-        if p.get("safety_k") is not None:
-            out["eg_safety_k"] = float(p["safety_k"])
-        if p.get("n0") is not None:
-            out["eg_n0"] = int(p["n0"])
-        if p.get("min_amount") is not None:
-            out["eg_min_amount"] = p["min_amount"]
-        if p.get("min_history") is not None:
-            out["eg_min_history"] = int(p["min_history"])
+    # 「ETF网格策略」不做参数反推: 它没有历史最优记录, 且反推会把调仓策略的
+    # 参数(如 1只/80%底仓)误写成网格默认值, 2026-11-29 已确认排除
     return out
 
 
