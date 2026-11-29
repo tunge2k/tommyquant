@@ -63,11 +63,6 @@ def _in_trading_hours(now: datetime | None = None) -> bool:
     return (9 * 60 + 30 <= hm <= 11 * 60 + 30) or (13 * 60 <= hm <= 15 * 60)
 
 
-def _after_close(now: datetime | None = None) -> bool:
-    now = now or datetime.now()
-    return now.hour * 60 + now.minute >= 15 * 60 + 5
-
-
 def _longest_run(directions: list[str], target: str) -> int:
     longest = current = 0
     for d in directions:
@@ -676,42 +671,52 @@ def _tick_factor(conn, acc, latest_date, ts) -> bool:
     return True
 
 
-def tick_account(aid: int, intraday: bool | None = None,
-                 force: bool = False) -> dict:
-    """推进单个账户一次, 返回本次成交条数
+def session_gate(strategy: str) -> str:
+    """返回当前不允许成交的原因; 空串表示可以推进
 
-    intraday: True=用实时价 (盘中); False=用最新收盘价; None=按当前时间自动判断
-    force: 忽略「选股类策略仅收盘后推进」的时点限制 (手动点「立即推进」)
+    盘中策略只在真实交易时段成交 (非交易时段行情是上一交易日收盘价,
+    成交等于按历史价格造假单); 选股类策略只在当日日线已生成后按收盘价成交。
     """
+    latest_date = _latest_bar_date()
+    if not latest_date:
+        return "无日线数据"
+    if strategy in INTRADAY_STRATEGIES:
+        if not _in_trading_hours():
+            return "非交易时段（交易时段 9:30-11:30 / 13:00-15:00）"
+        return ""
+    if latest_date != _today():
+        return "当日日线尚未生成，等待收盘数据"
+    return ""
+
+
+def tick_account(aid: int) -> dict:
+    """推进单个账户一次, 返回 {"trades": 新增成交数, "reason": 未成交原因}"""
     with _LOCK:
         acc = get_account(aid)
         if not acc or acc.get("status") != "active":
-            return {"trades": 0}
-        if intraday is None:
-            intraday = _in_trading_hours()
+            return {"trades": 0, "reason": "账户未运行"}
         strategy = acc["strategy"]
-        if strategy not in INTRADAY_STRATEGIES:
-            intraday = False
+        block = session_gate(strategy)
+        if block:
+            return {"trades": 0, "reason": block}
         latest_date = _latest_bar_date()
-        if not latest_date:
-            return {"trades": 0}
+        if strategy not in INTRADAY_STRATEGIES and acc.get("last_daily_date") == _today():
+            return {"trades": 0, "reason": "今日已按日线推进"}
 
         before = conn_count(aid)
         conn = data_store.get_conn()
         try:
             if strategy == STRATEGY_GRID:
-                _tick_grid(conn, acc, _now(), intraday=intraday)
+                _tick_grid(conn, acc, _now(), intraday=True)
             elif strategy == STRATEGY_REBALANCE:
-                _tick_rebalance(conn, acc, _now(), intraday=intraday)
+                _tick_rebalance(conn, acc, _now(), intraday=True)
             else:
-                if not force and not _after_close():
-                    return {"trades": 0}
-                if not force and acc.get("last_daily_date") == _today():
-                    return {"trades": 0}
                 if _tick_factor(conn, acc, latest_date, _now()):
                     conn.execute(
                         "UPDATE paper_account SET last_daily_date=? WHERE id=?",
                         (_today(), aid))
+                else:
+                    return {"trades": 0, "reason": "因子/日线未就绪，稍后自动重试"}
             conn.execute("UPDATE paper_account SET last_tick=? WHERE id=?",
                          (_now(), aid))
             conn.commit()
@@ -720,7 +725,7 @@ def tick_account(aid: int, intraday: bool | None = None,
             raise
         finally:
             conn.close()
-        return {"trades": conn_count(aid) - before}
+        return {"trades": conn_count(aid) - before, "reason": ""}
 
 
 def conn_count(aid: int, conn=None) -> int:
@@ -736,14 +741,12 @@ def conn_count(aid: int, conn=None) -> int:
             conn.close()
 
 
-def tick_all(intraday: bool | None = None) -> dict:
-    """推进全部 active 账户 (后台线程每 60 秒调用一次)"""
-    if intraday is None:
-        intraday = _in_trading_hours()
+def tick_all() -> dict:
+    """推进全部 active 账户 (后台线程每 60 秒调用一次, 时段由 session_gate 把关)"""
     total = 0
     for acc in list_accounts(status="active"):
         try:
-            total += tick_account(acc["id"], intraday=intraday)["trades"]
+            total += tick_account(acc["id"])["trades"]
         except Exception:
             continue
     return {"trades": total}

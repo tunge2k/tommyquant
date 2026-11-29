@@ -71,11 +71,12 @@ class PaperTradingTest(unittest.TestCase):
     def _run_grid(self, prices: dict, fee=None):
         aid = pt.create_account("网格", "ETF网格策略", 1_000_000, GRID_PARAMS,
                                 fee=fee or ZERO_FEE)
-        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map", side_effect=lambda codes,
                                   intraday=False: {c: prices[c] for c in codes
                                                    if c in prices}):
-            pt.tick_account(aid, intraday=True, force=True)
+            pt.tick_account(aid)
         return aid
 
     def test_grid_entry_then_sell_at_grid(self):
@@ -87,10 +88,11 @@ class PaperTradingTest(unittest.TestCase):
         self.assertAlmostEqual(float(pt.get_account(aid)["cash"]), 500000.0, places=2)
 
         # 涨 5% 触发网格卖出
-        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map",
                                   side_effect=lambda codes, intraday=False: {"sh513100": 1.05}):
-            pt.tick_account(aid, intraday=True, force=True)
+            pt.tick_account(aid)
         trades = pt.get_trades(aid)
         sells = [t for t in trades if t["side"] == "sell"]
         self.assertEqual(len(sells), 1)
@@ -100,10 +102,11 @@ class PaperTradingTest(unittest.TestCase):
 
     def test_grid_buy_after_drop_and_cash_never_negative(self):
         aid = self._run_grid({"sh513100": 1.0})
-        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map",
                                   side_effect=lambda codes, intraday=False: {"sh513100": 0.90}):
-            pt.tick_account(aid, intraday=True, force=True)
+            pt.tick_account(aid)
         buys = [t for t in pt.get_trades(aid) if t["side"] == "buy"]
         self.assertEqual(len(buys), 2)               # 建仓 + 跌 10% 补仓
         self.assertGreaterEqual(float(pt.get_account(aid)["cash"]), 0.0)
@@ -124,39 +127,56 @@ class PaperTradingTest(unittest.TestCase):
         params = {"top_n": 1, "weight_fraction": 0.9, "deviation_threshold": 0.05,
                   "min_amount": 0.0, "min_history": 1}
         aid = pt.create_account("调仓", "ETF调仓策略", 1_000_000, params, fee=ZERO_FEE)
-        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map",
                                   side_effect=lambda codes, intraday=False: {"sh513100": 1.0}):
-            pt.tick_account(aid, intraday=True, force=True)
+            pt.tick_account(aid)
         self.assertEqual(pt.get_positions(aid)[0]["qty"], 900000)
 
         # 价格翻倍以上才会让 90% 仓位的偏离度超过 5% (现金占比封顶)
-        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map",
                                   side_effect=lambda codes, intraday=False: {"sh513100": 2.5}):
-            pt.tick_account(aid, intraday=True, force=True)
+            pt.tick_account(aid)
         sells = [t for t in pt.get_trades(aid) if t["side"] == "sell"]
         self.assertTrue(sells)
         self.assertEqual(sells[0]["reason"], "调仓卖出")
 
-    # ---------- 选股类策略 ----------
-    def test_factor_strategy_skips_intraday(self):
-        aid = pt.create_account("ETF", "ETF策略", 100000,
-                                {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
-        with mock.patch.object(pt, "_in_trading_hours", return_value=True):
-            r = pt.tick_account(aid, intraday=True)
+    # ---------- 交易时点闸门 ----------
+    def test_grid_blocked_outside_trading_hours(self):
+        """非交易时段不得按上一交易日收盘价造假成交"""
+        aid = self._run_grid({"sh513100": 1.0})
+        n0 = len(pt.get_trades(aid))
+        with mock.patch.object(pt, "_in_trading_hours", return_value=False), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False: {"sh513100": 1.20}):
+            r = pt.tick_account(aid)
         self.assertEqual(r["trades"], 0)
-        self.assertEqual(pt.get_trades(aid), [])
+        self.assertIn("非交易时段", r["reason"])
+        self.assertEqual(len(pt.get_trades(aid)), n0)
 
-    def test_factor_waits_for_today_bar(self):
+    def test_factor_blocked_without_today_bar(self):
         aid = pt.create_account("ETF", "ETF策略", 100000,
                                 {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
-        with mock.patch.object(pt.data_store, "load_feat_cached", return_value={}), \
-                mock.patch.object(pt, "_after_close", return_value=True), \
-                mock.patch.object(pt, "_today", return_value="2026-11-28"):
-            r = pt.tick_account(aid, intraday=False, force=True)
+        with mock.patch.object(pt, "_today", return_value="2026-11-30"):
+            r = pt.tick_account(aid)
         self.assertEqual(r["trades"], 0)
+        self.assertIn("日线", r["reason"])
+        self.assertEqual(pt.get_trades(aid), [])
         # 日线未就绪时不写 last_daily_date, 以便调度器稍后重试
+        self.assertIsNone(pt.get_account(aid)["last_daily_date"])
+
+    def test_factor_feat_not_ready_keeps_retry_flag(self):
+        aid = pt.create_account("ETF", "ETF策略", 100000,
+                                {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
+        with mock.patch.object(pt, "_latest_bar_date", return_value="2026-11-29"), \
+                mock.patch.object(pt, "_today", return_value="2026-11-29"), \
+                mock.patch.object(pt.data_store, "load_feat_cached", return_value={}):
+            r = pt.tick_account(aid)
+        self.assertEqual(r["trades"], 0)
         self.assertIsNone(pt.get_account(aid)["last_daily_date"])
 
 

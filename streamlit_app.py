@@ -5479,14 +5479,18 @@ elif page == "portfolio":
             _aid = pt.create_account(_p_name, _p_strategy, _p_cap, _params)
             if _p_strategy in ("ETF网格策略", "ETF调仓策略"):
                 try:
-                    pt.tick_account(_aid, force=True)   # 立即建仓, 让用户看到初始持仓
+                    _r0 = pt.tick_account(_aid)     # 仅交易时段会真正建仓
                 except Exception:
-                    pass
+                    _r0 = {"trades": 0, "reason": "等待下一次自动推进"}
+                if _r0.get("trades"):
+                    st.success(f"✅ 已创建「{_p_name}」并建仓 {_r0['trades']} 笔")
+                else:
+                    st.warning(f"✅ 已创建「{_p_name}」：{_r0.get('reason', '')}，"
+                               "到交易时段后自动建仓")
             else:
                 # 选股类策略首次选品要加载全市场因子, 放后台, 不阻塞页面
-                threading.Thread(target=lambda: pt.tick_account(_aid, force=True),
-                                 daemon=True).start()
-            st.success(f"✅ 已创建「{_p_name}」，按 {_p_strategy} 自动运行")
+                threading.Thread(target=lambda: pt.tick_account(_aid), daemon=True).start()
+                st.success(f"✅ 已创建「{_p_name}」，当日日线生成后自动按信号建仓")
             st.rerun()
 
     if not _accounts:
@@ -5525,8 +5529,11 @@ elif page == "portfolio":
         _b1, _b2, _b3, _b4 = st.columns([1, 1, 1, 1])
         if _b1.button("🔁 立即推进", key=f"paper_tick_{_aid}", use_container_width=True):
             try:
-                _r = pt.tick_account(_aid, force=True)
-                st.success(f"已推进，新增成交 {_r['trades']} 笔")
+                _r = pt.tick_account(_aid)
+                if _r.get("trades"):
+                    st.success(f"已推进，新增成交 {_r['trades']} 笔")
+                else:
+                    st.warning(_r.get("reason") or "本次无成交")
             except Exception as _e:
                 st.error(f"推进失败: {_e}")
             st.rerun()
