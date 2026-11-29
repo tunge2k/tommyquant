@@ -33,6 +33,7 @@ class PaperTradingTest(unittest.TestCase):
         pt._BARS_CACHE.update(ts=0.0, data={})
         self._patches = [
             mock.patch.object(pt, "_latest_bar_date", return_value="2026-11-27"),
+            mock.patch.object(pt, "_is_holiday", return_value=False),
         ]
         for p in self._patches:
             p.start()

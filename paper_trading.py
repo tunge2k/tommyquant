@@ -671,12 +671,27 @@ def _tick_factor(conn, acc, latest_date, ts) -> bool:
     return True
 
 
+def _is_holiday() -> bool:
+    """工作日但非交易日 (节假日)。日历未覆盖到当天时不做判断, 避免误杀"""
+    today = _today()
+    try:
+        import data_manager
+        cal = data_manager.trading_days()
+    except Exception:
+        return False
+    if not cal or max(cal) < today:
+        return False
+    return today not in cal
+
+
 def session_gate(strategy: str) -> str:
     """返回当前不允许成交的原因; 空串表示可以推进
 
     盘中策略只在真实交易时段成交 (非交易时段行情是上一交易日收盘价,
     成交等于按历史价格造假单); 选股类策略只在当日日线已生成后按收盘价成交。
     """
+    if _is_holiday():
+        return "非交易日（节假日休市）"
     latest_date = _latest_bar_date()
     if not latest_date:
         return "无日线数据"
