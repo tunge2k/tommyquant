@@ -3,10 +3,10 @@
 产品口径（2026-11-29）:
   1. 每个账户独立记录资金 / 持仓 / 成交流水, 初始资金由用户创建时指定;
   2. 费率在建仓时从「参数设置 · 交易成本」快照继承 (fee_json), 之后不再随设置变化;
-  3. 交易规则跟随所选策略:
-     - ETF网格策略 / ETF调仓策略: 纯价格触发, 交易时段用实时价逐笔判断;
-     - ETF策略 / 市值策略: 信号依赖全市场因子, 只在收盘后按最近一个已完成日线
-       信号的收盘价成交 (盘中只刷新市值, 不产生新成交);
+  3. 交易规则跟随所选策略, 四类策略都只在连续竞价时段用实时价成交:
+     - ETF网格策略 / ETF调仓策略: 纯价格触发, 逐笔判断;
+     - ETF策略 / 市值策略: 选品信号取最近一个已完成日线 (盘中即昨日收盘),
+       成交用当前实时价, 决策不含当日未完成 K 线, 无事后偏差;
   4. 每笔成交写入 paper_trade, 卖出同时记录已实现盈亏 (扣费后)。
 
 不追求与回测逐笔一致: 回测用 T+1 开盘撮合, 模拟交易用「当时可见价格」直接撮合,
@@ -600,10 +600,11 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
 
 
 def _tick_factor(conn, acc, latest_date, ts) -> bool:
-    """ETF策略 / 市值策略: 用最近一个已完成日线的选股结果等权调仓
+    """ETF策略 / 市值策略: 用最近一个已完成日线的选股结果, 按当前实时价调仓
 
-    盘中不产生成交 (信号依赖全市场因子); 趋势止损沿用策略自身的周线 MA30 口径。
-    返回是否已按当日日线推进 (日线尚未补齐时返回 False, 由调度器稍后重试)。
+    盘中成交, 信号只用已收盘的 K 线 (盘中即昨日), 不会出现「用当日收盘价
+    决策又在当日收盘价成交」的事后交易; 趋势止损沿用策略自身的周线 MA30 口径。
+    返回是否已推进 (因子/日线未就绪返回 False, 由调度器稍后重试)。
     """
     aid = acc["id"]
     p = acc["params"]
@@ -614,7 +615,7 @@ def _tick_factor(conn, acc, latest_date, ts) -> bool:
     latest = max((df["date"].iloc[-1] for df in feat.values() if len(df)),
                  default=None)
     if latest is None or str(latest)[:10] != str(latest_date)[:10]:
-        return False    # 日线还没更新到今天, 用昨收信号没有意义
+        return False    # 因子缓存与日线库不同步, 等后台重算后再推进
     snap = {code: df.iloc[-1].to_dict() for code, df in feat.items()
             if len(df) and df["date"].iloc[-1] == latest}
     if not snap:
@@ -632,7 +633,7 @@ def _tick_factor(conn, acc, latest_date, ts) -> bool:
     top_n = max(int(p.get("top_n", 1)), 1)
     weight = float(p.get("weight_fraction", 0.75))
     prices = _price_map([r["code"] for r in get_positions(aid, conn)] + ranked[:top_n],
-                        intraday=False)
+                        intraday=True)
 
     # 趋势止损: 周K MA30 走弱 (ETF策略) → 整仓退出
     if p.get("ma30_exit") and p.get("pool_type") == "etf":
@@ -691,20 +692,16 @@ def _is_holiday() -> bool:
 def session_gate(strategy: str) -> str:
     """返回当前不允许成交的原因; 空串表示可以推进
 
-    盘中策略只在真实交易时段成交 (非交易时段行情是上一交易日收盘价,
-    成交等于按历史价格造假单); 选股类策略只在当日日线已生成后按收盘价成交。
+    四类策略统一在连续竞价时段用实时价成交: 选股类策略的选品信号取
+    「最近一个已完成日线」(盘中即昨日收盘), 成交价取当前实时价, 决策与成交
+    都只用当时已可见的信息, 不会用当日尚未产生的收盘价做事后成交。
     """
     if _is_holiday():
         return "非交易日（节假日休市）"
-    latest_date = _latest_bar_date()
-    if not latest_date:
+    if not _latest_bar_date():
         return "无日线数据"
-    if strategy in INTRADAY_STRATEGIES:
-        if not _in_trading_hours():
-            return "非交易时段（连续竞价 9:30-11:30 / 13:00-14:57，集合竞价不成交）"
-        return ""
-    if latest_date != _today():
-        return "当日日线尚未生成，等待收盘数据"
+    if not _in_trading_hours():
+        return "非交易时段（连续竞价 9:30-11:30 / 13:00-14:57，集合竞价不成交）"
     return ""
 
 
@@ -719,8 +716,9 @@ def tick_account(aid: int) -> dict:
         if block:
             return {"trades": 0, "reason": block}
         latest_date = _latest_bar_date()
+        # 选股类策略每日最多推进一次, 避免盘中反复调仓
         if strategy not in INTRADAY_STRATEGIES and acc.get("last_daily_date") == _today():
-            return {"trades": 0, "reason": "今日已按日线推进"}
+            return {"trades": 0, "reason": "今日已推进"}
 
         before = conn_count(aid)
         conn = data_store.get_conn()

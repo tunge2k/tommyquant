@@ -92,8 +92,8 @@ _start_feat_watcher()
 
 
 # 模拟交易调度: 每 60 秒推进一次所有运行中的账户。
-# 网格/调仓在交易时段用实时价判断; ETF策略/市值策略只在收盘后按日线信号推进
-# (内部自行判断时点与当日是否已推进, 循环本身不区分时段)。
+# 四类策略都在连续竞价时段用实时价成交; 选股类策略的信号取最近一个已完成日线,
+# 时点/去重由 paper_trading.session_gate 与 last_daily_date 把关。
 def _paper_watch_loop():
     import paper_trading
     while True:
@@ -5470,7 +5470,8 @@ elif page == "portfolio":
         if _p_strategy in ("ETF网格策略", "ETF调仓策略"):
             st.caption("⏱️ 该策略只由价格触发：交易时段按实时价逐笔判断买卖。")
         else:
-            st.caption("🕒 该策略信号依赖全市场因子：收盘后按当日日线信号的收盘价成交，盘中只刷新市值。")
+            st.caption("⏱️ 交易时段按实时价成交；选品信号取最近一个已完成日线（盘中即昨日收盘），"
+                       "不会用当日尚未产生的收盘价决策。")
         if st.button("🚀 创建模拟账户", type="primary", use_container_width=True):
             _params = _bt_params(_p_strategy, _p_cap, hold_days, top_n, limit_up_pct,
                                  backtest_start, backtest_end)
@@ -5490,7 +5491,7 @@ elif page == "portfolio":
             else:
                 # 选股类策略首次选品要加载全市场因子, 放后台, 不阻塞页面
                 threading.Thread(target=lambda: pt.tick_account(_aid), daemon=True).start()
-                st.success(f"✅ 已创建「{_p_name}」，当日日线生成后自动按信号建仓")
+                st.success(f"✅ 已创建「{_p_name}」，正在后台按最近日线信号建仓")
             st.rerun()
 
     if not _accounts:

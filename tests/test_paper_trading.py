@@ -175,25 +175,23 @@ class PaperTradingTest(unittest.TestCase):
         self.assertIn("非交易时段", r["reason"])
         self.assertEqual(len(pt.get_trades(aid)), n0)
 
-    def test_factor_blocked_without_today_bar(self):
+    def test_factor_blocked_outside_session(self):
         aid = pt.create_account("ETF", "ETF策略", 100000,
                                 {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
-        with mock.patch.object(pt, "_today", return_value="2026-11-30"):
+        with mock.patch.object(pt, "_in_trading_hours", return_value=False):
             r = pt.tick_account(aid)
         self.assertEqual(r["trades"], 0)
-        self.assertIn("日线", r["reason"])
+        self.assertIn("非交易时段", r["reason"])
         self.assertEqual(pt.get_trades(aid), [])
-        # 日线未就绪时不写 last_daily_date, 以便调度器稍后重试
-        self.assertIsNone(pt.get_account(aid)["last_daily_date"])
 
     def test_factor_feat_not_ready_keeps_retry_flag(self):
         aid = pt.create_account("ETF", "ETF策略", 100000,
                                 {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
-        with mock.patch.object(pt, "_latest_bar_date", return_value="2026-11-29"), \
-                mock.patch.object(pt, "_today", return_value="2026-11-29"), \
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
                 mock.patch.object(pt.data_store, "load_feat_cached", return_value={}):
             r = pt.tick_account(aid)
         self.assertEqual(r["trades"], 0)
+        # 因子未就绪时不写 last_daily_date, 以便调度器稍后重试
         self.assertIsNone(pt.get_account(aid)["last_daily_date"])
 
 
