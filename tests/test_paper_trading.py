@@ -145,6 +145,22 @@ class PaperTradingTest(unittest.TestCase):
         self.assertTrue(sells)
         self.assertEqual(sells[0]["reason"], "调仓卖出")
 
+    # ---------- 连续竞价时段 ----------
+    def test_trading_hours_exclude_call_auction(self):
+        from datetime import datetime
+
+        def at(h, m, day=30):
+            return datetime(2026, 11, day, h, m)
+
+        self.assertFalse(pt._in_trading_hours(at(9, 20)))    # 开盘集合竞价
+        self.assertFalse(pt._in_trading_hours(at(9, 25)))
+        self.assertTrue(pt._in_trading_hours(at(9, 30)))
+        self.assertTrue(pt._in_trading_hours(at(14, 56)))
+        self.assertFalse(pt._in_trading_hours(at(14, 58)))   # 收盘集合竞价
+        self.assertFalse(pt._in_trading_hours(at(15, 0)))
+        self.assertFalse(pt._in_trading_hours(at(12, 0)))    # 午休
+        self.assertFalse(pt._in_trading_hours(at(10, 0, day=28)))  # 周六
+
     # ---------- 交易时点闸门 ----------
     def test_grid_blocked_outside_trading_hours(self):
         """非交易时段不得按上一交易日收盘价造假成交"""

@@ -55,12 +55,16 @@ def _today() -> str:
 
 
 def _in_trading_hours(now: datetime | None = None) -> bool:
-    """工作日 9:30-11:30 / 13:00-15:00 (节假日由「无实时行情」自然兜底)"""
+    """连续竞价时段 9:30-11:30 / 13:00-14:57
+
+    排除开盘集合竞价 (9:15-9:25) 与收盘集合竞价 (14:57-15:00):
+    这段时间行情价只是参考/虚拟成交价, 不能当成可成交价。
+    """
     now = now or datetime.now()
     if now.weekday() >= 5:
         return False
     hm = now.hour * 60 + now.minute
-    return (9 * 60 + 30 <= hm <= 11 * 60 + 30) or (13 * 60 <= hm <= 15 * 60)
+    return (9 * 60 + 30 <= hm <= 11 * 60 + 30) or (13 * 60 <= hm <= 14 * 60 + 57)
 
 
 def _longest_run(directions: list[str], target: str) -> int:
@@ -697,7 +701,7 @@ def session_gate(strategy: str) -> str:
         return "无日线数据"
     if strategy in INTRADAY_STRATEGIES:
         if not _in_trading_hours():
-            return "非交易时段（交易时段 9:30-11:30 / 13:00-15:00）"
+            return "非交易时段（连续竞价 9:30-11:30 / 13:00-14:57，集合竞价不成交）"
         return ""
     if latest_date != _today():
         return "当日日线尚未生成，等待收盘数据"
