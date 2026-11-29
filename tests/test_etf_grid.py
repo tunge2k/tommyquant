@@ -138,6 +138,18 @@ class GridTest(unittest.TestCase):
         self.assertEqual((state["ref_price"], state["mb"], state["last_dir"]),
                          (1.0, 1, "BUY"))
 
+    def test_rebuild_after_liquidation_uses_cash_ratio(self):
+        p3 = 1.04 * 1.04
+        r, _ = self.run_grid({"sh513100": [1.0, 1.04, p3, p3 * 0.96]},
+                             initial_capital=1000, n0=1, safety_k=1.1)
+        self.assertEqual([t["reason"] for t in r["trades"]],
+                         ["底仓建仓", "网格卖出", "网格卖出", "底仓建仓"])
+        self.assertEqual([t["quantity"] for t in r["trades"]], [500, 455, 45, 400])
+        self.assertAlmostEqual(r["trades"][-1]["trigger_change"], -0.04, places=6)
+        state = r["meta"]["final_grid_state"]["sh513100"]
+        self.assertEqual((state["mb"], state["ms"], state["last_dir"]), (1, 0, "BUY"))
+        self.assertAlmostEqual(state["ref_price"], round(p3 * 0.96, 4))
+
     def test_non_positive_denominator_skips(self):
         # 正常历史中 nb>=mb，k>1 时分母恒正；直接构造异常状态验证防御分支。
         engine = object.__new__(er._GridEngine)
@@ -145,6 +157,9 @@ class GridTest(unittest.TestCase):
             "last_dir": "BUY", "mb": 4, "ms": 0, "ref_price": 1.0}}
         engine.limits = {"sh513100": (1, 1)}
         engine.n0, engine.k, engine.cash = 1, 1.1, 1000.0
+        engine.positions = {"sh513100": {"qty": 100, "cost": 1.0,
+                                         "entry_date": pd.Timestamp("2020-01-02"),
+                                         "entry_fee": 0.0}}
         engine.denominator_skips = 0
         engine._grid_buy("sh513100", pd.Timestamp("2020-01-02"), 0.9, -0.1)
         self.assertEqual(engine.denominator_skips, 1)

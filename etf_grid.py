@@ -391,7 +391,32 @@ class _GridEngine:
         if fp is not None:
             state.update(ref_price=fp, ms=ms, last_dir="SELL")
 
+    def _entry_buy(self, code: str, d, price: float, change: float) -> None:
+        """仓位归零后的重新建仓: 用可用现金×底仓比例买入并重置网格状态。
+
+        建仓与调仓分开: 建仓只看余额比例, 不套用 nb/ns 分母公式。
+        """
+        state = self.states[code]
+        nb, ns = self.limits.get(code, (self.n0, self.n0))
+        amount = self.cash * self.base_weight
+        planned = int(amount / price // 100) * 100 if amount > 0 else 0
+        if planned < 100:
+            self.cash_short_skips += 1
+            return
+        audit = self._audit(change, state["ref_price"], nb, ns,
+                            state["mb"], state["ms"], 0.0, planned)
+        fp = self._buy(code, planned, d, "底仓建仓", audit)
+        if fp is None:
+            self.cash_short_skips += 1
+            return
+        state.update(ref_price=fp, mb=1, ms=0, last_dir="BUY")
+        self.limits[code] = (self.n0, self.n0)
+
     def _grid_buy(self, code: str, d, price: float, change: float) -> None:
+        pos = self.positions.get(code)
+        if pos is None or pos["qty"] <= 0:
+            self._entry_buy(code, d, price, change)   # 空仓先建仓, 在建仓与调仓分界
+            return
         state = self.states[code]
         mb = state["mb"] + 1 if state["last_dir"] == "BUY" else 1
         ms = state["ms"]
