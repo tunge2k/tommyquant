@@ -63,6 +63,20 @@ class GridTest(unittest.TestCase):
         amounts = params.pop("amounts", None)
         return er.run_etf_grid(make_feat(prices, amounts), params), params
 
+    def test_fill_missing_slots_on_later_days(self):
+        feat = make_feat({"sh513100": [1.0] * 6, "sh513500": [1.0] * 6})
+        feat["sh513500"] = feat["sh513500"].iloc[-3:].reset_index(drop=True)
+        params = dict(top_n=2, initial_capital=10000, base_weight=0.5,
+                      grid_size=0.04, safety_k=2.0, n0=3, min_history=3,
+                      min_amount=0.0, cost=ZERO_COST)
+        r = er.run_etf_grid(feat, params)
+        entries = [t for t in r["trades"] if t["reason"] == "底仓建仓"]
+        self.assertEqual([t["code"] for t in entries], ["sh513100", "sh513500"])
+        self.assertEqual(entries[0]["date"], pd.Timestamp("2020-01-03"))
+        self.assertEqual(entries[1]["date"], pd.Timestamp("2020-01-08"))
+        self.assertEqual([t["quantity"] for t in entries], [2500, 2500])
+        self.assertEqual(r["meta"]["selected_codes"], ["sh513100", "sh513500"])
+
     def test_defaults_and_parameter_validation(self):
         p = er.default_grid_params()
         self.assertEqual((p["top_n"], p["base_weight"], p["grid_size"],

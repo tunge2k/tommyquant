@@ -341,7 +341,7 @@ class _GridEngine:
             return
         self.entered = True
         self.entry_date = pd.Timestamp(d)
-        per = self._total_value(d) * self.base_weight / len(picks)
+        per = self._total_value(d) * self.base_weight / self.top_n
         for code in picks:
             px = self._price(code, d)
             if px is None:
@@ -360,6 +360,31 @@ class _GridEngine:
             (self._price(code, d) or pos["cost"]) * pos["qty"]
             for code, pos in self.positions.items())
         self.initial_ratio = market_value / total if total > 0 else 0.0
+
+    def _fill_slots(self, d) -> None:
+        """持仓数不足 top_n 时按当日成交额排名补位；老标的继续持有，不算换股。"""
+        missing = self.top_n - len(self.targets)
+        if missing <= 0:
+            return
+        per = self._total_value(d) * self.base_weight / self.top_n
+        for code in self._candidates(d):
+            if missing <= 0:
+                break
+            if code in self.states:
+                continue
+            px = self._price(code, d)
+            if px is None:
+                continue
+            qty = int(per / px // 100) * 100
+            fp = self._buy(code, qty, d, "底仓建仓")
+            if fp is None:
+                continue
+            self.targets.append(code)
+            self.states[code] = {
+                "ref_price": fp, "mb": 1, "ms": 0, "last_dir": "BUY",
+            }
+            self.limits[code] = (self.n0, self.n0)
+            missing -= 1
 
     @staticmethod
     def _audit(change, ref_price, nb, ns, mb, ms, denominator, planned_qty) -> dict:
@@ -498,9 +523,11 @@ class _GridEngine:
             d = pd.Timestamp(d)
             if not self.entered:
                 self._try_entry(d)
-            else:
-                self._refresh_limits(d)
-                self._grid_check(d)
+            if self.entered:
+                self._fill_slots(d)
+                if self.states:
+                    self._refresh_limits(d)
+                    self._grid_check(d)
             self._log_holdings(d)
             total = self._total_value(d)
             self.curve_rows.append({
