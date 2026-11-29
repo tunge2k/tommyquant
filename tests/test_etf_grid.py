@@ -97,13 +97,14 @@ class GridTest(unittest.TestCase):
         entry, sell1, sell2, buy = r["trades"]
         self.assertEqual(entry["quantity"], 1000)
         self.assertEqual((sell1["quantity"], sell1["ms"], sell1["denominator"]),
-                         (167, 1, 6.0))       # ceil(1000 / 6)
+                         (100, 1, 6.0))       # ceil(1000/6)=167 再按整手向下取整
         self.assertEqual((sell2["quantity"], sell2["ms"], sell2["denominator"]),
-                         (167, 2, 5.0))       # ceil(833 / 5)
+                         (100, 2, 5.0))       # ceil(900/5)=180 再按整手向下取整
         self.assertEqual((buy["mb"], buy["ms"], buy["denominator"]), (1, 2, 6.0))
-        self.assertEqual(buy["quantity"], 300)  # 理论股数再按 100 股向上取整
+        self.assertEqual(buy["quantity"], 200)  # 理论股数再按 100 股向上取整
+        self.assertEqual([t["quantity"] % 100 for t in (sell1, sell2)], [0, 0])
         last = r["holdings_log"][-1]
-        self.assertEqual(last["qty"], 966)      # 1000 - 167 - 167 + 300
+        self.assertEqual(last["qty"], 1000)     # 1000 - 100 - 100 + 200
         state = r["meta"]["final_grid_state"]["sh513100"]
         self.assertEqual((state["mb"], state["ms"], state["last_dir"]),
                          (1, 2, "BUY"))
@@ -144,7 +145,7 @@ class GridTest(unittest.TestCase):
                              initial_capital=1000, n0=1, safety_k=1.1)
         self.assertEqual([t["reason"] for t in r["trades"]],
                          ["底仓建仓", "网格卖出", "网格卖出", "底仓建仓"])
-        self.assertEqual([t["quantity"] for t in r["trades"]], [500, 455, 45, 400])
+        self.assertEqual([t["quantity"] for t in r["trades"]], [500, 400, 100, 400])
         self.assertAlmostEqual(r["trades"][-1]["trigger_change"], -0.04, places=6)
         state = r["meta"]["final_grid_state"]["sh513100"]
         self.assertEqual((state["mb"], state["ms"], state["last_dir"]), (1, 0, "BUY"))
@@ -188,7 +189,7 @@ class GridTest(unittest.TestCase):
     def test_multi_symbol_sells_before_buys_with_shared_cash(self):
         r, _ = self.run_grid(
             {"sh513100": [1.0, 1.04], "sh513500": [1.0, 0.96]},
-            top_n=2, initial_capital=2000)
+            top_n=2, initial_capital=12000)
         self.assertEqual([t["reason"] for t in r["trades"][-2:]],
                          ["网格卖出", "网格买入"])
         self.assertEqual(r["trades"][-2]["code"], "sh513100")

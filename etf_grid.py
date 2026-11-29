@@ -385,6 +385,10 @@ class _GridEngine:
             return
         planned = math.ceil(pos["qty"] / denominator)
         qty = min(int(pos["qty"]), planned)
+        if qty < pos["qty"]:
+            qty = qty // 100 * 100      # A股按整手下单, 仅清仓时可含零股
+        if qty < 100:
+            return
         audit = self._audit(change, state["ref_price"], nb, ns, mb, ms,
                             denominator, planned)
         fp = self._sell(code, qty, d, "网格卖出", audit)
