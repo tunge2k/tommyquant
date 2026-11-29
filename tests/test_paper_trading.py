@@ -1,0 +1,164 @@
+"""模拟交易账户回归测试 (临时库 + 固定行情, 不触网)。"""
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import data_store  # noqa: E402
+import paper_trading as pt  # noqa: E402
+
+ZERO_FEE = {
+    "commission_rate": 0.0, "commission_min": 0.0,
+    "etf_commission_rate": 0.0, "etf_commission_min": 0.0,
+    "stamp_tax_rate": 0.0, "transfer_fee_rate": 0.0, "slippage_rate": 0.0,
+}
+GRID_PARAMS = {
+    "top_n": 1, "base_weight": 0.5, "grid_size": 0.04, "safety_k": 2.0,
+    "n0": 3, "min_amount": 0.0, "min_history": 1,
+}
+
+
+class PaperTradingTest(unittest.TestCase):
+
+    def setUp(self):
+        self._old_path = data_store.DB_PATH
+        self._tmp = tempfile.mkdtemp()
+        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        data_store.init_db()
+        pt._BARS_CACHE.update(ts=0.0, data={})
+        self._patches = [
+            mock.patch.object(pt, "_latest_bar_date", return_value="2026-11-27"),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        data_store.DB_PATH = self._old_path
+
+    # ---------- 账户 ----------
+    def test_create_account_inherits_fee_snapshot(self):
+        data_store.set_setting("cost_commission_rate", "0.0002")
+        data_store.set_setting("cost_commission_min", "5")
+        aid = pt.create_account("测试网格", "ETF网格策略", 100000, GRID_PARAMS)
+        acc = pt.get_account(aid)
+        self.assertEqual(acc["name"], "测试网格")
+        self.assertEqual(acc["strategy"], "ETF网格策略")
+        self.assertEqual(float(acc["cash"]), 100000.0)
+        self.assertEqual(acc["fee"]["commission_rate"], 0.0002)
+        self.assertEqual(acc["fee"]["commission_min"], 5.0)
+
+        # 之后改全局费率, 账户内快照不变
+        data_store.set_setting("cost_commission_rate", "0.0009")
+        self.assertEqual(pt.get_account(aid)["fee"]["commission_rate"], 0.0002)
+        self.assertEqual(len(pt.list_accounts()), 1)
+        pt.delete_account(aid)
+        self.assertEqual(pt.list_accounts(), [])
+
+    def test_create_account_rejects_bad_input(self):
+        with self.assertRaises(ValueError):
+            pt.create_account("x", "不存在策略", 100000)
+        with self.assertRaises(ValueError):
+            pt.create_account("x", "ETF网格策略", 0)
+
+    # ---------- 网格 ----------
+    def _run_grid(self, prices: dict, fee=None):
+        aid = pt.create_account("网格", "ETF网格策略", 1_000_000, GRID_PARAMS,
+                                fee=fee or ZERO_FEE)
+        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map", side_effect=lambda codes,
+                                  intraday=False: {c: prices[c] for c in codes
+                                                   if c in prices}):
+            pt.tick_account(aid, intraday=True, force=True)
+        return aid
+
+    def test_grid_entry_then_sell_at_grid(self):
+        aid = self._run_grid({"sh513100": 1.0})
+        pos = pt.get_positions(aid)
+        self.assertEqual(len(pos), 1)
+        self.assertEqual(pos[0]["qty"], 500000)      # 50% 底仓, 100 股整手
+        self.assertEqual(pos[0]["ref_price"], 1.0)
+        self.assertAlmostEqual(float(pt.get_account(aid)["cash"]), 500000.0, places=2)
+
+        # 涨 5% 触发网格卖出
+        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False: {"sh513100": 1.05}):
+            pt.tick_account(aid, intraday=True, force=True)
+        trades = pt.get_trades(aid)
+        sells = [t for t in trades if t["side"] == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["reason"], "网格卖出")
+        self.assertEqual(sells[0]["qty"] % 100, 0)
+        self.assertGreater(float(pt.get_account(aid)["cash"]), 500000.0)
+
+    def test_grid_buy_after_drop_and_cash_never_negative(self):
+        aid = self._run_grid({"sh513100": 1.0})
+        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False: {"sh513100": 0.90}):
+            pt.tick_account(aid, intraday=True, force=True)
+        buys = [t for t in pt.get_trades(aid) if t["side"] == "buy"]
+        self.assertEqual(len(buys), 2)               # 建仓 + 跌 10% 补仓
+        self.assertGreaterEqual(float(pt.get_account(aid)["cash"]), 0.0)
+
+    def test_fee_inherited_on_fills(self):
+        fee = {"commission_rate": 0.001, "commission_min": 5.0,
+               "etf_commission_rate": 0.001, "etf_commission_min": 0.2,
+               "stamp_tax_rate": 0.001, "transfer_fee_rate": 0.00001,
+               "slippage_rate": 0.001}
+        aid = self._run_grid({"sh513100": 1.0}, fee=fee)
+        trade = pt.get_trades(aid)[0]
+        self.assertGreater(trade["fee"], 0.0)
+        self.assertAlmostEqual(trade["price"], 1.001, places=4)   # 买入滑点
+        self.assertEqual(trade["reason"], "底仓建仓")
+
+    # ---------- 调仓 ----------
+    def test_rebalance_trims_weight_deviation(self):
+        params = {"top_n": 1, "weight_fraction": 0.9, "deviation_threshold": 0.05,
+                  "min_amount": 0.0, "min_history": 1}
+        aid = pt.create_account("调仓", "ETF调仓策略", 1_000_000, params, fee=ZERO_FEE)
+        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False: {"sh513100": 1.0}):
+            pt.tick_account(aid, intraday=True, force=True)
+        self.assertEqual(pt.get_positions(aid)[0]["qty"], 900000)
+
+        # 价格翻倍以上才会让 90% 仓位的偏离度超过 5% (现金占比封顶)
+        with mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False: {"sh513100": 2.5}):
+            pt.tick_account(aid, intraday=True, force=True)
+        sells = [t for t in pt.get_trades(aid) if t["side"] == "sell"]
+        self.assertTrue(sells)
+        self.assertEqual(sells[0]["reason"], "调仓卖出")
+
+    # ---------- 选股类策略 ----------
+    def test_factor_strategy_skips_intraday(self):
+        aid = pt.create_account("ETF", "ETF策略", 100000,
+                                {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True):
+            r = pt.tick_account(aid, intraday=True)
+        self.assertEqual(r["trades"], 0)
+        self.assertEqual(pt.get_trades(aid), [])
+
+    def test_factor_waits_for_today_bar(self):
+        aid = pt.create_account("ETF", "ETF策略", 100000,
+                                {"top_n": 1, "weight_fraction": 1.0}, fee=ZERO_FEE)
+        with mock.patch.object(pt.data_store, "load_feat_cached", return_value={}), \
+                mock.patch.object(pt, "_after_close", return_value=True), \
+                mock.patch.object(pt, "_today", return_value="2026-11-28"):
+            r = pt.tick_account(aid, intraday=False, force=True)
+        self.assertEqual(r["trades"], 0)
+        # 日线未就绪时不写 last_daily_date, 以便调度器稍后重试
+        self.assertIsNone(pt.get_account(aid)["last_daily_date"])
+
+
+if __name__ == "__main__":
+    unittest.main()

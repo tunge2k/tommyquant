@@ -3034,6 +3034,51 @@ class MarketCapStrategy(BaseStrategy):
             self._entry_cap_ratios[code] = cap
 
 
+def market_cap_from_params(params: dict) -> MarketCapStrategy:
+    """按参数字典构造 MarketCapStrategy (回测页与模拟交易共用同一映射)"""
+    return MarketCapStrategy(
+        top_n=params["top_n"],
+        universe=params.get("universe") or None,
+        pool_type=params.get("pool_type", "stock"),
+        etf_mom_days=params.get("etf_mom_days", 60),
+        etf_min_amount=params.get("etf_min_amount", 0.01),
+        etf_min_history=params.get("etf_min_history", 120),
+        cap_min=params.get("cap_min", 15.0),
+        cap_max=params.get("cap_max", 200.0),
+        weight_fraction=params["weight_fraction"],
+        cap_change_threshold=params["cap_change_threshold"],
+        rebalance_threshold=params["rebalance_threshold"],
+        min_listed_years=params.get("min_listed_years", 3.0),
+        exclude_st=params.get("exclude_st", True),
+        exclude_ocf_diverge=params.get("exclude_ocf_diverge", True),
+        exclude_nonop_profit=params.get("exclude_nonop_profit", True),
+        exclude_no_dividend=params.get("exclude_no_dividend", True),
+        dividend_years=params.get("dividend_years", 3),
+        ma30_lookback=params["ma30_lookback"],
+        ma30_exit=params["ma30_exit"],
+        ma30_entry_weeks=params["ma30_entry_weeks"],
+        ma30_exit_confirm_weeks=params.get("ma30_exit_confirm_weeks", 1),
+        ma30_exit_below=params.get("ma30_exit_below", False),
+        etf_standin=params.get("etf_standin", True),
+        rebalance_mode=params["rebalance_mode"],
+        rank_buffer=params["rank_buffer"],
+        rank_swap=params.get("rank_swap", True),
+        check_freq=params.get("check_freq", "daily"),
+        rank_check_freq=params.get("rank_check_freq"),
+        etf_premium_cap=params.get("etf_premium_cap", 0.0),
+        etf_flow_min=params.get("etf_flow_min"),
+        etf_mkt_flow_guard=params.get("etf_mkt_flow_guard", False),
+        etf_mkt_flow_days=params.get("etf_mkt_flow_days", 5),
+        etf_abs_mom_days=params.get("etf_abs_mom_days", 60),
+        etf_abs_mom_min=params.get("etf_abs_mom_min", 0.0),
+        etf_max_dd_threshold=params.get("etf_max_dd_threshold", 0.30),
+        etf_require_ma60_up=params.get("etf_require_ma60_up", True),
+        etf_ret20_min=params.get("etf_ret20_min", 0.0),
+        etf_ret60_min=params.get("etf_ret60_min", 0.0),
+        etf_overseas_only=params.get("etf_overseas_only", True),
+    )
+
+
 # ==================== 涨跌停撮合约束 ====================
 
 _LIMIT_RULE_DEFAULTS = {"enforce": True, "strict_open": True, "use_st": True}

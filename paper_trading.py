@@ -1,0 +1,773 @@
+"""模拟交易账户引擎
+
+产品口径（2026-11-29）:
+  1. 每个账户独立记录资金 / 持仓 / 成交流水, 初始资金由用户创建时指定;
+  2. 费率在建仓时从「参数设置 · 交易成本」快照继承 (fee_json), 之后不再随设置变化;
+  3. 交易规则跟随所选策略:
+     - ETF网格策略 / ETF调仓策略: 纯价格触发, 交易时段用实时价逐笔判断;
+     - ETF策略 / 市值策略: 信号依赖全市场因子, 只在收盘后按最近一个已完成日线
+       信号的收盘价成交 (盘中只刷新市值, 不产生新成交);
+  4. 每笔成交写入 paper_trade, 卖出同时记录已实现盈亏 (扣费后)。
+
+不追求与回测逐笔一致: 回测用 T+1 开盘撮合, 模拟交易用「当时可见价格」直接撮合,
+用于验证策略方向与费率影响, 不做成交概率/排队建模。
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from datetime import datetime
+
+import data_store
+from backtest_engine import (
+    CostModel, MarketCapStrategy, _filter_market_cap_universe,
+    _etf_name_map, is_overseas_etf, market_cap_from_params,
+)
+
+STRATEGY_ETF = "ETF策略"
+STRATEGY_REBALANCE = "ETF调仓策略"
+STRATEGY_GRID = "ETF网格策略"
+STRATEGY_MCAP = "市值策略"
+ALL_STRATEGIES = (STRATEGY_ETF, STRATEGY_REBALANCE, STRATEGY_GRID, STRATEGY_MCAP)
+# 盘中实时价触发的策略; 其余为收盘后按日线信号推进
+INTRADAY_STRATEGIES = (STRATEGY_GRID, STRATEGY_REBALANCE)
+
+LOT = 100
+MIN_TRADE_AMOUNT = 3000.0        # 碎单下限: 不足 max(3000, 持仓0.5%) 不交易
+PRICE_REBAL_THRESHOLD = 0.04     # 价格相对上次成交价 ±4% 触发调仓
+
+_LOCK = threading.RLock()
+_RT_LOCK = threading.Lock()
+_RT_TS = 0.0
+_BARS_CACHE = {"ts": 0.0, "data": {}}
+
+
+# ==================== 基础工具 ====================
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _in_trading_hours(now: datetime | None = None) -> bool:
+    """工作日 9:30-11:30 / 13:00-15:00 (节假日由「无实时行情」自然兜底)"""
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return (9 * 60 + 30 <= hm <= 11 * 60 + 30) or (13 * 60 <= hm <= 15 * 60)
+
+
+def _after_close(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    return now.hour * 60 + now.minute >= 15 * 60 + 5
+
+
+def _longest_run(directions: list[str], target: str) -> int:
+    longest = current = 0
+    for d in directions:
+        current = current + 1 if d == target else 0
+        longest = max(longest, current)
+    return longest
+
+
+def _name_of(code: str, names: dict | None = None) -> str:
+    names = names if names is not None else _etf_name_map()
+    return str(names.get(code) or code)
+
+
+# ==================== 账户 CRUD ====================
+
+def create_account(name: str, strategy: str, initial_capital: float,
+                   params: dict | None = None, fee: dict | None = None) -> int:
+    """新建模拟交易账户; 费率缺省时从当前「参数设置」快照继承。"""
+    if strategy not in ALL_STRATEGIES:
+        raise ValueError(f"未知策略: {strategy}")
+    capital = float(initial_capital)
+    if capital <= 0:
+        raise ValueError("初始资金必须大于 0")
+    fee = dict(fee or get_current_fee())
+    conn = data_store.get_conn()
+    cur = conn.execute(
+        "INSERT INTO paper_account (name,strategy,params,fee,initial_capital,cash,"
+        "created_at,start_date,status) VALUES (?,?,?,?,?,?,?,?,?)",
+        (name or strategy, strategy,
+         json.dumps(params or {}, ensure_ascii=False),
+         json.dumps(fee, ensure_ascii=False),
+         capital, capital, _now(), _today(), "active"))
+    aid = int(cur.lastrowid)
+    conn.commit()
+    conn.close()
+    return aid
+
+
+def get_current_fee() -> dict:
+    """当前「参数设置 · 交易成本」快照 (与回测共用同一套键)"""
+    get = data_store.get_setting
+    return {
+        "commission_rate": float(get("cost_commission_rate", 0.0001154)),
+        "commission_min": float(get("cost_commission_min", 1.0)),
+        "etf_commission_rate": float(get("cost_etf_commission_rate", 0.0001)),
+        "etf_commission_min": float(get("cost_etf_commission_min", 0.2)),
+        "stamp_tax_rate": float(get("cost_stamp_tax_rate", 0.0005)),
+        "transfer_fee_rate": float(get("cost_transfer_fee_rate", 0.00001)),
+        "slippage_rate": float(get("cost_slippage_rate", 0.001)),
+    }
+
+
+def _row_to_account(row, cols) -> dict:
+    acc = dict(zip(cols, row))
+    for k in ("params", "fee"):
+        try:
+            acc[k] = json.loads(acc.get(k) or "{}")
+        except Exception:
+            acc[k] = {}
+    return acc
+
+
+_ACC_COLS = ("id", "name", "strategy", "params", "fee", "initial_capital",
+             "cash", "created_at", "start_date", "status", "last_tick",
+             "last_daily_date")
+
+
+def list_accounts(status: str | None = None) -> list[dict]:
+    conn = data_store.get_conn()
+    q = f"SELECT {','.join(_ACC_COLS)} FROM paper_account"
+    args: tuple = ()
+    if status:
+        q += " WHERE status=?"
+        args = (status,)
+    rows = conn.execute(q + " ORDER BY id").fetchall()
+    conn.close()
+    return [_row_to_account(r, _ACC_COLS) for r in rows]
+
+
+def get_account(aid: int) -> dict | None:
+    conn = data_store.get_conn()
+    row = conn.execute(
+        f"SELECT {','.join(_ACC_COLS)} FROM paper_account WHERE id=?", (aid,)).fetchone()
+    conn.close()
+    return _row_to_account(row, _ACC_COLS) if row else None
+
+
+def delete_account(aid: int) -> None:
+    conn = data_store.get_conn()
+    for q in ("DELETE FROM paper_account WHERE id=?",
+              "DELETE FROM paper_position WHERE account_id=?",
+              "DELETE FROM paper_trade WHERE account_id=?"):
+        conn.execute(q, (aid,))
+    conn.commit()
+    conn.close()
+
+
+def set_status(aid: int, status: str) -> None:
+    conn = data_store.get_conn()
+    conn.execute("UPDATE paper_account SET status=? WHERE id=?", (status, aid))
+    conn.commit()
+    conn.close()
+
+
+def get_positions(aid: int, conn=None) -> list[dict]:
+    """当前持仓 (可按传入连接读取未提交数据, 供 tick 内部使用)"""
+    own = conn is None
+    if own:
+        conn = data_store.get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT code,name,qty,cost,entry_date,ref_price,mb,ms,last_dir "
+            "FROM paper_position WHERE account_id=? ORDER BY code", (aid,)).fetchall()
+    finally:
+        if own:
+            conn.close()
+    cols = ("code", "name", "qty", "cost", "entry_date", "ref_price",
+            "mb", "ms", "last_dir")
+    return [dict(zip(cols, r)) for r in rows if r[2]]
+
+
+def get_trades(aid: int, limit: int = 200, conn=None) -> list[dict]:
+    """成交流水 (倒序); 可按传入连接读取未提交数据"""
+    own = conn is None
+    if own:
+        conn = data_store.get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id,ts,trade_date,code,name,side,price,qty,amount,fee,pnl,reason "
+            "FROM paper_trade WHERE account_id=? ORDER BY id DESC LIMIT ?",
+            (aid, int(limit))).fetchall()
+    finally:
+        if own:
+            conn.close()
+    cols = ("id", "ts", "trade_date", "code", "name", "side", "price", "qty",
+            "amount", "fee", "pnl", "reason")
+    return [dict(zip(cols, r)) for r in rows]
+
+
+# ==================== 行情 ====================
+
+def _price_map(codes: list[str], intraday: bool = False) -> dict[str, float]:
+    """取价格: 盘中优先实时快照, 缺失/非交易时段退回最新收盘价"""
+    codes = [c for c in dict.fromkeys(codes) if c]
+    out: dict[str, float] = {}
+    if not codes:
+        return out
+    if intraday:
+        _refresh_realtime(codes)
+        try:
+            rt = data_store.load_realtime_latest(codes)
+        except Exception:
+            rt = {}
+        for code, row in rt.items():
+            px = row.get("price")
+            if px:
+                out[code] = float(px)
+    missing = [c for c in codes if c not in out]
+    if missing:
+        try:
+            closes = data_store.get_latest_closes(missing)
+        except Exception:
+            closes = {}
+        for code, (_d, px) in closes.items():
+            if px:
+                out[code] = float(px)
+    return out
+
+
+def _refresh_realtime(codes: list[str], min_interval: float = 30.0) -> None:
+    """拉一次实时快照 (全进程 30 秒节流, 避免多账户重复请求)"""
+    global _RT_TS
+    if not _RT_LOCK.acquire(blocking=False):
+        return
+    try:
+        if time.time() - _RT_TS < min_interval:
+            return
+        _RT_TS = time.time()
+        import data_manager
+        data_manager.ensure_realtime(list(codes))
+    except Exception:
+        pass
+    finally:
+        _RT_LOCK.release()
+
+
+def _latest_bar_date() -> str | None:
+    conn = data_store.get_conn()
+    row = conn.execute("SELECT MAX(date) FROM daily_bar").fetchone()
+    conn.close()
+    return row[0] if row and row[0] else None
+
+
+def _etf_bars(days: int = 420, ttl: float = 300.0) -> dict:
+    """近 N 个自然日的场内基金日线 {code: DataFrame}, 进程内缓存 5 分钟"""
+    if _BARS_CACHE["data"] and time.time() - _BARS_CACHE["ts"] < ttl:
+        return _BARS_CACHE["data"]
+    import pandas as pd
+    from datetime import timedelta
+    end = _latest_bar_date()
+    if not end:
+        return {}
+    start = (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
+    like = " OR ".join(f"symbol LIKE '{p}%'" for p in
+                       ("sh50", "sh51", "sh52", "sh56", "sh58", "sz15", "sz16"))
+    conn = data_store.get_conn()
+    rows = conn.execute(
+        f"SELECT symbol,date,close,amount FROM daily_bar "
+        f"WHERE date>=? AND ({like}) ORDER BY symbol,date", (start,)).fetchall()
+    conn.close()
+    out: dict = {}
+    for sym, d, close, amount in rows:
+        out.setdefault(sym, []).append((d, close, amount))
+    data = {}
+    for sym, items in out.items():
+        df = pd.DataFrame(items, columns=["date", "close", "amount"])
+        df["date"] = pd.to_datetime(df["date"])
+        data[sym] = df
+    _BARS_CACHE.update(ts=time.time(), data=data)
+    return data
+
+
+def _etf_rank(kind: str, days: int = 60, min_history: int = 120,
+              min_amount: float = 0.01, overseas_only: bool = True) -> list[str]:
+    """场内基金排序: kind=amount 按近20日日均成交额 / kind=momentum 按多周期动量加权"""
+    bars = _etf_bars()
+    names = _etf_name_map()
+    floor = float(min_amount) * 1e8
+    out = []
+    for code, df in bars.items():
+        if len(df) < int(min_history):
+            continue
+        if overseas_only:
+            nm = str(names.get(code) or "")
+            if nm and not is_overseas_etf(nm):
+                continue
+        close = df["close"].astype(float)
+        last = float(close.iloc[-1])
+        if last <= 0:
+            continue
+        if kind == "amount":
+            amt = float(df["amount"].tail(20).mean())
+            if amt >= floor:
+                out.append((amt, code))
+            continue
+        score = 0.0
+        weights = ((20, 0.2), (120, 0.3), (250, 0.5))
+        ok = True
+        for win, w in weights:
+            if len(close) <= win:
+                ok = False
+                break
+            prev = float(close.iloc[-1 - win])
+            if prev <= 0:
+                ok = False
+                break
+            score += (last / prev - 1.0) * w
+        # 历史不足时退化到可用的最短窗口
+        if not ok:
+            if len(close) <= days:
+                continue
+            prev = float(close.iloc[-1 - days])
+            if prev <= 0:
+                continue
+            score = last / prev - 1.0
+        amt = float(df["amount"].tail(20).mean())
+        if amt < floor:
+            continue
+        out.append((score, code))
+    out.sort(key=lambda x: (-x[0], x[1]))
+    return [c for _, c in out]
+
+
+# ==================== 成交执行 ====================
+
+def _log_trade(conn, aid, code, name, side, price, qty, amount, fee, pnl,
+               reason, ts=None) -> None:
+    ts = ts or _now()
+    conn.execute(
+        "INSERT INTO paper_trade (account_id,ts,trade_date,code,name,side,price,"
+        "qty,amount,fee,pnl,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (aid, ts, ts[:10], code, name, side, round(price, 4), int(qty),
+         round(amount, 2), round(fee, 2), round(pnl, 2), reason))
+
+
+def _effective_fill(cm: CostModel, code: str, side: str, qty: int,
+                    ref_price: float) -> tuple[float, float, float]:
+    """返回 (成交价, 成交额, 费用合计)"""
+    fp, comm, stamp, trans, slip, impact = cm.calc_fill(code, side, qty, ref_price, 0.0)
+    amount = fp * qty
+    fee = comm + stamp + trans + slip + impact
+    return fp, amount, fee
+
+
+def _buy(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
+         ts: str | None = None) -> float | None:
+    """按 100 股整手下单; 含费超现金时逐手递减, 返回实际成交价"""
+    qty = int(qty // LOT) * LOT
+    cash = float(conn.execute(
+        "SELECT cash FROM paper_account WHERE id=?", (aid,)).fetchone()[0])
+    fp = amount = fee = 0.0
+    while qty >= LOT:
+        fp, amount, fee = _effective_fill(cm, code, "buy", qty, ref_price)
+        if amount + fee <= cash + 1e-9:
+            break
+        qty -= LOT
+    if qty < LOT:
+        return None
+    conn.execute("UPDATE paper_account SET cash=? WHERE id=?",
+                 (round(cash - amount - fee, 4), aid))
+    pos = conn.execute(
+        "SELECT qty,cost FROM paper_position WHERE account_id=? AND code=?",
+        (aid, code)).fetchone()
+    if pos:
+        new_qty = int(pos[0]) + qty
+        new_cost = (float(pos[1]) * int(pos[0]) + fp * qty) / new_qty
+        conn.execute(
+            "UPDATE paper_position SET qty=?,cost=?,ref_price=?,mb=mb+1,ms=0,"
+            "last_dir='buy' WHERE account_id=? AND code=?",
+            (new_qty, round(new_cost, 4), round(fp, 4), aid, code))
+    else:
+        conn.execute(
+            "INSERT INTO paper_position (account_id,code,name,qty,cost,entry_date,"
+            "ref_price,mb,ms,last_dir) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (aid, code, name, qty, round(fp, 4), _today(), round(fp, 4), 1, 0, "buy"))
+    _log_trade(conn, aid, code, name, "buy", fp, qty, amount, fee, 0.0, reason, ts)
+    return fp
+
+
+def _sell(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
+          ts: str | None = None) -> float | None:
+    """卖出不超过持仓数量; 非清仓时按 100 股整手, 返回实际成交价"""
+    pos = conn.execute(
+        "SELECT qty,cost,last_dir FROM paper_position WHERE account_id=? AND code=?",
+        (aid, code)).fetchone()
+    if not pos or int(pos[0]) <= 0:
+        return None
+    held = int(pos[0])
+    qty = min(int(qty), held)
+    if qty < held:
+        qty = qty // LOT * LOT
+    if qty <= 0:
+        return None
+    fp, amount, fee = _effective_fill(cm, code, "sell", qty, ref_price)
+    cash = float(conn.execute(
+        "SELECT cash FROM paper_account WHERE id=?", (aid,)).fetchone()[0])
+    conn.execute("UPDATE paper_account SET cash=? WHERE id=?",
+                 (round(cash + amount - fee, 4), aid))
+    pnl = (fp - float(pos[1])) * qty - fee
+    left = held - qty
+    if left <= 0:
+        conn.execute("DELETE FROM paper_position WHERE account_id=? AND code=?",
+                     (aid, code))
+    else:
+        conn.execute(
+            "UPDATE paper_position SET qty=?,ref_price=?,ms=ms+1,mb=0,last_dir='sell' "
+            "WHERE account_id=? AND code=?",
+            (left, round(fp, 4), aid, code))
+    _log_trade(conn, aid, code, name, "sell", fp, qty, amount, fee, pnl, reason, ts)
+    return fp
+
+
+def _account_equity(conn, aid, prices: dict) -> float:
+    cash = float(conn.execute(
+        "SELECT cash FROM paper_account WHERE id=?", (aid,)).fetchone()[0])
+    total = cash
+    for code, qty, cost in conn.execute(
+            "SELECT code,qty,cost FROM paper_position WHERE account_id=?", (aid,)).fetchall():
+        total += prices.get(code, float(cost or 0)) * int(qty)
+    return float(total)
+
+
+# ==================== 策略推进 ====================
+
+def _tick_grid(conn, acc, ts, intraday=None) -> None:
+    """ETF 网格: 相对上次成交价涨/跌达 g 即买卖, 分母随连续同向段衰减"""
+    aid = acc["id"]
+    p = acc["params"]
+    cm = CostModel(**acc["fee"])
+    g = float(p.get("grid_size", 0.04))
+    k = float(p.get("safety_k", 2.0))
+    n0 = int(p.get("n0", 3))
+    top_n = max(int(p.get("top_n", 2)), 1)
+    base_weight = float(p.get("base_weight", 0.50))
+    names = _etf_name_map()
+    if intraday is None:
+        intraday = _in_trading_hours()
+
+    held = {r["code"]: r for r in get_positions(aid, conn)}
+    rank = _etf_rank("amount", min_history=int(p.get("min_history", 250)),
+                     min_amount=float(p.get("min_amount", 0.01)))
+    prices = _price_map(list(held) + rank[:top_n], intraday=intraday)
+    total = _account_equity(conn, aid, prices)
+
+    # 空仓: 按成交额排名建立底仓
+    if not held:
+        per = total * base_weight / top_n
+        for code in rank[:top_n]:
+            px = prices.get(code)
+            if not px:
+                continue
+            _buy(conn, aid, code, _name_of(code, names),
+                 int(per / px // LOT) * LOT, px, "底仓建仓", cm, ts)
+        held = {r["code"]: r for r in get_positions(aid, conn)}
+        if not held:
+            return
+
+    # 持仓数不足: 按成交额排名补位
+    if len(held) < top_n:
+        per = _account_equity(conn, aid, prices) * base_weight / top_n
+        for code in rank:
+            if len(held) >= top_n:
+                break
+            if code in held:
+                continue
+            px = prices.get(code)
+            if not px:
+                continue
+            if _buy(conn, aid, code, _name_of(code, names),
+                    int(per / px // LOT) * LOT, px, "底仓建仓", cm, ts):
+                held[code] = {"code": code, "qty": 0}
+
+    for code, pos in list(held.items()):
+        px = prices.get(code)
+        ref = float(pos.get("ref_price") or 0)
+        if not px or ref <= 0:
+            continue
+        change = px / ref - 1.0
+        if change >= g - 1e-12:
+            diag = [r[0] for r in conn.execute(
+                "SELECT side FROM paper_trade WHERE account_id=? AND code=? ORDER BY id",
+                (aid, code)).fetchall()]
+            ns = max(n0, _longest_run(diag, "sell"))
+            ms = int(pos.get("ms") or 0) + 1 if pos.get("last_dir") == "sell" else 1
+            denom = ns * k - (ms - 1)
+            if denom <= 0:
+                continue
+            qty = math.ceil(int(pos["qty"]) / denom)
+            _sell(conn, aid, code, _name_of(code, names), qty, px, "网格卖出", cm, ts)
+        elif change <= -g + 1e-12:
+            diag = [r[0] for r in conn.execute(
+                "SELECT side FROM paper_trade WHERE account_id=? AND code=? ORDER BY id",
+                (aid, code)).fetchall()]
+            mb = int(pos.get("mb") or 0) + 1 if pos.get("last_dir") == "buy" else 1
+            nb = max(n0, _longest_run(diag, "buy"))
+            denom = nb * k - (mb - 1)
+            if denom <= 0:
+                continue
+            cash = float(conn.execute(
+                "SELECT cash FROM paper_account WHERE id=?", (aid,)).fetchone()[0])
+            amount = cash / denom
+            qty = math.ceil(amount / px / LOT) * LOT
+            if qty < LOT:
+                continue
+            _buy(conn, aid, code, _name_of(code, names), qty, px, "网格买入", cm, ts)
+
+
+def _rebalance_to_target(conn, aid, code, name, target_mv, px, total,
+                         cm, reason_buy, reason_sell) -> None:
+    """把单只持仓调到目标市值; 碎单 (不足 100 股且低于 3000 元/0.5%) 不交易"""
+    pos = conn.execute(
+        "SELECT qty,cost FROM paper_position WHERE account_id=? AND code=?",
+        (aid, code)).fetchone()
+    cur_qty = int(pos[0]) if pos else 0
+    cur_mv = cur_qty * px
+    diff = target_mv - cur_mv
+    min_mv = max(MIN_TRADE_AMOUNT, cur_mv * 0.005)
+    if abs(diff) < px * LOT or abs(diff) < min_mv:
+        return
+    if diff > 0:
+        _buy(conn, aid, code, name, int(diff / px // LOT) * LOT, px, reason_buy, cm)
+    else:
+        qty = int(abs(diff) / px // LOT) * LOT
+        _sell(conn, aid, code, name, qty, px, reason_sell, cm)
+
+
+def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
+    """ETF 调仓: 按排序选满 top_n, 单只偏离目标市值达阈值即调回 (配置口径)"""
+    aid = acc["id"]
+    p = acc["params"]
+    cm = CostModel(**acc["fee"])
+    top_n = max(int(p.get("top_n", 2)), 1)
+    weight = float(p.get("weight_fraction", 0.90))
+    th = float(p.get("deviation_threshold", 0.15))
+    names = _etf_name_map()
+    held = {r["code"]: r for r in get_positions(aid, conn)}
+
+    rank = _etf_rank("momentum", days=60,
+                     min_history=int(p.get("min_history", 250)),
+                     min_amount=float(p.get("min_amount", 0.01)))
+    if not rank:
+        return
+    if intraday is None:
+        intraday = _in_trading_hours()
+    prices = _price_map(list(held) + rank[:top_n], intraday=intraday)
+    targets = list(rank[:top_n])
+    for code in list(held):
+        if code not in targets:
+            targets.append(code)          # 老标的继续持有, 不算换股
+
+    total = _account_equity(conn, aid, prices)
+    if total <= 0:
+        return
+    target_mv = total * weight / top_n
+
+    # 空槽补位: 按排名买入未持有的前 top_n
+    missing = max(0, top_n - len(held))
+    for code in rank:
+        if missing <= 0:
+            break
+        if code in held or code not in targets:
+            continue
+        px = prices.get(code)
+        if not px:
+            continue
+        if _buy(conn, aid, code, _name_of(code, names),
+                int(target_mv / px // LOT) * LOT, px, "底仓建仓", cm, ts):
+            missing -= 1
+
+    # 偏离度调仓: 单只市值相对目标偏离 ≥ 阈值 → 调回目标
+    for pos in get_positions(aid, conn):
+        code = pos["code"]
+        px = prices.get(code)
+        if not px:
+            continue
+        cur_mv = int(pos["qty"]) * px
+        if abs(cur_mv - target_mv) / total < th:
+            continue
+        _rebalance_to_target(conn, aid, code, _name_of(code, names), target_mv, px,
+                             total, cm, "调仓买入", "调仓卖出")
+
+
+def _tick_factor(conn, acc, latest_date, ts) -> bool:
+    """ETF策略 / 市值策略: 用最近一个已完成日线的选股结果等权调仓
+
+    盘中不产生成交 (信号依赖全市场因子); 趋势止损沿用策略自身的周线 MA30 口径。
+    返回是否已按当日日线推进 (日线尚未补齐时返回 False, 由调度器稍后重试)。
+    """
+    aid = acc["id"]
+    p = acc["params"]
+    cm = CostModel(**acc["fee"])
+    feat = data_store.load_feat_cached(allow_stale=True)
+    if not feat:
+        return False
+    latest = max((df["date"].iloc[-1] for df in feat.values() if len(df)),
+                 default=None)
+    if latest is None or str(latest)[:10] != str(latest_date)[:10]:
+        return False    # 日线还没更新到今天, 用昨收信号没有意义
+    snap = {code: df.iloc[-1].to_dict() for code, df in feat.items()
+            if len(df) and df["date"].iloc[-1] == latest}
+    if not snap:
+        return False
+    try:
+        mc: MarketCapStrategy = market_cap_from_params(p)
+        mc.feat = feat
+        ranked = _filter_market_cap_universe(snap, feat=feat, **mc._selection_kwargs(latest))
+    except Exception:
+        return False
+    if not ranked:
+        return False
+
+    names = _etf_name_map()
+    top_n = max(int(p.get("top_n", 1)), 1)
+    weight = float(p.get("weight_fraction", 0.75))
+    prices = _price_map([r["code"] for r in get_positions(aid, conn)] + ranked[:top_n],
+                        intraday=False)
+
+    # 趋势止损: 周K MA30 走弱 (ETF策略) → 整仓退出
+    if p.get("ma30_exit") and p.get("pool_type") == "etf":
+        for pos in get_positions(aid, conn):
+            code = pos["code"]
+            px = prices.get(code)
+            if not px:
+                continue
+            try:
+                weak = mc._ma30_is_decreasing(code, latest)
+            except Exception:
+                weak = False
+            if weak:
+                _sell(conn, aid, code, _name_of(code, names), int(pos["qty"]), px,
+                      "MA30走弱清仓", cm, ts)
+
+    # 不在目标池的持仓: 清仓
+    pool = ranked[:top_n]
+    for pos in get_positions(aid, conn):
+        code = pos["code"]
+        if code in pool:
+            continue
+        px = prices.get(code)
+        if px:
+            _sell(conn, aid, code, _name_of(code, names), int(pos["qty"]), px,
+                  "排名跌出换股", cm, ts)
+
+    total = _account_equity(conn, aid, prices)
+    if total <= 0:
+        return False
+    target_mv = total * weight / top_n
+
+    # 目标池: 补足到等权目标市值
+    for code in pool:
+        px = prices.get(code)
+        if not px:
+            continue
+        _rebalance_to_target(conn, aid, code, _name_of(code, names), target_mv, px,
+                             total, cm, "策略建仓", "策略调仓")
+    return True
+
+
+def tick_account(aid: int, intraday: bool | None = None,
+                 force: bool = False) -> dict:
+    """推进单个账户一次, 返回本次成交条数
+
+    intraday: True=用实时价 (盘中); False=用最新收盘价; None=按当前时间自动判断
+    force: 忽略「选股类策略仅收盘后推进」的时点限制 (手动点「立即推进」)
+    """
+    with _LOCK:
+        acc = get_account(aid)
+        if not acc or acc.get("status") != "active":
+            return {"trades": 0}
+        if intraday is None:
+            intraday = _in_trading_hours()
+        strategy = acc["strategy"]
+        if strategy not in INTRADAY_STRATEGIES:
+            intraday = False
+        latest_date = _latest_bar_date()
+        if not latest_date:
+            return {"trades": 0}
+
+        before = conn_count(aid)
+        conn = data_store.get_conn()
+        try:
+            if strategy == STRATEGY_GRID:
+                _tick_grid(conn, acc, _now(), intraday=intraday)
+            elif strategy == STRATEGY_REBALANCE:
+                _tick_rebalance(conn, acc, _now(), intraday=intraday)
+            else:
+                if not force and not _after_close():
+                    return {"trades": 0}
+                if not force and acc.get("last_daily_date") == _today():
+                    return {"trades": 0}
+                if _tick_factor(conn, acc, latest_date, _now()):
+                    conn.execute(
+                        "UPDATE paper_account SET last_daily_date=? WHERE id=?",
+                        (_today(), aid))
+            conn.execute("UPDATE paper_account SET last_tick=? WHERE id=?",
+                         (_now(), aid))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {"trades": conn_count(aid) - before}
+
+
+def conn_count(aid: int, conn=None) -> int:
+    """账户成交总条数 (用于统计一次 tick 新增了几笔)"""
+    own = conn is None
+    if own:
+        conn = data_store.get_conn()
+    try:
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM paper_trade WHERE account_id=?", (aid,)).fetchone()[0])
+    finally:
+        if own:
+            conn.close()
+
+
+def tick_all(intraday: bool | None = None) -> dict:
+    """推进全部 active 账户 (后台线程每 60 秒调用一次)"""
+    if intraday is None:
+        intraday = _in_trading_hours()
+    total = 0
+    for acc in list_accounts(status="active"):
+        try:
+            total += tick_account(acc["id"], intraday=intraday)["trades"]
+        except Exception:
+            continue
+    return {"trades": total}
+
+
+def account_summary(aid: int, intraday: bool | None = None) -> dict:
+    """账户概览: 现金 / 持仓市值 / 总资产 / 收益率 (成交明细之外给界面用)"""
+    acc = get_account(aid)
+    if not acc:
+        return {}
+    if intraday is None:
+        intraday = _in_trading_hours()
+    positions = get_positions(aid)
+    prices = _price_map([p["code"] for p in positions], intraday=intraday)
+    market_value = sum(prices.get(p["code"], p["cost"]) * p["qty"] for p in positions)
+    cash = float(acc["cash"] or 0)
+    total = cash + market_value
+    init = float(acc["initial_capital"] or 0)
+    return {
+        "cash": cash,
+        "market_value": float(market_value),
+        "total": float(total),
+        "pnl": float(total - init),
+        "return_pct": ((total / init - 1) * 100) if init > 0 else 0.0,
+        "positions": positions,
+        "prices": prices,
+    }

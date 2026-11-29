@@ -21,7 +21,7 @@ REMOTE_DIR = "/volume1/docker/limit-up-hunter"
 LOCAL_DIR = os.path.dirname(os.path.abspath(__file__))
 
 FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
-         "etf_grid.py", "fast_backtest.py",
+         "etf_grid.py", "paper_trading.py", "fast_backtest.py",
          "price_limits.py", "robust_backtest.py",
          "data_store.py", "data_manager.py", "danjuan_source.py",
          "perf_report.py", "news_fetcher.py", "update_worker.py", "doh_patch.py",

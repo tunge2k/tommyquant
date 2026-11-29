@@ -379,6 +379,55 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS idx_index_val_date ON etf_index_val(date);
     """)
+
+    # ===== 模拟交易账户 (每个账户独立资金/持仓/成交记录) =====
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS paper_account (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT,
+        strategy        TEXT NOT NULL,
+        params          TEXT,               -- JSON: 建仓时的策略参数快照
+        fee             TEXT,               -- JSON: 继承自「参数设置」的费率快照
+        initial_capital REAL,
+        cash            REAL,
+        created_at      TEXT,
+        start_date      TEXT,               -- 建仓基准日 YYYY-MM-DD
+        status          TEXT DEFAULT 'active',   -- active / paused
+        last_tick       TEXT,
+        last_daily_date TEXT                -- 选股类策略最后一次按日线推进的日期
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_position (
+        account_id  INTEGER NOT NULL,
+        code        TEXT NOT NULL,
+        name        TEXT,
+        qty         INTEGER DEFAULT 0,
+        cost        REAL,                   -- 持仓均价 (含买入成交价)
+        entry_date  TEXT,
+        ref_price   REAL,                   -- 上次成交价 (网格/调仓触发基准)
+        mb          INTEGER DEFAULT 0,      -- 当前连续买入计数
+        ms          INTEGER DEFAULT 0,      -- 当前连续卖出计数
+        last_dir    TEXT DEFAULT '',        -- 上次成交方向 buy/sell
+        PRIMARY KEY (account_id, code)
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_trade (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id  INTEGER NOT NULL,
+        ts          TEXT,                   -- 成交时间 YYYY-MM-DD HH:MM:SS
+        trade_date  TEXT,                   -- 成交日 YYYY-MM-DD
+        code        TEXT,
+        name        TEXT,
+        side        TEXT,                   -- buy / sell
+        price       REAL,
+        qty         INTEGER,
+        amount      REAL,                   -- 成交金额 (不含费用)
+        fee         REAL,                   -- 佣金+印花税+过户费+滑点+冲击
+        pnl         REAL DEFAULT 0,         -- 卖出已实现盈亏 (扣费后)
+        reason      TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_paper_trade ON paper_trade(account_id, id);
+    """)
     conn.commit()
     conn.close()
 

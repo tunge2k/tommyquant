@@ -90,6 +90,28 @@ def _start_feat_watcher() -> bool:
 
 _start_feat_watcher()
 
+
+# 模拟交易调度: 每 60 秒推进一次所有运行中的账户。
+# 网格/调仓在交易时段用实时价判断; ETF策略/市值策略只在收盘后按日线信号推进
+# (内部自行判断时点与当日是否已推进, 循环本身不区分时段)。
+def _paper_watch_loop():
+    import paper_trading
+    while True:
+        try:
+            paper_trading.tick_all()
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+@st.cache_resource(show_spinner=False)
+def _start_paper_watcher() -> bool:
+    threading.Thread(target=_paper_watch_loop, name="paper-watcher", daemon=True).start()
+    return True
+
+
+_start_paper_watcher()
+
 # 研究阶段: 界面暴露「ETF策略」与「市值策略(股票)」两个入口, 共用 MarketCapStrategy 引擎
 # 顺序即界面顺序, 第一项为默认选中: ETF 在前 (2026-11-24 用户要求)
 VISIBLE_STRATEGIES = ("ETF策略", "ETF调仓策略", "ETF网格策略", "市值策略")
@@ -2163,15 +2185,8 @@ def request_strategy_data(strategy_key: str, symbols: list, start, end) -> dict:
 
 def get_cost_params() -> dict:
     """从 app_settings 读取交易成本参数 (佣金/印花税/过户费/滑点)"""
-    return {
-        "commission_rate": float(data_store.get_setting("cost_commission_rate", 0.0001154)),
-        "commission_min": float(data_store.get_setting("cost_commission_min", 1.0)),
-        "etf_commission_rate": float(data_store.get_setting("cost_etf_commission_rate", 0.0001)),
-        "etf_commission_min": float(data_store.get_setting("cost_etf_commission_min", 0.2)),
-        "stamp_tax_rate": float(data_store.get_setting("cost_stamp_tax_rate", 0.0005)),
-        "transfer_fee_rate": float(data_store.get_setting("cost_transfer_fee_rate", 0.00001)),
-        "slippage_rate": float(data_store.get_setting("cost_slippage_rate", 0.001)),
-    }
+    import paper_trading
+    return paper_trading.get_current_fee()
 
 
 def get_limit_rules() -> dict:
@@ -2347,47 +2362,8 @@ def _run_backtest_params(strategy_key, params, feat_data):
         _p["cost"] = get_cost_params()
         return etf_grid.run_etf_grid(feat_data, _p)
     if strategy_key in CLASS_STRATEGIES:
-        mc = MarketCapStrategy(
-            top_n=params["top_n"],
-            universe=params.get("universe") or None,
-            pool_type=params.get("pool_type", "stock"),
-            etf_mom_days=params.get("etf_mom_days", 60),
-            etf_min_amount=params.get("etf_min_amount", 0.01),
-            etf_min_history=params.get("etf_min_history", 120),
-            cap_min=params.get("cap_min", 15.0),
-            cap_max=params.get("cap_max", 200.0),
-            weight_fraction=params["weight_fraction"],
-            cap_change_threshold=params["cap_change_threshold"],
-            rebalance_threshold=params["rebalance_threshold"],
-            min_listed_years=params.get("min_listed_years", 3.0),
-            exclude_st=params.get("exclude_st", True),
-            exclude_ocf_diverge=params.get("exclude_ocf_diverge", True),
-            exclude_nonop_profit=params.get("exclude_nonop_profit", True),
-            exclude_no_dividend=params.get("exclude_no_dividend", True),
-            dividend_years=params.get("dividend_years", 3),
-            ma30_lookback=params["ma30_lookback"],
-            ma30_exit=params["ma30_exit"],
-            ma30_entry_weeks=params["ma30_entry_weeks"],
-            ma30_exit_confirm_weeks=params.get("ma30_exit_confirm_weeks", 1),
-            ma30_exit_below=params.get("ma30_exit_below", False),
-            etf_standin=params.get("etf_standin", True),
-            rebalance_mode=params["rebalance_mode"],
-            rank_buffer=params["rank_buffer"],
-            rank_swap=params.get("rank_swap", True),
-            check_freq=params.get("check_freq", "daily"),
-            rank_check_freq=params.get("rank_check_freq"),
-            etf_premium_cap=params.get("etf_premium_cap", 0.0),
-            etf_flow_min=params.get("etf_flow_min"),
-            etf_mkt_flow_guard=params.get("etf_mkt_flow_guard", False),
-            etf_mkt_flow_days=params.get("etf_mkt_flow_days", 5),
-            etf_abs_mom_days=params.get("etf_abs_mom_days", 60),
-            etf_abs_mom_min=params.get("etf_abs_mom_min", 0.0),
-            etf_max_dd_threshold=params.get("etf_max_dd_threshold", 0.30),
-            etf_require_ma60_up=params.get("etf_require_ma60_up", True),
-            etf_ret20_min=params.get("etf_ret20_min", 0.0),
-            etf_ret60_min=params.get("etf_ret60_min", 0.0),
-            etf_overseas_only=params.get("etf_overseas_only", True),
-        )
+        from backtest_engine import market_cap_from_params
+        mc = market_cap_from_params(params)
         return run_backtest(
             feat_data, mc, strategy_params={},
             initial_capital=params["initial_capital"], top_n=mc.n_slots,
@@ -5468,52 +5444,117 @@ elif page == "picks":
 # --- 💼 投资组合 (模拟交易) ---
 elif page == "portfolio":
     _render_top_nav("portfolio",
-                    subtitle="模拟交易 · 以最新一次选股为基准建仓 · 跟踪浮盈浮亏")
+                    subtitle="模拟交易 · 按策略自动运行 · 继承交易费率 · 逐笔记录成交")
+    import paper_trading as pt
+    import streamlit.components.v1 as _comp
 
-    picks_df = data_store.get_recent_picks(limit=60)
+    _accounts = pt.list_accounts()
+    _fee = pt.get_current_fee()
 
-    if picks_df.empty:
-        st.info("📭 还没有选股记录。请到「🎯 今日选股」运行一次，选股结果会自动入库，这里会生成模拟持仓。")
-    else:
-        # 最新一次选股 = 当前模拟持仓 (等权分配资金)
-        latest_date = picks_df["pick_date"].iloc[0]
-        holdings = picks_df[picks_df["pick_date"] == latest_date].copy()
-        holdings = holdings.drop_duplicates(subset=["symbol"], keep="first")
-        latest_strategy = holdings["strategy"].iloc[0] if "strategy" in holdings else "-"
+    with st.expander("➕ 新建模拟交易", expanded=not _accounts):
+        _c1, _c2, _c3 = st.columns([2, 2, 2])
+        with _c1:
+            _p_strategy = st.selectbox("策略", VISIBLE_STRATEGIES, key="paper_strategy")
+        with _c2:
+            _p_name = st.text_input("账户名称", value=f"{_p_strategy}模拟", key="paper_name")
+        with _c3:
+            _p_cap = st.number_input("初始资金 (元)", min_value=10000,
+                                     max_value=500_000_000, value=int(initial_capital),
+                                     step=10000, key="paper_cap")
+        st.caption(
+            "费率继承自「⚙️ 参数设置 · 交易成本」(账户内只读快照)："
+            f"股票佣金 {_fee['commission_rate'] * 10000:.3f}‱ (最低 {_fee['commission_min']:.1f} 元) · "
+            f"ETF 佣金 {_fee['etf_commission_rate'] * 10000:.3f}‱ (最低 {_fee['etf_commission_min']:.1f} 元) · "
+            f"印花税 {_fee['stamp_tax_rate'] * 100:.3f}% (仅卖出) · "
+            f"过户费 {_fee['transfer_fee_rate'] * 100:.4f}% · 滑点 {_fee['slippage_rate'] * 100:.2f}%")
+        if _p_strategy in ("ETF网格策略", "ETF调仓策略"):
+            st.caption("⏱️ 该策略只由价格触发：交易时段按实时价逐笔判断买卖。")
+        else:
+            st.caption("🕒 该策略信号依赖全市场因子：收盘后按当日日线信号的收盘价成交，盘中只刷新市值。")
+        if st.button("🚀 创建模拟账户", type="primary", use_container_width=True):
+            _params = _bt_params(_p_strategy, _p_cap, hold_days, top_n, limit_up_pct,
+                                 backtest_start, backtest_end)
+            for _k in ("cost", "logic_v", "start", "end"):
+                _params.pop(_k, None)
+            _aid = pt.create_account(_p_name, _p_strategy, _p_cap, _params)
+            if _p_strategy in ("ETF网格策略", "ETF调仓策略"):
+                try:
+                    pt.tick_account(_aid, force=True)   # 立即建仓, 让用户看到初始持仓
+                except Exception:
+                    pass
+            else:
+                # 选股类策略首次选品要加载全市场因子, 放后台, 不阻塞页面
+                threading.Thread(target=lambda: pt.tick_account(_aid, force=True),
+                                 daemon=True).start()
+            st.success(f"✅ 已创建「{_p_name}」，按 {_p_strategy} 自动运行")
+            st.rerun()
 
-        st.markdown(f"#### 📌 当前模拟持仓  `选股日: {latest_date}`  ·  策略: `{latest_strategy}`")
+    if not _accounts:
+        st.info("📭 还没有模拟账户。在上方选择策略、填写初始资金后创建，账户会按策略自动运行并记录每笔成交。")
 
-        # 持仓浮盈: 浏览器端直连腾讯行情, 2 秒刷新 (不经 Streamlit 重绘)
-        import streamlit.components.v1 as _comp
-        _syms = holdings["symbol"].tolist()
-        _latest = data_store.get_latest_closes(_syms)
-        _cap_per = initial_capital / max(1, len(holdings))
-        _rows = []
-        for _, r in holdings.iterrows():
-            _buy = float(r["close"])
-            _info = _latest.get(r["symbol"])
-            _last = float(_info[1]) if _info else _buy
-            _shares = max(int(_cap_per / _buy / 100) * 100, 100)
-            _rows.append({
-                "c": str(r["symbol"]), "q": _em_secid(r["symbol"]),
-                "date": str(r["pick_date"])[:10],
-                "buy": round(_buy, 2), "last": round(_last, 2), "shares": int(_shares),
-            })
-        _comp.html(
-            paint_colors(_POSITIONS_HTML.replace("__ROWS__", json.dumps(_rows, ensure_ascii=False)), market_colors()),
-            height=340, scrolling=False)
+    for _acc in _accounts:
+        _aid = _acc["id"]
+        _summary = pt.account_summary(_aid)
+        _active = _acc.get("status") == "active"
+        st.markdown(
+            f"#### {_acc['name']}  ·  `{_acc['strategy']}`  ·  "
+            f"{'🟢 运行中' if _active else '⏸️ 已暂停'}")
+        _m1, _m2, _m3, _m4 = st.columns(4)
+        _m1.metric("总资产", f"{_summary.get('total', 0):,.2f}")
+        _m2.metric("可用现金", f"{_summary.get('cash', 0):,.2f}")
+        _m3.metric("持仓市值", f"{_summary.get('market_value', 0):,.2f}")
+        _m4.metric("累计收益", f"{_summary.get('pnl', 0):,.2f}",
+                   f"{_summary.get('return_pct', 0):.2f}%")
 
+        # 持仓: 浏览器端直连行情, 2 秒刷新 (不经 Streamlit 重绘)
+        _rows = [{
+            "c": p["code"], "q": _em_secid(p["code"]),
+            "date": str(p["entry_date"])[:10],
+            "buy": round(float(p["cost"]), 2),
+            "last": round(float(_summary["prices"].get(p["code"], p["cost"])), 2),
+            "shares": int(p["qty"]),
+        } for p in _summary.get("positions", [])]
+        if _rows:
+            _comp.html(
+                paint_colors(_POSITIONS_HTML.replace("__ROWS__", json.dumps(_rows, ensure_ascii=False)),
+                             market_colors()),
+                height=340, scrolling=False)
+        else:
+            st.caption("暂无持仓（策略尚未出现建仓信号）")
+
+        _b1, _b2, _b3, _b4 = st.columns([1, 1, 1, 1])
+        if _b1.button("🔁 立即推进", key=f"paper_tick_{_aid}", use_container_width=True):
+            try:
+                _r = pt.tick_account(_aid, force=True)
+                st.success(f"已推进，新增成交 {_r['trades']} 笔")
+            except Exception as _e:
+                st.error(f"推进失败: {_e}")
+            st.rerun()
+        if _b2.button("⏸️ 暂停" if _active else "▶️ 恢复", key=f"paper_toggle_{_aid}",
+                      use_container_width=True):
+            pt.set_status(_aid, "paused" if _active else "active")
+            st.rerun()
+        _confirm = _b3.checkbox("确认删除", key=f"paper_delchk_{_aid}")
+        if _b4.button("🗑️ 删除账户", key=f"paper_del_{_aid}", disabled=not _confirm,
+                      use_container_width=True):
+            pt.delete_account(_aid)
+            st.rerun()
+        st.caption(f"创建于 {str(_acc.get('created_at') or '')[:16]} · "
+                   f"初始资金 {float(_acc.get('initial_capital') or 0):,.2f} · "
+                   f"费率已在账户内固化")
+
+        _trades = pt.get_trades(_aid, limit=100)
+        if _trades:
+            _tdf = pd.DataFrame(_trades)
+            _tdf["side"] = _tdf["side"].map({"buy": "买入", "sell": "卖出"}).fillna(_tdf["side"])
+            _tdf = _tdf[["ts", "code", "name", "side", "price", "qty", "amount",
+                         "fee", "pnl", "reason"]]
+            _tdf.columns = ["成交时间", "代码", "名称", "方向", "价格", "数量",
+                            "成交额", "费用", "已实现盈亏", "原因"]
+            st.dataframe(_tdf, use_container_width=True, hide_index=True, height=280)
+        else:
+            st.caption("暂无成交记录")
         st.divider()
-
-        # 历史选股记录
-        st.markdown("#### 📜 历史选股记录 (最近 30 条)")
-        hist = picks_df.head(30)[["pick_date", "symbol", "close", "ret_20",
-                                   "cap_yi", "turnover_pct", "strategy"]].copy()
-        hist.columns = ["选股日", "代码", "选股价", "20日涨幅%", "市值(亿)", "换手%", "策略"]
-        for col in ["20日涨幅%", "换手%"]:
-            hist[col] = pd.to_numeric(hist[col], errors="coerce").round(2)
-        hist["市值(亿)"] = pd.to_numeric(hist["市值(亿)"], errors="coerce").round(1)
-        st.dataframe(hist, use_container_width=True, hide_index=True, height=360)
 
 
 # --- ✍️ 编写策略 (策略编辑器) ---
