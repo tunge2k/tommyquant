@@ -6,16 +6,22 @@
   2. 仓位: 初始建仓买入总资产的 `weight_fraction`(默认 90%)，等权分给 `top_n` 只。
      90% 是 2026-11-28 对照回测后的口径: 95% 现金垫仅 5%, 深跌时 76 次补仓放弃;
      90% 仅 1 次, 85% 为 0 次但年化少 1.15pp (详见 docs/07 第 4.1 节)。
-  3. 偏差调仓: 非周期、逐日检查。单标的持仓市值相对「市值中枢」的偏离
-     > `deviation_threshold`(默认 0.15) 时，调回中枢市值。
-     中枢 = 最近一次建仓/换股/定期再平衡确定的目标市值（建仓时默认
-     100 万 × 90% / 2 = 45 万）；只在定期再平衡时重置，不会每日变动。
-     注意: 偏离按「市值/中枢-1」计算，不是权重百分点——90% 仓位下价格涨 15%
+  3. 偏差调仓: 非周期、逐日检查。单标的持仓市值相对「基准市值」的偏离
+     > `deviation_threshold`(默认 0.15) 时，调回基准市值。基准由
+     `deviation_basis` 决定:
+       - "dynamic"(默认, 2026-11-29 起): 基准 = 当日总资产 × weight_fraction /
+         实际持仓数，逐日跟随账户净值。单边上涨时只卖「超出当前目标权重」的
+         部分，基准随净值抬升，仓位不会被反复削薄，补仓资金也因基准同步下移
+         而始终可得。
+       - "center"(旧口径): 基准 = 最近一次建仓/换股/定期再平衡确定的目标市值
+         (建仓时 100 万 × 90% / 2 = 45 万)，只在定期再平衡时重置。单边上涨中
+         每涨过一个阈值就卖回固定 45 万，平均仓位被持续削低、现金垫最终归零。
+     注意: 偏离按「市值/基准-1」计算，不是权重百分点——90% 仓位下价格涨 15%
      权重只变动约 1.3 个百分点，若按权重偏离判定会长期空转。
      这是「低买高卖」触发: 涨过阈值卖出超出部分、跌破阈值用现金补足。
   4. 定期换股: 距上次换股满 `rank_check_freq`（1m/3m/6m/1y/off，按实际持有
      时间计算，不按自然年月）时按排名指标重排全池，只保留前 `top_n`：
-     卖出非目标标的，买入新目标标的（沿用当前市值中枢）。
+     卖出非目标标的，买入新目标标的（按当日基准市值，不再沿用建仓时的旧中枢）。
   5. 定期再平衡: 周期触发（距上次满 `rebalance_period`），按「占总资产比例」
      判定: 目标市值 = 当前总资产 × `weight_fraction` / 持仓数。总资产增长而持仓
      占比不足 → 买入补足；超配 → 卖出。完成后重置偏差网格的市值中枢。
@@ -164,6 +170,9 @@ def default_params() -> dict:
         "top_n": 2,
         "weight_fraction": 0.90,
         "deviation_threshold": 0.15,
+        # 偏差基准: "dynamic" = 当日总资产 × 仓位 / 持仓数 (跟随净值, 默认);
+        # "center" = 建仓时固定的市值中枢 (旧口径, 单边上涨会把仓位越削越薄)
+        "deviation_basis": "dynamic",
         "rank_metric": DEFAULT_METRIC,
         "rank_check_freq": "off",
         "rebalance_period": "1y",
@@ -449,6 +458,10 @@ class _RebalanceEngine:
         self.top_n = max(int(params["top_n"]), 1)
         self.weight_fraction = float(params["weight_fraction"])
         self.dev_threshold = float(params["deviation_threshold"])
+        # 偏差基准口径: dynamic(跟随总资产, 默认) / center(固定市值中枢, 旧行为)
+        self.dev_basis = str(params.get("deviation_basis") or "dynamic").strip().lower()
+        if self.dev_basis not in ("center", "dynamic"):
+            self.dev_basis = "dynamic"
         self.min_amount = float(params["min_amount"])
         self.min_history = int(params["min_history"])
         self.rank_period = _parse_period(params["rank_check_freq"])
@@ -738,7 +751,9 @@ class _RebalanceEngine:
         picks = cands[:self.top_n]
         tv = self._total_value(d)
         per = tv * self.weight_fraction / len(picks)
-        self.center_mv = per          # 目标市值中枢 (默认 90% × 100万 / 2 = 45万)
+        # 目标市值基准 (默认 90% × 100万 / 2 = 45万); dynamic 口径下每个交易日
+        # 会按「当日总资产 × 仓位 / 持仓数」刷新, center 口径下保持不变
+        self.center_mv = per
         for code in picks:
             self._buy(code, per, d, "建仓")
         self.entered = True
@@ -763,9 +778,14 @@ class _RebalanceEngine:
         for code in list(self.positions):
             if code not in picks:
                 self._sell(code, self.positions[code]["qty"], d, reason)
-        # 再买入新目标标的到目标市值中枢 (换股不改变 4% 网格的市值中枢)
+        # 再买入新目标标的到「当日基准市值」。旧实现固定沿用建仓时的 center_mv,
+        # 总资产增长后每换一次股就少买一截, 仓位被反复削薄(实测期末仅 37.8%)
         tv = self._total_value(d)
-        per = self.center_mv if self.center_mv > 0 else tv * self.weight_fraction / len(picks)
+        if self.dev_basis == "center" and self.center_mv > 0:
+            per = self.center_mv
+        else:
+            per = tv * self.weight_fraction / max(len(picks), 1)
+        self.center_mv = per
         for code in picks:
             if code not in self.positions:
                 self._buy(code, per, d, reason)
@@ -815,19 +835,33 @@ class _RebalanceEngine:
         self.center_mv = per
 
     def _deviation_check(self, d):
-        """偏差网格调仓（非周期，逐日触发）: 持仓市值相对「市值中枢」偏离 > 阈值时调回中枢。
+        """偏差网格调仓（非周期，逐日触发）: 持仓市值相对「基准市值」偏离 > 阈值时调回基准。
 
         与 _periodic_rebalance 的边界:
-          - 本函数: 每日检查、按「固定市值中枢」判定，用于高抛低吸; 与总资产规模无关。
+          - 本函数: 每日检查、按「基准市值」判定，用于高抛低吸。
           - 定期再平衡: 周期触发、按「占总资产比例」判定，用于把仓位拉回目标比例。
-        关键口径: 偏离 = 当前持仓市值 / 市值中枢 - 1 (相对市值, 非权重百分点)。
-        例: 中枢 45 万, 标的上涨后市值 52 万 → 偏离 +15.6% → 卖出 7 万回到 45 万。
+        关键口径: 偏离 = 当前持仓市值 / 基准市值 - 1 (相对市值, 非权重百分点)。
+        基准由 deviation_basis 决定:
+          - dynamic(默认): 基准 = 当日总资产 × weight_fraction / 实际持仓数,
+            逐日刷新并回写 center_mv, 换股与现金保护沿用同一口径;
+          - center(旧口径): 基准 = 建仓/换股/再平衡时确定的固定市值中枢, 不随净值变动。
+        例(dynamic): 总资产从 100 万涨到 115 万, 2 只持仓 → 基准从 45 万升到 51.75 万,
+        只有市值超过 51.75 万 × 1.15 才卖出超出部分; 不会像固定 45 万那样把仓位逐步卖空。
         这样单边上涨/下跌行情也能持续触发, 不会像「权重偏离」那样因 90% 仓位下
         价格涨 15% 权重只变动约 1 个百分点而长期空转。
         """
-        base = self.center_mv
-        if base <= 0:
-            return
+        if self.dev_basis == "dynamic":
+            tv = self._total_value(d)
+            n = max(len(self.positions), 1)
+            base = tv * self.weight_fraction / n
+            if base <= 0:
+                return
+            # 回写中枢: 换股的买入基准与现金保护的单次调仓需求同步跟随净值
+            self.center_mv = base
+        else:
+            base = self.center_mv
+            if base <= 0:
+                return
         sells, buys = [], []
         for code, pos in list(self.positions.items()):
             px = self._price(code, d)
@@ -936,6 +970,7 @@ class _RebalanceEngine:
                 "initial_position_ratio": round(self.initial_ratio, 6),
                 "years": round(years, 4),
                 "universe_size": len(self.symbols),
+                "deviation_basis": self.dev_basis,
                 # 现金安全垫保护: 参数 + 触发统计 + 逐次审计记录
                 "cash_guard": {
                     "enabled": bool(self.guard_enabled),
@@ -1084,15 +1119,18 @@ def validate_result(result: dict, params: dict) -> list[dict]:
         "detail": detail,
     })
 
-    dev_trades = [t for t in trades if "4%" in str(t.get("reason", ""))]
+    # 阈值随参数变化: 旧实现硬编码 "4%", 默认阈值改成 15% 后形同虚设(永远 0 笔)
+    dev_th = float(p["deviation_threshold"])
+    floor_dev = dev_th * 0.9
+    dev_trades = [t for t in trades if "偏差调仓" in str(t.get("reason", ""))]
     # 偏离取绝对值: 卖出为 +偏离, 买入为 -偏离, 两者都应在阈值附近
     bad_dev = [t for t in dev_trades
                if (t.get("dev_before") is None
-                   or abs(float(t.get("dev_before"))) < 0.035 - 1e-9)]
+                   or abs(float(t.get("dev_before"))) < floor_dev - 1e-9)]
     checks.append({
-        "name": "4%偏差调仓实际偏离≥3.5%",
+        "name": f"偏差调仓实际偏离≥{floor_dev:.1%}",
         "passed": len(bad_dev) == 0,
-        "detail": (f"共 {len(dev_trades)} 笔 4% 偏差调仓，"
+        "detail": (f"共 {len(dev_trades)} 笔 {dev_th:.0%} 偏差调仓，"
                    f"不合格 {len(bad_dev)} 笔"),
     })
 

@@ -195,8 +195,9 @@ class EtfRebalanceTest(unittest.TestCase):
         self.assertEqual(r["meta"]["rank_metric_effective"], "momentum")
         self.assertTrue(r["meta"]["rank_metric_fallback_reason"])
 
-    # ---------- 6: 4% 偏差调仓 ----------
+    # ---------- 6: 偏差调仓 (固定中枢口径) ----------
     def test_deviation_trade_after_surge(self):
+        """center 口径回归: 卖出后仍回到建仓时的固定市值中枢"""
         dates = pd.bdate_range("2019-01-01", periods=400)
         flat = np.ones(400)
         surge = flat.copy()
@@ -206,6 +207,7 @@ class EtfRebalanceTest(unittest.TestCase):
                           amounts={"sh513100": 5e8, "sh513500": 5e8})
         params = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
                       top_n=2, weight_fraction=0.75, deviation_threshold=0.04,
+                      deviation_basis="center",
                       min_history=40,
                       rank_check_freq="off", rebalance_period="off")
         r = er.run_etf_rebalance(feat, params)
@@ -266,6 +268,7 @@ class EtfRebalanceTest(unittest.TestCase):
         feat = build_feat(dates, closes, amounts={c: 5e8 for c in closes})
         params = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
                       top_n=1, weight_fraction=0.75, deviation_threshold=0.04,
+                      deviation_basis="center",
                       min_history=40, cash_guard_enabled=False,
                       rank_check_freq="off", rebalance_period="1y")
         return er.run_etf_rebalance(feat, params)
@@ -363,6 +366,8 @@ class EtfRebalanceTest(unittest.TestCase):
         feat = build_feat(dates, {"sh513100": px}, amounts={"sh513100": 5e8})
         params = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
                       top_n=1, weight_fraction=0.95, min_history=40,
+                      # 资金不足是固定中枢口径的特征, 用 center 回归该风险如实被统计
+                      deviation_basis="center",
                       rank_check_freq="off", rebalance_period="off")
         r = er.run_etf_rebalance(feat, params)
         # 现金不允许为负 (买入必须受可用资金约束)
@@ -412,6 +417,8 @@ class CashGuardTest(unittest.TestCase):
         feat = build_feat(dates, {"sh513100": px}, amounts={"sh513100": 5e8})
         params = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
                       top_n=1, weight_fraction=0.95, min_history=40,
+                      # 现金保护是独立风控, 用固定中枢口径回归其原始行为
+                      deviation_basis="center",
                       rank_check_freq="off", rebalance_period="off")
         params.update(over)
         r = er.run_etf_rebalance(feat, params)
@@ -462,6 +469,100 @@ class CashGuardTest(unittest.TestCase):
         r = self._run(rising=False)[0]
         self.assertEqual(r["meta"]["cash_guard_log"], [])
         self.assertGreaterEqual(int(r["meta"]["cash_short_skips"]), 1)
+
+
+class DynamicBasisTest(unittest.TestCase):
+    """偏差基准口径 (2026-11-29): dynamic 跟随总资产 / center 固定在建仓市值"""
+
+    def setUp(self):
+        self._p_name = mock.patch.object(er, "_etf_name_map", return_value=NAMES)
+        self._p_prem = mock.patch.object(er, "_load_premium_map", return_value={})
+        self._p_val = mock.patch.object(er, "_load_valuation_maps", return_value={})
+        self._p_name.start()
+        self._p_prem.start()
+        self._p_val.start()
+
+    def tearDown(self):
+        self._p_name.stop()
+        self._p_prem.stop()
+        self._p_val.stop()
+
+    def test_default_basis_is_dynamic(self):
+        self.assertEqual(er.default_params()["deviation_basis"], "dynamic")
+
+    def test_dynamic_basis_follows_total_assets(self):
+        """暴涨后调仓, 基准 = 当日总资产 × 仓位 / 持仓数 (而非建仓时的固定市值)"""
+        dates = pd.bdate_range("2019-01-01", periods=400)
+        flat = np.ones(400)
+        surge = flat.copy()
+        surge[300:] *= 1.30
+        feat = build_feat(dates, {"sh513100": surge, "sh513500": flat},
+                          amounts={"sh513100": 5e8, "sh513500": 5e8})
+        params = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
+                      top_n=2, weight_fraction=0.75, deviation_threshold=0.04,
+                      deviation_basis="dynamic", min_history=40,
+                      cash_guard_enabled=False,
+                      rank_check_freq="off", rebalance_period="off")
+        r = er.run_etf_rebalance(feat, params)
+        sells = [t for t in r["trades"]
+                 if "偏差调仓" in t["reason"] and t["code"] == "sh513100"]
+        self.assertTrue(sells, "暴涨后应触发偏差调仓卖出")
+        t = sells[-1]
+        row = [h for h in r["holdings_log"]
+               if h["date"] == t["date"] and h["code"] == "sh513100"]
+        self.assertTrue(row)
+        base = row[-1]["total_value"] * 0.75 / 2
+        self.assertLess(abs(row[-1]["market_value"] / base - 1), 0.03,
+                        f"调仓后市值应回到当日基准 {base:.0f}, "
+                        f"实际 {row[-1]['market_value']:.0f}")
+        # 基准必须高于建仓时的 37.5 万 (总资产因上涨而增长)
+        self.assertGreater(base, 1_000_000 * 0.75 / 2 * 1.01)
+
+    def test_dynamic_keeps_cash_cushion(self):
+        """长期上涨中 dynamic 的现金垫与期末仓位都优于固定中枢口径"""
+        dates = pd.bdate_range("2014-12-01", periods=2900)
+        t = np.arange(2900, dtype=float)
+        # 30% 年化 + 周期波动, 避免单边直线造成的极端场景
+        px = np.exp(0.30 * t / 252.0) * (1 + 0.12 * np.sin(t / 60.0))
+        feat = build_feat(dates, {"sh513100": px}, amounts={"sh513100": 5e8})
+        base_p = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
+                      top_n=1, weight_fraction=0.90, deviation_threshold=0.15,
+                      min_history=250, rank_check_freq="off", rebalance_period="off")
+        out = {}
+        for basis in ("center", "dynamic"):
+            r = er.run_etf_rebalance(feat, dict(base_p, deviation_basis=basis))
+            cash_r = r["curve"]["cash"] / r["curve"]["value"]
+            out[basis] = (float(cash_r.min()), float(1 - cash_r.iloc[-1]),
+                          int(r["meta"]["cash_short_skips"]))
+        # 固定中枢口径靠不断削仓累积现金, 所以比现金绝对值没有意义;
+        # 真正的改进在于「期末仓位不再被削薄」且「补仓不再因缺钱放弃」
+        self.assertGreater(out["dynamic"][1], out["center"][1] + 0.05,
+                           f"期末仓位未改善: {out}")
+        self.assertEqual(out["dynamic"][2], 0, "dynamic 口径不应出现补仓资金不足")
+
+    def test_rank_swap_uses_current_equity(self):
+        """换股后按当日总资产买入, 仓位不因沿用旧中枢而衰减"""
+        dates = pd.bdate_range("2019-01-02", periods=800)
+        t = np.arange(800, dtype=float)
+        g = np.exp(0.30 / 252.0)
+        # 前 300 天 a 强 b 平, 之后 a 转弱 b 转强 → 动量排序会触发换股
+        a = np.where(t < 300, g ** t, np.maximum(g ** 300 * (1 - 0.0015 * (t - 300)), 0.3))
+        b = np.where(t < 300, 1.0, g ** np.maximum(t - 300, 0))
+        feat = build_feat(dates, {"sh513100": a, "sh513500": b},
+                          amounts={"sh513100": 5e8, "sh513500": 5e8})
+        params = dict(start=str(dates[0].date()), end=str(dates[-1].date()),
+                      top_n=1, weight_fraction=0.90, deviation_threshold=0.15,
+                      deviation_basis="dynamic", min_history=60,
+                      cash_guard_enabled=False,
+                      rank_check_freq="3m", rebalance_period="off")
+        r = er.run_etf_rebalance(feat, params)
+        swaps = [x for x in r["trades"] if "换股" in x["reason"]]
+        self.assertTrue(swaps, "应产生换股交易")
+        curve = r["curve"]
+        pos = 1 - curve["cash"] / curve["value"]
+        # 旧实现换股后一路衰减到 40% 以下; dynamic 应长期维持在目标仓位附近
+        self.assertGreater(float(pos.tail(200).min()), 0.45,
+                           "换股后仓位发生了衰减")
 
 
 if __name__ == "__main__":

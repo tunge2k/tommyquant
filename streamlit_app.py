@@ -1772,7 +1772,8 @@ BT_PARAM_DEFAULTS = {
     # 仓位 75%→95% 减少现金拖累, 偏差 4%→15% 减少噪声交易, 关闭年度换股避免追高;
     # 后续 95%→90%: 对照回测 85/90/95% 补仓放弃 0/1/76 次, 90% 为收益与现金垫折中
     "erc_metric": "momentum", "erc_top_n": 2, "erc_weight_pct": 90,
-    "erc_dev_pct": 15, "erc_rank_freq": "off", "erc_rebal_period": "1y",
+    "erc_dev_pct": 15, "erc_dev_basis": "dynamic",
+    "erc_rank_freq": "off", "erc_rebal_period": "1y",
     "erc_min_amount": 0.01, "erc_min_history": 250,
     # 现金安全垫保护: 余额低于「倍数 × 单次偏差调仓所需资金」时, 卖出调仓额外加卖
     "erc_cash_guard": True, "erc_guard_mult": 4.0, "erc_guard_max_extra": 50,
@@ -1989,6 +1990,7 @@ _APPLY_KEYS = {
                  "etf_ret20_min", "etf_ret60_min", "etf_overseas_only",
                  "etf_abs_mom_days", "etf_abs_mom_min"),
     "ETF调仓策略": ("erc_metric", "erc_top_n", "erc_weight_pct", "erc_dev_pct",
+                    "erc_dev_basis",
                     "erc_rank_freq", "erc_rebal_period", "erc_min_amount",
                     "erc_min_history", "erc_cash_guard", "erc_guard_mult",
                     "erc_guard_max_extra"),
@@ -2175,7 +2177,10 @@ def _cost_str() -> str:
             f"|limit:{int(lr['enforce'])}{int(lr['strict_open'])}{int(lr['use_st'])}")
 
 
-BACKTEST_LOGIC_VERSION = 17  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
+BACKTEST_LOGIC_VERSION = 18  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
+# v18: 「ETF调仓策略」偏差基准默认改为 dynamic(当日总资产×仓位/持仓数, 跟随净值),
+#      替代会持续削仓的固定市值中枢; 同时修复 _rank_swap 沿用旧 center_mv 导致
+#      换股后仓位衰减; 验收清单的偏差校验改为按实际阈值匹配(原先硬编码 4% 已失效)
 # v15: ETF 趋势止损加确认周数 (etf_ma30_exit_confirm 默认 2): MA30 走弱需连续 2 个
 #      已完成周成立才清仓, 过滤长牛中的单周假摔; 1 = 原 v14 行为
 # v7: 取消「标的列表」，改由「持仓数」决定仓位数；清仓当日即按当日排名补位
@@ -2268,6 +2273,8 @@ def _bt_params(strategy_key, initial, hold, top, lu_pct, start_d, end_d) -> dict
             "top_n": int(ss.get("erc_top_n", 2)),
             "weight_fraction": float(ss.get("erc_weight_pct", 90)) / 100.0,
             "deviation_threshold": float(ss.get("erc_dev_pct", 15)) / 100.0,
+            # 偏差基准: dynamic = 当日总资产×仓位/持仓数(跟随净值, 默认); center = 固定中枢
+            "deviation_basis": str(ss.get("erc_dev_basis", "dynamic")),
             "rank_metric": str(ss.get("erc_metric", "momentum")),
             "rank_check_freq": str(ss.get("erc_rank_freq", "off")),
             "rebalance_period": str(ss.get("erc_rebal_period", "1y")),
@@ -4397,6 +4404,8 @@ elif page == "backtest":
         _summary_parts.append(f"排序:{_mlabel}")
         _summary_parts.append(f"仓位{int(st.session_state.get('erc_weight_pct', 90))}%")
         _summary_parts.append(f"±{int(st.session_state.get('erc_dev_pct', 15))}%调仓")
+        if st.session_state.get("erc_dev_basis", "dynamic") == "dynamic":
+            _summary_parts.append("偏差基准:跟随净值")
         _rk_lbl = {"1y": "每年换股", "6m": "每半年换股", "3m": "每季换股",
                    "1m": "每月换股", "off": "不换股",
                    "yearly": "每年换股", "quarterly": "每季换股",
@@ -4690,7 +4699,16 @@ elif page == "backtest":
                                                        "2y": "每两年", "off": "不强制"}[v],
                                 key=_rbd, help="距上次再平衡满一个周期后把持仓占比拉回目标仓位，"
                                                "周期按实际持有时间计算")
-                st.caption("本策略不设趋势止损（用户确认口径），仅靠偏差调仓 + 定期换股 + 定期再平衡控制风险。")
+                _bs = st.columns([1.4, 2.6])
+                _bs[0].selectbox(
+                    "偏差基准", options=["dynamic", "center"],
+                    format_func=lambda v: {"dynamic": "跟随总资产（推荐）",
+                                           "center": "固定市值中枢（旧口径）"}[v],
+                    key=_draft("erc_dev_basis", "dynamic"),
+                    help="dynamic: 基准 = 当日总资产 × 仓位 / 持仓数, 随净值抬升, "
+                         "单边上涨只卖超出目标权重的部分, 现金垫不会被抽干; "
+                         "center: 固定在建仓市值, 上涨时会被反复削仓。")
+                _bs[1].caption("本策略不设趋势止损（用户确认口径），仅靠偏差调仓 + 定期换股 + 定期再平衡控制风险。")
                 _g = st.columns([1.2, 1, 1, 1.6])
                 _g[0].checkbox("现金安全垫保护", key=_draft("erc_cash_guard", True),
                                help="可用余额低于预警值时，卖出调仓会自动多卖一部分补足现金垫；"
