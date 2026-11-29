@@ -92,7 +92,7 @@ _start_feat_watcher()
 
 # 研究阶段: 界面暴露「ETF策略」与「市值策略(股票)」两个入口, 共用 MarketCapStrategy 引擎
 # 顺序即界面顺序, 第一项为默认选中: ETF 在前 (2026-11-24 用户要求)
-VISIBLE_STRATEGIES = ("ETF策略", "ETF调仓策略", "市值策略")
+VISIBLE_STRATEGIES = ("ETF策略", "ETF调仓策略", "ETF网格策略", "市值策略")
 # 走 MarketCapStrategy 类的策略: 参数由 _bt_params 组装, 不依赖 STRATEGIES 函数表
 CLASS_STRATEGIES = ("市值策略", "ETF策略")
 STRATEGY_NAMES = ([k for k in STRATEGIES if k in VISIBLE_STRATEGIES]
@@ -138,9 +138,7 @@ FILL_REASON_LABELS = {
     "rank_drop": "排名跌出换股",
     "hold_expire": "持有到期",
     "limit_up": "涨停卖出",
-    "底仓建仓": "底仓建仓",
-    "网格买入": "下跌达格子买入",
-    "网格卖出": "上涨达格子卖出",
+    "现金安全垫补足": "现金保护加卖",
 }
 
 
@@ -1768,11 +1766,21 @@ BT_PARAM_DEFAULTS = {
     "etf_ret20_min": 0, "etf_ret60_min": 0,
     # 选品范围: 只做跨境(外盘)ETF, 剔除港股系 (恒生/港股通/H股/中概)
     "etf_overseas_only": True,
-    # ETF 调仓策略 (纯价格网格): 首日按成交额建仓 50% 底仓, 之后只按相对
-    # 上一次成交价的涨跌格子低买高卖; 不使用指标信号/止损/换股/定期再平衡
-    "erc_top_n": 2, "erc_base_weight_pct": 50,
-    "erc_grid_pct": 4.0, "erc_safety_k": 2.0, "erc_n0": 3,
+    # ETF 调仓策略 (独立策略: 可配置排序指标 + 偏差网格调仓 + 可配换股 + 目标仓位再平衡)
+    # 与「ETF策略」的区别: 无趋势止损(用户 2026-11-28 确认的口径), 纯规则化调仓
+    # 2026-11-28 参数包: 对比「513100 买入持有」后收紧默认值——
+    # 仓位 75%→95% 减少现金拖累, 偏差 4%→15% 减少噪声交易, 关闭年度换股避免追高;
+    # 后续 95%→90%: 对照回测 85/90/95% 补仓放弃 0/1/76 次, 90% 为收益与现金垫折中
+    "erc_metric": "momentum", "erc_top_n": 2, "erc_weight_pct": 90,
+    "erc_dev_pct": 15, "erc_dev_basis": "center",
+    "erc_rank_freq": "off", "erc_rebal_period": "1y",
     "erc_min_amount": 0.01, "erc_min_history": 250,
+    # 现金安全垫保护: 余额低于「倍数 × 单次偏差调仓所需资金」时, 卖出调仓额外加卖
+    "erc_cash_guard": True, "erc_guard_mult": 4.0, "erc_guard_max_extra": 50,
+    # ETF 网格策略 (研究独立策略, 2026-11-29): 只由价格触发, 无指标信号/止损/换股;
+    # 与「ETF调仓策略」互不影响, 默认参数取 513100 单标的对照的中性值
+    "eg_top_n": 2, "eg_base_weight_pct": 50, "eg_grid_pct": 4,
+    "eg_safety_k": 2.0, "eg_n0": 3, "eg_min_amount": 0.01, "eg_min_history": 250,
 }
 for _k, _v in BT_PARAM_DEFAULTS.items():
     st.session_state.setdefault(_k, _v)
@@ -1796,7 +1804,7 @@ def _bt_settings_snapshot() -> dict:
 # 迁移版本号: 一次性迁移守卫。
 # 旧实现每次会话都按「值 == 旧默认值」改写, 用户手动选成旧默认值(如 MA30回看=8、
 # 持仓数=2)会被静默改回, 表现为「改了设置没用」——必须只迁移一次。
-_BT_MIG_VER = "v21"
+_BT_MIG_VER = "v20"
 
 
 def _load_bt_settings():
@@ -1845,16 +1853,24 @@ def _load_bt_settings():
             # v14: 仅迁移旧默认流动性门槛; 早期跨境 ETF 成交额远低于 0.5 亿
             if saved.get("etf_min_amount", 0.01) == 0.5:
                 saved["etf_min_amount"] = 0.01
-        # 2026-11-29 策略替换: 旧偏差网格的目标仓位/阈值语义不能迁入纯价格网格。
-        # 新参数统一从已确认默认值开始；持仓数、成交额与历史长度仍同义，保留用户设置。
-        saved["erc_base_weight_pct"] = 50
-        saved["erc_grid_pct"] = 4.0
-        saved["erc_safety_k"] = 2.0
-        saved["erc_n0"] = 3
-        for _old in ("erc_metric", "erc_weight_pct", "erc_dev_pct", "erc_dev_basis",
-                     "erc_rank_freq", "erc_rebal_period", "erc_cash_guard",
-                     "erc_guard_mult", "erc_guard_max_extra"):
-            saved.pop(_old, None)
+        # 2026-11-29 基准回退迁移: v18 曾把 erc_dev_basis 默认设为 dynamic, 但小阈值
+        # 配置下网格会被钝化(用户参数 375.18% → 359.66%), 已回退默认; 被动存下的
+        # dynamic 一并改回 center, 用户后续手动选择不再被覆盖(迁移只跑一次)
+        if saved.get("erc_dev_basis") == "dynamic":
+            saved["erc_dev_basis"] = "center"
+        # 2026-11-28 参数包迁移: 「ETF调仓策略」旧默认 (3只/75%/4%/每年换股)
+        # 升级为 (2只/95%/15%/不换股); 只迁移仍等于旧默认的值, 用户自定义值不动
+        if saved.get("erc_top_n") == 3:
+            saved["erc_top_n"] = 2
+        if saved.get("erc_weight_pct") == 75:
+            saved["erc_weight_pct"] = 95
+        if saved.get("erc_dev_pct") == 4:
+            saved["erc_dev_pct"] = 15
+        if saved.get("erc_rank_freq") in ("1y", "yearly"):
+            saved["erc_rank_freq"] = "off"
+        # 2026-11-28 目标仓位迁移: 95%→90% (85/90/95% 对照: 补仓放弃 0/1/76 次)
+        if saved.get("erc_weight_pct") == 95:
+            saved["erc_weight_pct"] = 90
         try:
             data_store.set_setting("bt_settings_mig", _BT_MIG_VER)
         except Exception:
@@ -1915,18 +1931,41 @@ def _settings_from_params(strategy_key: str, p: dict) -> dict:
     if strategy_key == "ETF调仓策略":
         if p.get("top_n") is not None:
             out["erc_top_n"] = int(p["top_n"])
-        if p.get("base_weight") is not None:
-            out["erc_base_weight_pct"] = int(round(float(p["base_weight"]) * 100))
-        if p.get("grid_size") is not None:
-            out["erc_grid_pct"] = float(p["grid_size"]) * 100
-        if p.get("safety_k") is not None:
-            out["erc_safety_k"] = float(p["safety_k"])
-        if p.get("n0") is not None:
-            out["erc_n0"] = int(p["n0"])
+        if p.get("weight_fraction") is not None:
+            out["erc_weight_pct"] = int(round(float(p["weight_fraction"]) * 100))
+        if p.get("deviation_threshold") is not None:
+            out["erc_dev_pct"] = int(round(float(p["deviation_threshold"]) * 100))
+        if p.get("rank_metric"):
+            out["erc_metric"] = p["rank_metric"]
+        if p.get("rank_check_freq"):
+            out["erc_rank_freq"] = p["rank_check_freq"]
+        if p.get("rebalance_period"):
+            out["erc_rebal_period"] = p["rebalance_period"]
         if p.get("min_amount") is not None:
             out["erc_min_amount"] = p["min_amount"]
         if p.get("min_history") is not None:
             out["erc_min_history"] = int(p["min_history"])
+        if p.get("cash_guard_enabled") is not None:
+            out["erc_cash_guard"] = bool(p["cash_guard_enabled"])
+        if p.get("cash_guard_mult") is not None:
+            out["erc_guard_mult"] = float(p["cash_guard_mult"])
+        if p.get("cash_guard_max_extra") is not None:
+            out["erc_guard_max_extra"] = int(round(float(p["cash_guard_max_extra"]) * 100))
+    elif strategy_key == "ETF网格策略":
+        if p.get("top_n") is not None:
+            out["eg_top_n"] = int(p["top_n"])
+        if p.get("base_weight") is not None:
+            out["eg_base_weight_pct"] = int(round(float(p["base_weight"]) * 100))
+        if p.get("grid_size") is not None:
+            out["eg_grid_pct"] = int(round(float(p["grid_size"]) * 100))
+        if p.get("safety_k") is not None:
+            out["eg_safety_k"] = float(p["safety_k"])
+        if p.get("n0") is not None:
+            out["eg_n0"] = int(p["n0"])
+        if p.get("min_amount") is not None:
+            out["eg_min_amount"] = p["min_amount"]
+        if p.get("min_history") is not None:
+            out["eg_min_history"] = int(p["min_history"])
     return out
 
 
@@ -1974,8 +2013,13 @@ _APPLY_KEYS = {
                  "etf_max_dd_th", "etf_ma60_up",
                  "etf_ret20_min", "etf_ret60_min", "etf_overseas_only",
                  "etf_abs_mom_days", "etf_abs_mom_min"),
-    "ETF调仓策略": ("erc_top_n", "erc_base_weight_pct", "erc_grid_pct",
-                    "erc_safety_k", "erc_n0", "erc_min_amount", "erc_min_history"),
+    "ETF调仓策略": ("erc_metric", "erc_top_n", "erc_weight_pct", "erc_dev_pct",
+                    "erc_dev_basis",
+                    "erc_rank_freq", "erc_rebal_period", "erc_min_amount",
+                    "erc_min_history", "erc_cash_guard", "erc_guard_mult",
+                    "erc_guard_max_extra"),
+    "ETF网格策略": ("eg_top_n", "eg_base_weight_pct", "eg_grid_pct",
+                    "eg_safety_k", "eg_n0", "eg_min_amount", "eg_min_history"),
 }
 
 # 函数式策略: 引擎参数名 -> 界面 session_state 键
@@ -2159,9 +2203,7 @@ def _cost_str() -> str:
             f"|limit:{int(lr['enforce'])}{int(lr['strict_open'])}{int(lr['use_st'])}")
 
 
-BACKTEST_LOGIC_VERSION = 20  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
-# v20: 「ETF调仓策略」替换为纯价格网格: 50%底仓 + g/k/N0 + 最长同向段 nb/ns;
-#      废弃指标信号、偏差基准、止损、换股、定期再平衡与现金安全垫加卖。
+BACKTEST_LOGIC_VERSION = 19  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
 # v19: 偏差基准默认回退为 center。v18 的 dynamic 在小阈值配置下会把偏离按总资产
 #      稀释(5% 阈值≈价格涨 31% 才触发), 实测用户参数 375.18% → 359.66%;
 #      仅 top_n=2/15%/年再平衡的大阈值配置下 dynamic 更优。default_params 同步回退。
@@ -2258,12 +2300,33 @@ def _bt_params(strategy_key, initial, hold, top, lu_pct, start_d, end_d) -> dict
             "start": str(start_d)[:10],
             "end": str(end_d)[:10],
             "top_n": int(ss.get("erc_top_n", 2)),
-            "base_weight": float(ss.get("erc_base_weight_pct", 50)) / 100.0,
-            "grid_size": float(ss.get("erc_grid_pct", 4.0)) / 100.0,
-            "safety_k": float(ss.get("erc_safety_k", 2.0)),
-            "n0": int(ss.get("erc_n0", 3)),
+            "weight_fraction": float(ss.get("erc_weight_pct", 90)) / 100.0,
+            "deviation_threshold": float(ss.get("erc_dev_pct", 15)) / 100.0,
+            # 偏差基准: center = 固定市值中枢(默认); dynamic = 当日总资产×仓位/持仓数
+            # (不削仓, 但会把偏离按总资产稀释, 小阈值下网格近乎失效, 仅大阈值更优)
+            "deviation_basis": str(ss.get("erc_dev_basis", "center")),
+            "rank_metric": str(ss.get("erc_metric", "momentum")),
+            "rank_check_freq": str(ss.get("erc_rank_freq", "off")),
+            "rebalance_period": str(ss.get("erc_rebal_period", "1y")),
             "min_amount": float(ss.get("erc_min_amount", 0.01)),
             "min_history": int(ss.get("erc_min_history", 250)),
+            "overseas_only": True,
+            "cash_guard_enabled": bool(ss.get("erc_cash_guard", True)),
+            "cash_guard_mult": float(ss.get("erc_guard_mult", 4.0)),
+            "cash_guard_max_extra": float(ss.get("erc_guard_max_extra", 50)) / 100.0,
+        })
+    elif strategy_key == "ETF网格策略":
+        p.update({
+            "initial_capital": int(float(initial)),
+            "start": str(start_d)[:10],
+            "end": str(end_d)[:10],
+            "top_n": int(ss.get("eg_top_n", 2)),
+            "base_weight": float(ss.get("eg_base_weight_pct", 50)) / 100.0,
+            "grid_size": float(ss.get("eg_grid_pct", 4)) / 100.0,
+            "safety_k": float(ss.get("eg_safety_k", 2.0)),
+            "n0": int(ss.get("eg_n0", 3)),
+            "min_amount": float(ss.get("eg_min_amount", 0.01)),
+            "min_history": int(ss.get("eg_min_history", 250)),
             "overseas_only": True,
         })
     elif strategy_key in _FN_PARAM_MAP:
@@ -2281,11 +2344,17 @@ def _bt_sig(params: dict) -> str:
 def _run_backtest_params(strategy_key, params, feat_data):
     """按参数跑回测 (市值/ETF 策略走同一个 MarketCapStrategy, 只是 pool_type 不同)"""
     if strategy_key == "ETF调仓策略":
-        # 独立纯价格网格引擎: 首日成交额建仓, 之后仅按价格格子与同向计数交易
+        # 独立引擎: 可配置排序指标 + 偏差网格调仓 + 定期换股 + 目标仓位再平衡 (无止损)
         import etf_rebalance
         _p = dict(params)
         _p["cost"] = get_cost_params()   # params["cost"] 只是缓存指纹串, 这里换成真实成本参数
         return etf_rebalance.run_etf_rebalance(feat_data, _p)
+    if strategy_key == "ETF网格策略":
+        # 独立研究引擎: 纯价格网格, 无指标信号/止损/换股/定期再平衡
+        import etf_grid
+        _p = dict(params)
+        _p["cost"] = get_cost_params()
+        return etf_grid.run_etf_grid(feat_data, _p)
     if strategy_key in CLASS_STRATEGIES:
         mc = MarketCapStrategy(
             top_n=params["top_n"],
@@ -2414,31 +2483,105 @@ _CFG_KEYS = ("sd_cap_max", "sd_ret20", "sd_ma20", "sd_ma60",
 
 
 def _render_etf_rebalance_validation(result: dict, params: dict):
-    """纯价格网格的触发、计数、底仓与现金校验摘要。"""
+    """「ETF调仓策略」内置校验: 回测年限 / 初始仓位 / 调仓规则 逐项判定 + meta 摘要"""
     try:
         import etf_rebalance as _erc
     except Exception:
         return
     meta = result.get("meta") or {}
     if meta:
+        _eff = meta.get("rank_metric_effective", params.get("rank_metric", ""))
+        _fb = meta.get("rank_metric_fallback_reason")
         st.caption(
-            f"纯价格网格 · 回测 {float(meta.get('years', 0)):.1f} 年"
-            f" · 网格买入 {meta.get('grid_buys', 0)} 笔 / 卖出 {meta.get('grid_sells', 0)} 笔"
-            f" · 分母非正跳过 {meta.get('denominator_skips', 0)} 次"
-            f" · 资金不足跳过 {meta.get('cash_short_skips', 0)} 次"
-            f" · 初始底仓 {float(meta.get('initial_position_ratio', 0)) * 100:.1f}%"
-            f" · 固定标的 {len(meta.get('selected_codes') or [])} 只")
+            f"排序指标：{_eff}" + (f"（自动回退：{_fb}）" if _fb else "")
+            + f" · 回测年限 {float(meta.get('years', 0)):.1f} 年"
+            + f" · 定期换股 {meta.get('annual_swaps', 0)} 次"
+            + f" · 偏差调仓 {meta.get('deviation_trades', 0)} 笔"
+            + (f" · 资金不足跳过 {meta['cash_short_skips']} 次"
+               if meta.get("cash_short_skips") else "")
+            + f" · 初始仓位 {float(meta.get('initial_position_ratio', 0)) * 100:.1f}%"
+            + f" · 标的池 {meta.get('universe_size', 0)} 只")
+        # 现金安全垫保护: 参数 + 触发统计 + 逐次审计记录
+        _cg = meta.get("cash_guard") or {}
+        _cg_log = meta.get("cash_guard_log") or []
+        if _cg.get("enabled"):
+            st.caption(
+                f"🛡 现金安全垫保护：预警 {float(_cg.get('mult', 0)):.1f}×单次偏差调仓需求"
+                f"（阈值 {float(_cg.get('threshold', 0)):,.0f} 元）"
+                f" · 触发 {int(_cg.get('triggers', 0) or 0)} 次"
+                + (f" · 额外卖出 {float(_cg.get('extra_sell_amount', 0)):,.0f} 元"
+                   if _cg_log else "")
+                + f" · 单次额外上限 {float(_cg.get('max_extra', 0)):.0%}")
+            if _cg_log:
+                with st.expander(f"🛡 现金保护触发记录（{len(_cg_log)} 次）", expanded=False):
+                    _cg_df = pd.DataFrame(_cg_log).rename(columns={
+                        "date": "日期", "code": "标的", "trigger_cash": "触发时余额",
+                        "threshold": "预警阈值", "planned_qty": "原计划卖出(股)",
+                        "extra_qty": "额外卖出(股)", "actual_qty": "实际卖出(股)",
+                        "extra_ratio": "额外比例", "extra_value": "补足现金",
+                        "target_position": "目标仓位", "position_pct_after": "执行后仓位",
+                        "cash_after": "执行后余额", "cash_ratio_after": "执行后现金比例",
+                        "unit_need": "单次调仓需求", "mult": "预警倍数",
+                    })
+                    _cols = [c for c in ("日期", "标的", "触发时余额", "预警阈值",
+                                         "原计划卖出(股)", "额外卖出(股)", "实际卖出(股)",
+                                         "额外比例", "补足现金", "目标仓位", "执行后仓位",
+                                         "执行后余额") if c in _cg_df.columns]
+                    _show = _cg_df[_cols].copy()
+                    if "额外比例" in _show.columns:
+                        _show["额外比例"] = _show["额外比例"].apply(
+                            lambda v: f"{float(v):.0%}")
+                    if "目标仓位" in _show.columns:
+                        _show["目标仓位"] = _show["目标仓位"].apply(
+                            lambda v: f"{float(v):.0%}")
+                    if "执行后仓位" in _show.columns:
+                        _show["执行后仓位"] = _show["执行后仓位"].apply(
+                            lambda v: f"{float(v):.0%}")
+                    st.dataframe(_show, use_container_width=True, hide_index=True)
     try:
         checks = _erc.validate_result(result, params)
     except Exception as _e:
         st.warning(f"校验模块执行失败：{_e}")
         return
-    if checks:
-        with st.expander("✅ 内置校验（回测年限 / 底仓 / 网格规则）", expanded=True):
-            rows = [{"校验项": c.get("name", ""),
-                     "结果": "✅ 通过" if c.get("passed") else "❌ 未通过",
-                     "详情": c.get("detail", "")} for c in checks]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    if not checks:
+        return
+    with st.expander("✅ 内置校验（回测年限 / 仓位 / 调仓规则）", expanded=True):
+        rows = [{"校验项": c.get("name", ""),
+                 "结果": "✅ 通过" if c.get("passed") else "❌ 未通过",
+                 "详情": c.get("detail", "")} for c in checks]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def _render_etf_grid_validation(result: dict, params: dict):
+    """「ETF网格策略」内置校验: 回测年限 / 底仓 / 价格触发 / 整数成交 逐项判定 + meta 摘要"""
+    try:
+        import etf_grid
+    except Exception:
+        return
+    meta = result.get("meta") or {}
+    if meta:
+        st.caption(
+            f"固定标的 {', '.join(meta.get('selected_codes') or []) or '无'}"
+            + f" · 回测年限 {float(meta.get('years', 0)):.1f} 年"
+            + f" · 网格买入 {meta.get('grid_buys', 0)} 笔 / 卖出 {meta.get('grid_sells', 0)} 笔"
+            + (f" · 分母非正跳过 {meta['denominator_skips']} 次"
+               if meta.get("denominator_skips") else "")
+            + (f" · 现金不足跳过 {meta['cash_short_skips']} 次"
+               if meta.get("cash_short_skips") else "")
+            + f" · 初始底仓 {float(meta.get('initial_position_ratio', 0)) * 100:.1f}%"
+            + f" · 标的池 {meta.get('universe_size', 0)} 只")
+    try:
+        checks = etf_grid.validate_grid_result(result, params)
+    except Exception as _e:
+        st.warning(f"校验模块执行失败：{_e}")
+        return
+    if not checks:
+        return
+    with st.expander("✅ 内置校验（回测年限 / 底仓 / 网格规则）", expanded=True):
+        rows = [{"校验项": c.get("name", ""),
+                 "结果": "✅ 通过" if c.get("passed") else "❌ 未通过",
+                 "详情": c.get("detail", "")} for c in checks]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 def _render_top_nav(cur_page: str, subtitle: str = None, cfg_toggle=None):
@@ -4250,7 +4393,7 @@ elif page == "backtest":
 
     def _default_of(name):
         # ETF 系策略统一默认 10 年区间 (ETF调仓策略额外多留 1 个月保证≥10年)
-        if name == "ETF调仓策略":
+        if name in ("ETF调仓策略", "ETF网格策略"):
             return DEFAULT_START_ERC
         return _etf_default if name == "ETF策略" else DEFAULT_START_MC
 
@@ -4263,13 +4406,13 @@ elif page == "backtest":
             st.session_state["backtest_start"] = _default_of(strategy_choice)
         st.session_state["_auto_start_strategy"] = strategy_choice
 
-    # 「ETF调仓策略」硬性要求: 回测年限不得低于 10 年 → 起点不足时自动前移(多留 30 天)
-    if strategy_choice == "ETF调仓策略":
+    # ETF 独立引擎策略硬性要求: 回测年限不得低于 10 年 → 起点不足时自动前移(多留 30 天)
+    if strategy_choice in ("ETF调仓策略", "ETF网格策略"):
         _need_start = pd.Timestamp(backtest_end) - pd.DateOffset(years=10, days=30)
         if pd.Timestamp(st.session_state["backtest_start"]) > _need_start:
             st.session_state["backtest_start"] = _need_start.strftime("%Y-%m-%d")
             backtest_start = _need_start.normalize()
-            st.info(f"ETF调仓策略要求回测年限≥10年，回测起点已自动前移到 {_need_start:%Y-%m-%d}")
+            st.info(f"{strategy_choice}要求回测年限≥10年，回测起点已自动前移到 {_need_start:%Y-%m-%d}")
 
     # ---------- 实时行情 expander (保留) ----------
     try:
@@ -4336,11 +4479,27 @@ elif page == "backtest":
         if st.session_state.get("etf_mkt_flow_guard"):
             _summary_parts.append("全市场资金流风控")
     elif strategy_choice == "ETF调仓策略":
-        _summary_parts.append(f"{st.session_state.get('erc_top_n', 2)}只外盘ETF·成交额建仓")
-        _summary_parts.append(f"底仓{int(st.session_state.get('erc_base_weight_pct', 50))}%")
-        _summary_parts.append(f"格子±{float(st.session_state.get('erc_grid_pct', 4.0)):g}%")
-        _summary_parts.append(f"k={float(st.session_state.get('erc_safety_k', 2.0)):g}")
-        _summary_parts.append(f"N0={int(st.session_state.get('erc_n0', 3))}")
+        import etf_rebalance as _erc
+        _mlabel = dict(_erc.list_metrics()).get(
+            st.session_state.get("erc_metric", "momentum"), "综合动量")
+        _summary_parts.append(f"{st.session_state.get('erc_top_n', 2)}只外盘ETF")
+        _summary_parts.append(f"排序:{_mlabel}")
+        _summary_parts.append(f"仓位{int(st.session_state.get('erc_weight_pct', 90))}%")
+        _summary_parts.append(f"±{int(st.session_state.get('erc_dev_pct', 15))}%调仓")
+        if st.session_state.get("erc_dev_basis", "center") == "dynamic":
+            _summary_parts.append("偏差基准:跟随净值")
+        _rk_lbl = {"1y": "每年换股", "6m": "每半年换股", "3m": "每季换股",
+                   "1m": "每月换股", "off": "不换股",
+                   "yearly": "每年换股", "quarterly": "每季换股",
+                   "monthly": "每月换股"}.get(
+                       st.session_state.get("erc_rank_freq", "off"), "不换股")
+        _summary_parts.append(_rk_lbl)
+    elif strategy_choice == "ETF网格策略":
+        _summary_parts.append(f"{st.session_state.get('eg_top_n', 2)}只外盘ETF")
+        _summary_parts.append(f"底仓{int(st.session_state.get('eg_base_weight_pct', 50))}%")
+        _summary_parts.append(f"格子±{int(st.session_state.get('eg_grid_pct', 4))}%")
+        _summary_parts.append(f"k={float(st.session_state.get('eg_safety_k', 2.0)):.1f}")
+        _summary_parts.append(f"N0={int(st.session_state.get('eg_n0', 3))}")
     elif strategy_choice != "市值策略":
         _summary_parts.append(f"{top_n}只")
         _summary_parts.append(f"持有{hold_days}天·涨停{limit_up_pct:.1f}%")
@@ -4376,7 +4535,9 @@ elif page == "backtest":
     # 否则 value=_cur_initial 这类引用会命中未赋值的本地变量 (UnboundLocalError)
     _cur_initial = initial_capital
     _cur_top_n = (st.session_state.get("etf_top_n", 2)
-                  if strategy_choice == "ETF策略" else top_n)
+                  if strategy_choice == "ETF策略"
+                  else st.session_state.get("eg_top_n", 2)
+                  if strategy_choice == "ETF网格策略" else top_n)
     _cur_hold = hold_days
     _cur_lup = limit_up_pct
 
@@ -4422,8 +4583,11 @@ elif page == "backtest":
             value=int(_cur_initial // 10000), step=10,
             format="%d", key="di_initial") * 10000
         if strategy_choice == "ETF调仓策略":
-            # 持仓数在下方「① 底仓与流动性」里以 erc_top_n 设置, 这里不重复出现
+            # 持仓数在下方「① 标的池与排序」里以 erc_top_n 设置, 这里不重复出现
             top_n = int(st.session_state.get("erc_top_n", 2))
+        elif strategy_choice == "ETF网格策略":
+            # 持仓数在下方「① 底仓与流动性」里以 eg_top_n 设置, 这里不重复出现
+            top_n = int(st.session_state.get("eg_top_n", 2))
         elif strategy_choice == "ETF策略":
             top_n = _r[1].number_input(
                 "ETF持仓数", min_value=1, max_value=30, value=int(_cur_top_n),
@@ -4439,19 +4603,20 @@ elif page == "backtest":
                 "持仓数", min_value=1, max_value=30, value=int(_cur_top_n),
                 step=1, format="%d", key="di_topn")
         _min_s = pd.Timestamp("2013-05-15")
-        if strategy_choice == "ETF调仓策略":
-            # 新策略硬性要求回测年限 ≥10 年, 起点选择器下限锁定 (终点 - 10 年 - 30 天)
+        if strategy_choice in ("ETF调仓策略", "ETF网格策略"):
+            # 独立引擎策略硬性要求回测年限 ≥10 年, 起点选择器下限锁定 (终点 - 10 年 - 30 天)
             _min_s = max(_min_s, pd.Timestamp(backtest_end) - pd.DateOffset(years=10, days=30))
         _dr = _r[2].date_input(
             "回测起点", value=backtest_start,
             min_value=_min_s.date(),
             max_value=datetime.now().date(), key="di_start",
-            help="最早 2013-05-15（境内首批跨境 ETF 上市起点）；ETF调仓策略自动锁定≥10年")
+            help="最早 2013-05-15（境内首批跨境 ETF 上市起点）；ETF 独立引擎策略自动锁定≥10年")
         _de = _r[3].date_input(
             "回测终点", value=backtest_end,
             min_value=pd.Timestamp("2013-05-15").date(),
             max_value=datetime.now().date(), key="di_end")
-        if strategy_choice not in CLASS_STRATEGIES and strategy_choice != "ETF调仓策略":
+        if (strategy_choice not in CLASS_STRATEGIES
+                and strategy_choice not in ("ETF调仓策略", "ETF网格策略")):
             _r2 = st.columns(4)
             hold_days = _r2[0].number_input(
                 "持有天数", min_value=1, max_value=30, value=int(_cur_hold),
@@ -4566,28 +4731,118 @@ elif page == "backtest":
                 _num("20日涨幅下限(%)", -10, 20, "etf_ret20_min", col=_f3[2], help="低于该值则剔除，0=仅要求不跌")
                 _num("60日涨幅下限(%)", -10, 20, "etf_ret60_min", col=_f3[3], help="低于该值则剔除，0=仅要求不跌")
         elif strategy_choice == "ETF调仓策略":
-            _v1, _v2 = st.tabs(["① 底仓与流动性", "② 纯价格网格"])
+            import etf_rebalance as _erc
+            _mopts = _erc.list_metrics()
+            _mkeys = [k for k, _ in _mopts]
+            _mlabels = dict(_mopts)
+            _specs = _erc.METRIC_SPECS
+            _v1, _v2 = st.tabs(["① 标的池与排序", "② 调仓与再平衡"])
             with _v1:
-                _a = st.columns(4)
-                _num("持仓数(只)", 1, 10, "erc_top_n", col=_a[0],
-                     help="首个建仓日按近20日成交额降序选取，之后永不换股")
-                _num("底仓比例(%)", 5, 100, "erc_base_weight_pct", step=5, col=_a[1],
-                     help="仅首日一次性等权建仓，默认 50%；不是后续定期维持的目标仓位")
+                _a = st.columns([1.6, 1, 1, 1])
+                _a[0].selectbox(
+                    "排序指标", options=_mkeys,
+                    format_func=lambda k: _mlabels.get(k, k) + (
+                        "" if _specs.get(k, {}).get("available", True)
+                        else "（无历史，自动回退）"),
+                    key=_draft("erc_metric", "momentum"),
+                    help="回测按该指标排序后取前 N 只；历史覆盖率不足会自动回退到综合动量，"
+                         "并在回测报告里标注实际使用的指标。PE/PB 为「跟踪指数」估值口径。")
+                _num("持仓数(只)", 1, 10, "erc_top_n", col=_a[1])
                 _num("成交额下限(亿)", 0.01, 5.0, "erc_min_amount", step=0.01, fmt="%.2f",
-                     col=_a[2], help="近20日日均成交额，仅用于流动性过滤与首日排名")
+                     col=_a[2], help="近20日日均成交额，低于该值不入池")
                 _num("最少K线(根)", 60, 500, "erc_min_history", step=10, col=_a[3],
-                     help="数据不足的次新 ETF 不参与首日建仓")
-                st.caption("仅外盘 ETF；成交额只衡量流动性，不作为价格信号。建仓后固定标的，无止损、换股或定期再平衡。")
+                     help="数据不足的次新 ETF 不参与排序")
+                st.caption("标的池固定为「仅外盘 ETF」，自动剔除恒生/港股/港股通/H股/中概等相关标的。")
+                st.caption("PE/PB/百分位来自蛋卷指数估值，是「跟踪指数」口径而非 ETF 净值；"
+                           "未匹配到指数的 ETF 不参与该指标排序，估值类覆盖率 < 40% 时自动回退动量。")
+                _notef = [f"· {v['label']}：{v.get('note', '')}"
+                          for k, v in _specs.items() if not v.get("available", True)]
+                if _notef:
+                    st.caption("以下指标暂无历史数据，选中后回测自动回退到综合动量：\n"
+                               + "\n".join(_notef))
             with _v2:
-                _b = st.columns(3)
-                _num("格子大小(%)", 0.5, 30.0, "erc_grid_pct", step=0.5, fmt="%.1f",
-                     col=_b[0], help="相对上一次成交价涨达格子卖出、跌达格子买入；涨跌共用")
-                _num("安全系数 k", 1.1, 5.0, "erc_safety_k", step=0.1, fmt="%.1f",
-                     col=_b[1], help="必须大于 1，推荐 1.5~3；越大则单次交易仓位越小")
-                _num("冷启动下限 N0", 1, 20, "erc_n0", col=_b[2],
-                     help="nb/ns 分别取该标的历史最长同向段与 N0 的较大值；每日盘前统计，当日不变")
-                st.caption("卖出：ceil(H / (ns×k-(ms-1)))；买入金额：C / (nb×k-(mb-1))。"
-                           "买入按100股向上取整，分母≤0跳过；只有真实成交才更新计数与基准价。")
+                _b = st.columns(4)
+                _num("目标仓位(%)", 10, 100, "erc_weight_pct", step=5, col=_b[0],
+                     help="初始建仓与定期再平衡的目标总仓位，默认 90%；仓位越高现金垫越薄，"
+                          "95% 时深跌补仓失败率显著上升")
+                _num("偏差阈值(%)", 1, 30, "erc_dev_pct", step=1, col=_b[1],
+                     help="持仓市值相对市值中枢的偏离超过该值即调回中枢，默认 15%；"
+                          "阈值越小交易越频繁、摩擦成本越高")
+                # 换股周期 / 再平衡周期: 下拉单选（周期按实际持有时间计算）
+                _rk = {"yearly": "1y", "quarterly": "3m", "monthly": "1m"}.get(
+                    st.session_state.get("erc_rank_freq", "off"),
+                    st.session_state.get("erc_rank_freq", "off"))
+                _rd = _draft("erc_rank_freq", "off")
+                if st.session_state.get(_rd) not in ("1y", "6m", "3m", "1m", "off"):
+                    st.session_state[_rd] = _rk if _rk in ("1y", "6m", "3m", "1m", "off") else "off"
+                _b[2].selectbox("换股周期", options=["1y", "6m", "3m", "1m", "off"],
+                                format_func=lambda v: {"1y": "每年", "6m": "每半年",
+                                                       "3m": "每季度", "1m": "每月",
+                                                       "off": "不换股"}[v],
+                                key=_rd, help="距上次换股满一个周期后按选定指标重排全池，"
+                                              "周期按实际持有时间计算")
+                _rb = {"yearly": "1y"}.get(
+                    st.session_state.get("erc_rebal_period", "1y"),
+                    st.session_state.get("erc_rebal_period", "1y"))
+                _rbd = _draft("erc_rebal_period", "1y")
+                if st.session_state.get(_rbd) not in ("1y", "6m", "3m", "1m", "2y", "off"):
+                    st.session_state[_rbd] = _rb if _rb in ("1y", "6m", "3m", "1m", "2y", "off") else "1y"
+                _b[3].selectbox("再平衡周期", options=["1y", "6m", "3m", "1m", "2y", "off"],
+                                format_func=lambda v: {"1y": "每年", "6m": "每半年",
+                                                       "3m": "每季度", "1m": "每月",
+                                                       "2y": "每两年", "off": "不强制"}[v],
+                                key=_rbd, help="距上次再平衡满一个周期后把持仓占比拉回目标仓位，"
+                                               "周期按实际持有时间计算")
+                _bs = st.columns([1.4, 2.6])
+                _bs[0].selectbox(
+                    "偏差基准", options=["center", "dynamic"],
+                    format_func=lambda v: {"center": "固定市值中枢（默认）",
+                                           "dynamic": "跟随总资产（仅大阈值）"}[v],
+                    key=_draft("erc_dev_basis", "center"),
+                    help="center: 基准固定在建仓/换股/再平衡时的市值, 卖出金额 = 市值 - "
+                         "中枢, 网格振幅大; 不换股也不再平衡时仓位会被削薄。"
+                         "dynamic: 基准 = 当日总资产 × 仓位 / 持仓数, 不削仓, 但偏离被"
+                         "总资产稀释(90%仓位/2只时 15% 阈值要涨约 30%), 小阈值(5%)下"
+                         "基本不触发。实测: 大阈值 dynamic 高 35.9pp, 小阈值低 15.5pp。")
+                _bs[1].caption("本策略不设趋势止损（用户确认口径），仅靠偏差调仓 + 定期换股 + 定期再平衡控制风险。")
+                _g = st.columns([1.2, 1, 1, 1.6])
+                _g[0].checkbox("现金安全垫保护", key=_draft("erc_cash_guard", True),
+                               help="可用余额低于预警值时，卖出调仓会自动多卖一部分补足现金垫；"
+                                    "默认开启，关闭后回到纯规则调仓")
+                _num("预警倍数", 1.0, 10.0, "erc_guard_mult", step=0.5, fmt="%.1f",
+                     col=_g[1],
+                     help="预警值 = 倍数 × 单次偏差调仓所需资金（默认 4 倍）；"
+                          "可用余额低于该值时触发加卖")
+                _num("额外卖出上限(%)", 5, 100, "erc_guard_max_extra", step=5, col=_g[2],
+                     help="单次额外卖出量 ≤ 原计划卖出量 × 该比例（默认 50%），防止过度卖出")
+                _g[3].caption("触发后自动加卖并写入审计日志（时间/余额/原计划量/实际量），无需人工干预。")
+        elif strategy_choice == "ETF网格策略":
+            _w1, _w2 = st.tabs(["① 底仓与流动性", "② 纯价格网格"])
+            with _w1:
+                st.caption("首个可建仓日按近 20 日成交额取前 N 只外盘 ETF 一次性建立底仓；"
+                           "之后标的固定（永不换股），各标的独立维护网格状态、共享现金。")
+                _a = st.columns(4)
+                _num("持仓数(只)", 1, 10, "eg_top_n", col=_a[0])
+                _num("底仓占初始资金(%)", 10, 100, "eg_base_weight_pct", step=5, col=_a[1],
+                     help="只在首个可建仓日一次性买入该比例的底仓，后续不再补足底仓")
+                _num("成交额下限(亿)", 0.01, 5.0, "eg_min_amount", step=0.01, fmt="%.2f",
+                     col=_a[2], help="近20日日均成交额，低于该值不入池")
+                _num("最少K线(根)", 60, 500, "eg_min_history", step=10, col=_a[3],
+                     help="数据不足的次新 ETF 不参与选品")
+                st.caption("标的池固定为「仅外盘 ETF」，自动剔除恒生/港股/港股通/H股/中概等相关标的。")
+            with _w2:
+                st.caption("只由价格触发：相对上一次成交价涨达格子卖出、跌达格子买入；"
+                           "均线/动量等派生指标不作信号，无止损、换股、定期再平衡。")
+                _b = st.columns(4)
+                _num("格子大小(%)", 1, 30, "eg_grid_pct", step=1, col=_b[0],
+                     help="相邻触发的涨跌幅阈值，涨跌共用，默认 4%")
+                _num("安全系数 k", 1.1, 5.0, "eg_safety_k", step=0.1, fmt="%.1f", col=_b[1],
+                     help="放大仓位分母、减小单次仓位；必须 >1，推荐 1.5~3")
+                _num("冷启动 N0", 1, 10, "eg_n0", col=_b[2],
+                     help="历史最长同向段不足时的兜底值")
+                st.caption("卖出股数 = ceil(持仓 / (ns·k − (ms−1)))；"
+                           "买入金额 = 可用现金 / (nb·k − (mb−1))，按 100 股整手向上取整，"
+                           "含费超现金则逐手递减；分母 ≤ 0 时跳过本次交易。")
         elif strategy_choice == "市值策略":
             _u1, _u2, _u3 = st.tabs(["① 选股与剔除", "② 趋势与止损", "③ 换股与调仓"])
             with _u1:
@@ -4638,12 +4893,13 @@ elif page == "backtest":
             if st.button("✅ 确定", type="primary", use_container_width=True,
                          key="bt_dlg_ok"):
                 st.session_state["initial_capital"] = initial_capital
-                if strategy_choice not in CLASS_STRATEGIES and strategy_choice != "ETF调仓策略":
+                if (strategy_choice not in CLASS_STRATEGIES
+                        and strategy_choice not in ("ETF调仓策略", "ETF网格策略")):
                     st.session_state["hold_days"] = hold_days
                     st.session_state["limit_up_pct"] = limit_up_pct
                 if strategy_choice == "ETF策略":
                     st.session_state["etf_top_n"] = top_n
-                elif strategy_choice != "ETF调仓策略":
+                elif strategy_choice not in ("ETF调仓策略", "ETF网格策略"):
                     st.session_state["top_n"] = top_n
                 st.session_state["backtest_start"] = pd.Timestamp(_dr)
                 st.session_state["backtest_end"] = pd.Timestamp(_de)
@@ -4870,6 +5126,10 @@ elif page == "backtest":
             e = _bench_extra(m)
             if strategy_choice == "ETF调仓策略":
                 _render_etf_rebalance_validation(
+                    result, _bt_params(strategy_choice, initial_capital, hold_days,
+                                       top_n, limit_up_pct, backtest_start, backtest_end))
+            elif strategy_choice == "ETF网格策略":
+                _render_etf_grid_validation(
                     result, _bt_params(strategy_choice, initial_capital, hold_days,
                                        top_n, limit_up_pct, backtest_start, backtest_end))
             tab_perf, tab_trade, tab_hold, tab_report = st.tabs(
