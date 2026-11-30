@@ -2570,7 +2570,9 @@ _MARKET_CARDS_HTML = r"""
   /* ---- 世界地图: 横向填满容器, 纵向按 viewBox 比例 (1000:500=2:1) 等比缩放 ---- */
   .mapwrap { position:relative; border:1px solid rgba(0,229,255,.16);
              border-radius:12px; background:linear-gradient(180deg,#0c0c24,#0a0a1f); padding:2px 4px;
-             container-type: inline-size; }
+             container-type: inline-size;
+             /* 宽屏限宽 960 (地图高 480): 内容总高约 580, 配合 600 兜底不留空白 */
+             max-width:960px; margin:0 auto; }
   svg.ww { width:100%; height:auto; display:block; }
   .ctx path { fill:#131a30; stroke:#1e2942; stroke-width:.45; stroke-linejoin:round; }
   .cty { fill:#2a3050; stroke:#41507a; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
@@ -2601,8 +2603,11 @@ _MARKET_CARDS_HTML = r"""
   .tbr .n { color:#c0cbe8; }
   .hint { position:absolute; right:9px; bottom:4px; font-size:10px; color:#6b7596; }
   /* ---- 商品/汇率/加密 胶囊 ---- */
-  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; flex:none; }
+  /* 胶囊单行横向滚动: 手机窄屏不换行, 避免堆叠 5 行挤高组件 */
+  .chips { display:flex; flex-wrap:nowrap; gap:6px; margin-top:8px; flex:none;
+           overflow-x:auto; scrollbar-width:thin; -webkit-overflow-scrolling:touch; }
   .chip { display:flex; align-items:center; gap:6px; background:#141430; cursor:pointer;
+          white-space:nowrap; flex:0 0 auto;
           border:1px solid rgba(0,229,255,.2); border-radius:999px; padding:4px 10px;
           font-size:11.5px; color:#c0cbe8; font-variant-numeric:tabular-nums;
           transition:border-color .15s, box-shadow .15s; }
@@ -2984,7 +2989,10 @@ function fitFrame(){
     window.parent.postMessage({isStreamlitMessage:true, type:'streamlit:setFrameHeight', height:h}, '*');
   }catch(e){}
 }
-window.addEventListener('load', function(){ fitFrame(); setTimeout(fitFrame, 300); });
+/* Streamlit 前端在收到 componentReady 握手之前会忽略 setFrameHeight,
+   缺少这一步会导致组件高度停留在服务端兜底值, 手机端出现大片空白 */
+window.parent.postMessage({isStreamlitMessage:true, type:'streamlit:componentReady'}, '*');
+window.addEventListener('load', function(){ fitFrame(); setTimeout(fitFrame, 300); setTimeout(fitFrame, 1200); });
 window.addEventListener('resize', fitFrame);
 </script></body></html>
 """
@@ -4186,9 +4194,9 @@ if page == "home":
                 .replace("__TRK_PATHS__", "".join(_trk_paths))
                 .replace("__LABELS__", _labels),
             _mc),
-        # 高度由 JS postMessage(setFrameHeight) 自适应; 620 为兜底
-        # (postMessage 不生效时, 桌面端宽屏下仍能露出商品/加密货币胶囊行)
-        height=620, scrolling=False)
+        # 高度由 JS postMessage(componentReady + setFrameHeight) 自适应;
+        # 600 为握手失效时兜底 (mapwrap 限宽 960 后桌面端内容总高约 580)
+        height=600, scrolling=False)
 
     st.divider()
 
