@@ -3004,7 +3004,7 @@ function build(){
     '<div class="m"><div class="l">持仓数量</div><div class="v">'+ROWS.length+' 只</div></div>'+
     '<div class="m"><div class="l">投入成本</div><div class="v">'+money(cost)+'</div></div>'+
     '<div class="m"><div class="l">当前市值</div><div class="v">'+money(mv)+'</div></div>'+
-    '<div class="m"><div class="l">总浮盈</div><div class="v" style="color:'+colorOf(totalPnl)+'">'+
+    '<div class="m"><div class="l">总浮盈 (未含费)</div><div class="v" style="color:'+colorOf(totalPnl)+'">'+
     money(totalPnl)+' <span style="font-size:12px">'+totalPct.toFixed(2)+'%</span></div></div>';
 
   const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
@@ -5531,14 +5531,19 @@ elif page == "portfolio":
             _m2.metric("可用现金", f"{_summary.get('cash', 0):,.2f}")
             _m3.metric("持仓市值", f"{_summary.get('market_value', 0):,.2f}")
             _m4.metric("累计收益", f"{_summary.get('pnl', 0):,.2f}",
-                       f"{_summary.get('return_pct', 0):.2f}%")
+                       f"{_summary.get('return_pct', 0):.2f}%",
+                       help="总资产 − 初始资金, 含已发生的手续费。"
+                            "下方持仓卡片的浮盈是价差口径（未含手续费），两者本就略有差异；"
+                            "持仓市值与现价已统一为当日最新快照/收盘价。")
 
             # 持仓: 浏览器端直连行情, 2 秒刷新 (不经 Streamlit 重绘)
+            # 注意: buy/last 不舍入到 2 位 —— ETF 是三位小数价, round 会虚增/虚减
+            # 投入成本与浮盈; JS 端仅在显示时 toFixed(2)
             _rows = [{
                 "c": p["code"], "q": _em_secid(p["code"]),
                 "date": str(p["entry_date"])[:10],
-                "buy": round(float(p["cost"]), 2),
-                "last": round(float(_summary["prices"].get(p["code"], p["cost"])), 2),
+                "buy": round(float(p["cost"]), 4),
+                "last": round(float(_summary["prices"].get(p["code"], p["cost"])), 4),
                 "shares": int(p["qty"]),
             } for p in _summary.get("positions", [])]
             if _rows:

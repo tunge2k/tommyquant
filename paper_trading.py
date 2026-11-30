@@ -211,21 +211,29 @@ def get_trades(aid: int, limit: int = 200, conn=None) -> list[dict]:
 # ==================== 行情 ====================
 
 def _price_map(codes: list[str], intraday: bool = False) -> dict[str, float]:
-    """取价格: 盘中优先实时快照, 缺失/非交易时段退回最新收盘价"""
+    """取价格: 优先库内当日实时快照, 缺失退回最新收盘价
+
+    快照只接受**当天**的: 盘中主动刷新拉取; 盘后不拉外网, 但仍用当天最后一条
+    快照估值 (约等于收盘价)。否则日线未补到当天时, 非交易时段会退回上周五的
+    收盘价, 与界面浏览器直连的实时行情对不上 (表现为上下盈亏数字矛盾)。
+    """
     codes = [c for c in dict.fromkeys(codes) if c]
     out: dict[str, float] = {}
     if not codes:
         return out
     if intraday:
         _refresh_realtime(codes)
-        try:
-            rt = data_store.load_realtime_latest(codes)
-        except Exception:
-            rt = {}
-        for code, row in rt.items():
-            px = row.get("price")
-            if px:
-                out[code] = float(px)
+    try:
+        rt = data_store.load_realtime_latest(codes)
+    except Exception:
+        rt = {}
+    today = _today()
+    for code, row in rt.items():
+        if str(row.get("ts") or "")[:10] != today:
+            continue                      # 隔日旧快照不用于估值
+        px = row.get("price")
+        if px:
+            out[code] = float(px)
     missing = [c for c in codes if c not in out]
     if missing:
         try:

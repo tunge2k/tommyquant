@@ -87,6 +87,26 @@ class PaperTradingTest(unittest.TestCase):
         self.assertEqual(r["trades"], 0)
         self.assertIn("正在推进", r["reason"])
 
+    def test_price_map_uses_today_snapshot_after_hours(self):
+        """回归: 盘后估值曾退回上一交易日收盘价 (日线未补到当天时为上周五价),
+        与界面浏览器直连的实时行情对不上, 表现为上下盈亏数字矛盾。
+        现口径: 当日快照在非交易时段也采用; 隔日旧快照不采用, 退回日线收盘。"""
+        from datetime import datetime
+        today = datetime.now().strftime("%Y-%m-%d")
+        conn = data_store.get_conn()
+        conn.executemany(
+            "INSERT INTO daily_bar (symbol,date,close,volume) VALUES (?,?,?,0)",
+            [("sh513100", "2026-11-27", 1.913), ("sz159915", "2026-11-27", 2.50)])
+        conn.commit()
+        conn.close()
+        data_store.save_realtime([
+            {"symbol": "sh513100", "ts": today + " 14:56:52", "price": 1.932},
+            {"symbol": "sz159915", "ts": "2026-11-27 14:56:52", "price": 1.900},
+        ])
+        px = pt._price_map(["sh513100", "sz159915"], intraday=False)
+        self.assertEqual(px["sh513100"], 1.932)   # 当日快照: 盘后也采用
+        self.assertEqual(px["sz159915"], 2.50)    # 隔日旧快照: 退回日线收盘价
+
     # ---------- 网格 ----------
     def _run_grid(self, prices: dict, fee=None):
         aid = pt.create_account("网格", "ETF网格策略", 1_000_000, GRID_PARAMS,
