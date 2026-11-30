@@ -321,8 +321,6 @@ def main():
     last_close_date = None
     last_news_time = None
     last_rt_time = None
-    last_paper_time = None
-    paper_mod = None
     last_fund_week = None
     last_global_mkt_time = None
     logger.info(f"Worker 启动 | 盘后 {CLOSE_HOUR}:{CLOSE_MINUTE:02d} 补全 | "
@@ -371,10 +369,30 @@ def main():
         except Exception as e:
             logger.error(f"全球市场刷新异常: {e}")
 
+    # 模拟交易推进: 独立线程, 不与实时快照/全球行情抢主循环
+    # (主循环单次抓取可能阻塞数分钟, 放在主循环里会让模拟盘长时间无响应)
+    def _paper_loop():
+        paper_mod = None
+        while True:
+            if paper_mod is None:
+                try:
+                    import paper_trading as paper_mod
+                except Exception as e:
+                    logger.error(f"模拟交易模块加载失败: {e}")
+            if paper_mod is not None:
+                try:
+                    r = paper_mod.tick_all()
+                    if r.get("trades"):
+                        logger.info(f"模拟交易推进: 新增成交 {r['trades']} 笔")
+                except Exception as e:
+                    logger.error(f"模拟交易推进异常: {e}")
+            time.sleep(PAPER_INTERVAL_SEC)
+
     try:
         import threading
         threading.Thread(target=_bg_warm, daemon=True).start()
         threading.Thread(target=_bg_global_mkt, daemon=True).start()
+        threading.Thread(target=_paper_loop, name="paper-loop", daemon=True).start()
     except Exception as e:
         logger.error(f"启动预热线程失败: {e}")
 
@@ -403,23 +421,6 @@ def main():
                     except Exception as e:
                         logger.error(f"实时快照异常: {e}")
                     last_rt_time = now
-
-            # 1.5 模拟交易推进: 与浏览器会话无关, 容器常驻即持续运行
-            #     (交易时段由 paper_trading.session_gate 把关, 非交易时段只记录原因)
-            if paper_mod is None:
-                try:
-                    import paper_trading as paper_mod
-                except Exception as e:
-                    logger.error(f"模拟交易模块加载失败: {e}")
-            if paper_mod is not None and (last_paper_time is None
-                                          or (now - last_paper_time).total_seconds() >= PAPER_INTERVAL_SEC):
-                try:
-                    r = paper_mod.tick_all()
-                    if r.get("trades"):
-                        logger.info(f"模拟交易推进: 新增成交 {r['trades']} 笔")
-                except Exception as e:
-                    logger.error(f"模拟交易推进异常: {e}")
-                last_paper_time = now
 
             # 2. 盘后: 当日K线补全
             hm = now.hour * 100 + now.minute
