@@ -188,7 +188,7 @@ def after_close(fundamentals: bool = False):
     已落库的部分保留, 下次运行按缺口续补。
     """
     logger.info("=== 盘后补全开始 ===")
-    r = _run_step("盘后补全", lambda: data_manager.after_close_sync(fundamentals=fundamentals), 900)
+    r = _run_step("盘后补全", lambda: data_manager.after_close_sync(fundamentals=fundamentals), 1800)
     if r is not None:
         logger.info(f"盘后补全完成: {r}")
     # ETF 清单同步: 次日新上市的 ETF 自动纳入并按缺口补历史
