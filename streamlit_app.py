@@ -93,7 +93,7 @@ _start_feat_watcher()
 
 # 模拟交易调度: 由常驻 update_worker 进程每 60 秒推进一次 (不放在网页线程里,
 # 否则没人打开页面就不会运行, 容器重启后也要等首次访问才启动)。
-# 网页端「🔁 立即推进」仍可手动触发; 跨进程互斥由 paper_trading._claim_tick 保证。
+# 账户完全自动运行, 网页端不提供手动推进/暂停; 不需要的账户可在卡片右上角删除。
 
 # 研究阶段: 界面暴露「ETF策略」与「市值策略(股票)」两个入口, 共用 MarketCapStrategy 引擎
 # 顺序即界面顺序, 第一项为默认选中: ETF 在前 (2026-11-24 用户要求)
@@ -5484,9 +5484,19 @@ elif page == "portfolio":
         _aid = _acc["id"]
         _summary = pt.account_summary(_aid)
         _active = _acc.get("status") == "active"
-        st.markdown(
+        # 标题行: 名称/策略/状态 + 右上角删除
+        # 模拟盘完全自动运行(像时间一样不可人工干预), 因此不提供手动推进/暂停;
+        # 不想要的账户直接删除即可。
+        _hc1, _hc2 = st.columns([9, 1])
+        _hc1.markdown(
             f"#### {_acc['name']}  ·  `{_acc['strategy']}`  ·  "
             f"{'🟢 运行中' if _active else '⏸️ 已暂停'}")
+        with _hc2:
+            with st.popover("🗑️", help="删除该模拟账户"):
+                st.caption("删除后不可恢复：持仓与成交记录一并清空")
+                if st.button("确认删除", key=f"paper_del_{_aid}", use_container_width=True):
+                    pt.delete_account(_aid)
+                    st.rerun()
         _m1, _m2, _m3, _m4 = st.columns(4)
         _m1.metric("总资产", f"{_summary.get('total', 0):,.2f}")
         _m2.metric("可用现金", f"{_summary.get('cash', 0):,.2f}")
@@ -5510,26 +5520,6 @@ elif page == "portfolio":
         else:
             st.caption("暂无持仓（策略尚未出现建仓信号）")
 
-        _b1, _b2, _b3, _b4 = st.columns([1, 1, 1, 1])
-        if _b1.button("🔁 立即推进", key=f"paper_tick_{_aid}", use_container_width=True):
-            try:
-                _r = pt.tick_account(_aid)
-                if _r.get("trades"):
-                    st.success(f"已推进，新增成交 {_r['trades']} 笔")
-                else:
-                    st.warning(_r.get("reason") or "本次无成交")
-            except Exception as _e:
-                st.error(f"推进失败: {_e}")
-            st.rerun()
-        if _b2.button("⏸️ 暂停" if _active else "▶️ 恢复", key=f"paper_toggle_{_aid}",
-                      use_container_width=True):
-            pt.set_status(_aid, "paused" if _active else "active")
-            st.rerun()
-        _confirm = _b3.checkbox("确认删除", key=f"paper_delchk_{_aid}")
-        if _b4.button("🗑️ 删除账户", key=f"paper_del_{_aid}", disabled=not _confirm,
-                      use_container_width=True):
-            pt.delete_account(_aid)
-            st.rerun()
         st.caption(f"创建于 {str(_acc.get('created_at') or '')[:16]} · "
                    f"初始资金 {float(_acc.get('initial_capital') or 0):,.2f} · "
                    f"费率已在账户内固化")
