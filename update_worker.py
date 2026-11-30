@@ -326,6 +326,33 @@ def main():
     logger.info(f"Worker 启动 | 盘后 {CLOSE_HOUR}:{CLOSE_MINUTE:02d} 补全 | "
                 f"实时 {RT_INTERVAL_SEC}s | 新闻 {NEWS_INTERVAL_MIN}min")
 
+    # 模拟交易推进: 独立线程, 必须在启动补全之前拉起
+    # (补全里的 ensure_etf_universe/新闻等外网调用没有超时, 可能长时间挂住主线程,
+    #  放在它后面会导致模拟盘线程永远启动不了)
+    def _paper_loop():
+        paper_mod = None
+        while True:
+            if paper_mod is None:
+                try:
+                    import paper_trading as paper_mod
+                except Exception as e:
+                    logger.error(f"模拟交易模块加载失败: {e}")
+            if paper_mod is not None:
+                try:
+                    r = paper_mod.tick_all()
+                    if r.get("trades"):
+                        logger.info(f"模拟交易推进: 新增成交 {r['trades']} 笔")
+                except Exception as e:
+                    logger.error(f"模拟交易推进异常: {e}")
+            time.sleep(PAPER_INTERVAL_SEC)
+
+    try:
+        import threading
+        threading.Thread(target=_paper_loop, name="paper-loop", daemon=True).start()
+        logger.info("模拟交易线程已启动")
+    except Exception as e:
+        logger.error(f"模拟交易线程启动失败: {e}")
+
     # 启动时数据落后于最近交易日 → 立即补一次 (比如容器在盘后重启)
     try:
         s = data_store.db_stats()
@@ -369,30 +396,11 @@ def main():
         except Exception as e:
             logger.error(f"全球市场刷新异常: {e}")
 
-    # 模拟交易推进: 独立线程, 不与实时快照/全球行情抢主循环
-    # (主循环单次抓取可能阻塞数分钟, 放在主循环里会让模拟盘长时间无响应)
-    def _paper_loop():
-        paper_mod = None
-        while True:
-            if paper_mod is None:
-                try:
-                    import paper_trading as paper_mod
-                except Exception as e:
-                    logger.error(f"模拟交易模块加载失败: {e}")
-            if paper_mod is not None:
-                try:
-                    r = paper_mod.tick_all()
-                    if r.get("trades"):
-                        logger.info(f"模拟交易推进: 新增成交 {r['trades']} 笔")
-                except Exception as e:
-                    logger.error(f"模拟交易推进异常: {e}")
-            time.sleep(PAPER_INTERVAL_SEC)
-
+    # 启动预热线程 (回测缓存 / 全球行情): 均不阻塞主循环
     try:
         import threading
         threading.Thread(target=_bg_warm, daemon=True).start()
         threading.Thread(target=_bg_global_mkt, daemon=True).start()
-        threading.Thread(target=_paper_loop, name="paper-loop", daemon=True).start()
     except Exception as e:
         logger.error(f"启动预热线程失败: {e}")
 

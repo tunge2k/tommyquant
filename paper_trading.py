@@ -42,6 +42,7 @@ PRICE_REBAL_THRESHOLD = 0.04     # 价格相对上次成交价 ±4% 触发调仓
 _LOCK = threading.RLock()
 _RT_LOCK = threading.Lock()
 _RT_TS = 0.0
+_RT_THREAD: threading.Thread | None = None
 _BARS_CACHE = {"ts": 0.0, "data": {}}
 
 
@@ -244,12 +245,14 @@ def _refresh_realtime(codes: list[str], min_interval: float = 30.0,
     行情接口偶发长时间无响应, 直接调用会把推进线程永久卡死 (表现为模拟盘不动)。
     这里放到子线程并限时等待, 超时就用库内已有的实时价/最新收盘价继续推进。
     """
-    global _RT_TS
+    global _RT_TS, _RT_THREAD
     if not _RT_LOCK.acquire(blocking=False):
         return
     try:
         if time.time() - _RT_TS < min_interval:
             return
+        if _RT_THREAD is not None and _RT_THREAD.is_alive():
+            return                      # 上一次请求还没返回, 不叠加挂起线程
         _RT_TS = time.time()
         import data_manager
 
@@ -259,9 +262,9 @@ def _refresh_realtime(codes: list[str], min_interval: float = 30.0,
             except Exception as exc:
                 print(f"[paper] 实时行情刷新失败: {exc}", file=sys.stderr)
 
-        t = threading.Thread(target=_work, name="paper-rt", daemon=True)
-        t.start()
-        t.join(wait)
+        _RT_THREAD = threading.Thread(target=_work, name="paper-rt", daemon=True)
+        _RT_THREAD.start()
+        _RT_THREAD.join(wait)
     except Exception:
         pass
     finally:
