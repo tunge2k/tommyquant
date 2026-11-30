@@ -428,6 +428,11 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS idx_paper_trade ON paper_trade(account_id, id);
     """)
+    # paper_account 兼容升级: 记录最近一次推进结果 / 未成交原因 (界面诊断用)
+    try:
+        conn.execute("ALTER TABLE paper_account ADD COLUMN last_tick_msg TEXT")
+    except Exception:
+        pass
     conn.commit()
     conn.close()
 

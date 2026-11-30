@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import threading
 import time
 from datetime import datetime
@@ -131,7 +132,7 @@ def _row_to_account(row, cols) -> dict:
 
 _ACC_COLS = ("id", "name", "strategy", "params", "fee", "initial_capital",
              "cash", "created_at", "start_date", "status", "last_tick",
-             "last_daily_date")
+             "last_daily_date", "last_tick_msg")
 
 
 def list_accounts(status: str | None = None) -> list[dict]:
@@ -270,12 +271,14 @@ def _etf_bars(days: int = 420, ttl: float = 300.0) -> dict:
     if not end:
         return {}
     start = (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
-    like = " OR ".join(f"symbol LIKE '{p}%'" for p in
-                       ("sh50", "sh51", "sh52", "sh56", "sh58", "sz15", "sz16"))
+    # 用主键 (symbol,date) 的范围扫描代替 LIKE 前缀: 容器内实测 LIKE 一次约 60 秒
+    prefixes = ("sh50", "sh51", "sh52", "sh56", "sh58", "sz15", "sz16")
+    span = " OR ".join(f"(symbol >= '{p}' AND symbol < '{p[:-1]}{chr(ord(p[-1]) + 1)}')"
+                       for p in prefixes)
     conn = data_store.get_conn()
     rows = conn.execute(
         f"SELECT symbol,date,close,amount FROM daily_bar "
-        f"WHERE date>=? AND ({like}) ORDER BY symbol,date", (start,)).fetchall()
+        f"WHERE date>=? AND ({span}) ORDER BY symbol,date", (start,)).fetchall()
     conn.close()
     out: dict = {}
     for sym, d, close, amount in rows:
@@ -705,6 +708,18 @@ def session_gate(strategy: str) -> str:
     return ""
 
 
+def _mark_tick(aid: int, msg: str) -> None:
+    """记录最近一次推进时间与结果 (界面展示未成交原因)"""
+    conn = data_store.get_conn()
+    try:
+        conn.execute(
+            "UPDATE paper_account SET last_tick=?, last_tick_msg=? WHERE id=?",
+            (_now(), msg, aid))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def tick_account(aid: int) -> dict:
     """推进单个账户一次, 返回 {"trades": 新增成交数, "reason": 未成交原因}"""
     with _LOCK:
@@ -714,35 +729,48 @@ def tick_account(aid: int) -> dict:
         strategy = acc["strategy"]
         block = session_gate(strategy)
         if block:
+            _mark_tick(aid, f"未成交：{block}")
             return {"trades": 0, "reason": block}
         latest_date = _latest_bar_date()
         # 选股类策略每日最多推进一次, 避免盘中反复调仓
         if strategy not in INTRADAY_STRATEGIES and acc.get("last_daily_date") == _today():
+            _mark_tick(aid, "今日已推进")
             return {"trades": 0, "reason": "今日已推进"}
 
         before = conn_count(aid)
         conn = data_store.get_conn()
+        ok, n = True, 0
         try:
             if strategy == STRATEGY_GRID:
                 _tick_grid(conn, acc, _now(), intraday=True)
             elif strategy == STRATEGY_REBALANCE:
                 _tick_rebalance(conn, acc, _now(), intraday=True)
             else:
-                if _tick_factor(conn, acc, latest_date, _now()):
+                ok = bool(_tick_factor(conn, acc, latest_date, _now()))
+                if ok:
                     conn.execute(
                         "UPDATE paper_account SET last_daily_date=? WHERE id=?",
                         (_today(), aid))
-                else:
-                    return {"trades": 0, "reason": "因子/日线未就绪，稍后自动重试"}
-            conn.execute("UPDATE paper_account SET last_tick=? WHERE id=?",
-                         (_now(), aid))
-            conn.commit()
-        except Exception:
+            if ok:
+                n = conn_count(aid, conn) - before
+                msg = f"已成交 {n} 笔" if n else "无触发（价格/偏离未达阈值）"
+                conn.execute(
+                    "UPDATE paper_account SET last_tick=?, last_tick_msg=? WHERE id=?",
+                    (_now(), msg, aid))
+                conn.commit()
+            else:
+                conn.rollback()
+        except Exception as exc:
             conn.rollback()
+            _mark_tick(aid, f"推进异常：{exc}")
             raise
         finally:
             conn.close()
-        return {"trades": conn_count(aid) - before, "reason": ""}
+        if not ok:
+            msg = "因子/日线未就绪，稍后自动重试"
+            _mark_tick(aid, msg)
+            return {"trades": 0, "reason": msg}
+        return {"trades": n, "reason": ""}
 
 
 def conn_count(aid: int, conn=None) -> int:
@@ -764,7 +792,8 @@ def tick_all() -> dict:
     for acc in list_accounts(status="active"):
         try:
             total += tick_account(acc["id"])["trades"]
-        except Exception:
+        except Exception as exc:      # 单账户失败不影响其他账户, 但必须留下痕迹
+            print(f"[paper] 账户 {acc['id']} 推进异常: {exc}", file=sys.stderr)
             continue
     return {"trades": total}
 

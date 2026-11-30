@@ -95,22 +95,27 @@ _start_feat_watcher()
 # 四类策略都在连续竞价时段用实时价成交; 选股类策略的信号取最近一个已完成日线,
 # 时点/去重由 paper_trading.session_gate 与 last_daily_date 把关。
 def _paper_watch_loop():
-    import paper_trading
     while True:
         try:
+            import paper_trading
             paper_trading.tick_all()
-        except Exception:
-            pass
+        except Exception as exc:      # 线程必须活着: 打印到 stderr, 不静默吞掉
+            print(f"[paper-watcher] {exc}", file=sys.stderr)
         time.sleep(60)
 
 
-@st.cache_resource(show_spinner=False)
-def _start_paper_watcher() -> bool:
+def _ensure_paper_watcher() -> None:
+    """确保模拟交易调度线程存活
+
+    不用 @st.cache_resource: 线程一旦异常退出就再也不会重启。
+    每次脚本运行(rerun)都检查一次, 线程不存在/已死就重新拉起。
+    """
+    if any(t.name == "paper-watcher" and t.is_alive() for t in threading.enumerate()):
+        return
     threading.Thread(target=_paper_watch_loop, name="paper-watcher", daemon=True).start()
-    return True
 
 
-_start_paper_watcher()
+_ensure_paper_watcher()
 
 # 研究阶段: 界面暴露「ETF策略」与「市值策略(股票)」两个入口, 共用 MarketCapStrategy 引擎
 # 顺序即界面顺序, 第一项为默认选中: ETF 在前 (2026-11-24 用户要求)
@@ -5550,6 +5555,9 @@ elif page == "portfolio":
         st.caption(f"创建于 {str(_acc.get('created_at') or '')[:16]} · "
                    f"初始资金 {float(_acc.get('initial_capital') or 0):,.2f} · "
                    f"费率已在账户内固化")
+        # 最近一次自动推进的时间与结果: 直接告诉用户"为什么没成交"
+        st.caption(f"🕒 最近推进：{str(_acc.get('last_tick') or '—')[:19]} · "
+                   f"{_acc.get('last_tick_msg') or '尚未推进（每分钟自动重试）'}")
 
         _trades = pt.get_trades(_aid, limit=100)
         if _trades:
