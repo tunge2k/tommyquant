@@ -10,6 +10,8 @@
   6. 策略声明数据需求     —— 策略需要什么数据, 由策略自己声明, 系统按需补全
 """
 import os
+import sys
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -18,20 +20,44 @@ import pandas as pd
 import data_store
 
 _CAL = None   # 交易日历缓存
+_CAL_TIMEOUT = 30   # 日历接口限时(秒)
 
 
 # ==================== 交易日历 ====================
 
-def trading_days() -> list[str]:
-    """A股交易日历 (YYYY-MM-DD). 拉取失败时退化为"工作日"策略"""
-    global _CAL
-    if _CAL is None:
+def _fetch_calendar(timeout: float = _CAL_TIMEOUT) -> list[str]:
+    """限时抓取交易日历
+
+    接口无响应时不能让调用方 (worker 主循环 / 页面) 永久卡住,
+    超时/异常一律返回空列表, 由 is_trading_day 退化为"工作日"判断。
+    """
+    box: dict = {}
+
+    def _work():
         try:
             import akshare as ak
             df = ak.tool_trade_date_hist_sina()
-            _CAL = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
-        except Exception:
-            _CAL = []
+            box["v"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
+        except Exception as e:
+            box["e"] = e
+
+    t = threading.Thread(target=_work, name="trade-cal", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        print(f"[data_manager] 交易日历接口超过 {int(timeout)}s 未返回, 退化为工作日判断",
+              file=sys.stderr)
+        return []
+    if "e" in box:
+        return []
+    return box.get("v") or []
+
+
+def trading_days() -> list[str]:
+    """A股交易日历 (YYYY-MM-DD). 拉取失败/超时退化为"工作日"策略"""
+    global _CAL
+    if _CAL is None:
+        _CAL = _fetch_calendar()
     return _CAL
 
 
