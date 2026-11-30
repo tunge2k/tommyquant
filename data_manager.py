@@ -1231,6 +1231,7 @@ _GLOBAL_TARGETS = [
     ("美元/人民币", "美元", "💱", "汇率"),
     # 加密货币
     ("比特币", "比特币", "₿", "加密"),
+    ("以太坊", "以太坊", "Ξ", "加密"),
 ]
 _GLOBAL_CACHE = {"ts": 0.0, "data": None}
 
@@ -1296,36 +1297,39 @@ def _try_global_index_em() -> dict:
 
 
 def _try_btc() -> dict:
-    """比特币现价: OKX -> Binance -> Coinbase 依次兜底"""
+    """加密货币现价 (比特币/以太坊): OKX -> Binance -> Coinbase 依次兜底"""
     import json
     import urllib.request
     out = {}
     sources = (
-        ("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT", "okx"),
-        ("https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT", "binance"),
-        ("https://api.coinbase.com/v2/prices/BTC-USD/spot", "coinbase"),
+        ("https://www.okx.com/api/v5/market/ticker?instId={inst}", "okx"),
+        ("https://api.binance.com/api/v3/ticker/24hr?symbol={sym}", "binance"),
+        ("https://api.coinbase.com/v2/prices/{sym}/spot", "coinbase"),
     )
-    for url, kind in sources:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            j = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-            if kind == "okx" and j.get("data"):
-                d = j["data"][0]
-                price = float(d["last"])
-                pct = (price / float(d["open24h"]) - 1) * 100
-            elif kind == "binance":
-                price = float(j["lastPrice"])
-                pct = float(j["priceChangePercent"])
-            elif kind == "coinbase":
-                price = float(j["data"]["amount"])
-                pct = 0.0
-            else:
+    for cn_name, inst, sym in (("比特币", "BTC-USDT", "BTCUSDT"),
+                               ("以太坊", "ETH-USDT", "ETHUSDT")):
+        for url_t, kind in sources:
+            try:
+                url = url_t.format(inst=inst, sym=sym)
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                j = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+                if kind == "okx" and j.get("data"):
+                    d = j["data"][0]
+                    price = float(d["last"])
+                    pct = (price / float(d["open24h"]) - 1) * 100
+                elif kind == "binance":
+                    price = float(j["lastPrice"])
+                    pct = float(j["priceChangePercent"])
+                elif kind == "coinbase":
+                    price = float(j["data"]["amount"])
+                    pct = 0.0
+                else:
+                    continue
+                if price > 0:
+                    out[cn_name] = {"price": price, "pct": pct}
+                    break
+            except Exception:
                 continue
-            if price > 0:
-                out["比特币"] = {"price": price, "pct": pct}
-                return out
-        except Exception:
-            continue
     return out
 
 
@@ -1430,6 +1434,27 @@ def _try_fx() -> dict:
                     out["英镑/美元"] = {"price": price, "pct": 0}
     except Exception:
         pass
+    # akshare 外汇源在 NAS 上不稳定, 东财 133.USDCNH 兜底 (字段编码与浏览器端一致)
+    if "美元/人民币" not in out:
+        try:
+            import json as _json
+            import time as _time
+            import urllib.request
+            url = ("https://push2.eastmoney.com/api/qt/ulist.np/get?"
+                   "secids=133.USDCNH&fields=f1,f2,f3,f12,f13,f14&_="
+                   + str(int(_time.time() * 1000)))
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            j = _json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+            for q in (j.get("data") or {}).get("diff") or []:
+                if q.get("f2") in ("-", None):
+                    continue
+                dec = int(q.get("f1") or 2)
+                price = float(q["f2"]) / (10 ** dec)
+                if price > 0:
+                    out["美元/人民币"] = {"price": price,
+                                         "pct": float(q.get("f3") or 0) / 100}
+        except Exception:
+            pass
     return out
 
 

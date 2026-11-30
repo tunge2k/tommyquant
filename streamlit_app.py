@@ -2564,7 +2564,6 @@ def _render_top_nav(cur_page: str, subtitle: str = None, cfg_toggle=None):
 _MARKET_CARDS_HTML = r"""
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
   * { box-sizing: border-box; }
-  html, body { height:100%; }
   body { margin:0; background:#0a0a1f; font-family:'Inter',-apple-system,BlinkMacSystemFont,
                    'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
          display:flex; flex-direction:column; }
@@ -2837,6 +2836,14 @@ function emLoad(url){
     setTimeout(function(){if(window[n]){res(null);try{delete window[n];}catch(e){}s.remove();}},6000);
   });
 }
+function paintChip(it){
+  /* 服务端预填兜底: 手机网络直连东财/OKX 可能失败, 先渲染缓存值 */
+  var st = STATE[it.code];
+  if(!st || !st.price) return;
+  var v = document.getElementById('cp_'+it.code), c = document.getElementById('cc_'+it.code);
+  if(v){ v.textContent = fmtPrice(st.price); v.style.color = colorOf(st.pct); }
+  if(c){ c.textContent = arrow(st.pct)+Math.abs(st.pct).toFixed(2)+'%'; c.style.color = colorOf(st.pct); }
+}
 function renderChips(){
   const others = ITEMS.filter(function(it){ return it.group === '其他'; });
   const box = document.getElementById('chips');
@@ -2844,6 +2851,7 @@ function renderChips(){
     return '<div class="chip" data-code="'+it.code+'"><span>'+it.flag+' '+it.name+'</span>'+
            '<b id="cp_'+it.code+'">--</b><span id="cc_'+it.code+'" style="color:#5c6688">--</span></div>';
   }).join('');
+  others.forEach(paintChip);
   box.querySelectorAll('.chip').forEach(function(el){
     el.onclick = function(){
       const it = ITEMS.find(function(x){ return x.code === el.dataset.code; });
@@ -2864,20 +2872,35 @@ function pull(){
   const ids = ITEMS.filter(function(i){ return i.code.indexOf('.') > 0; })
                    .map(function(i){ return i.code; }).join(',');
   if(!ids) return;
-  const url = 'https://push2.eastmoney.com/api/qt/ulist.np/get?secids='+ids+
-              '&fields=f1,f2,f3,f12,f13,f14&_='+Date.now();
-  emLoad(url).then(function(j){
-    const rows = (j && j.data && j.data.diff) || [];
-    if(!rows.length){ setMeta('⚠️ 行情暂无数据，自动重试中'); return; }
-    rows.forEach(function(q){
-      if(q.f2 === '-' || q.f2 === undefined) return;
-      const dec = Number(q.f1) || 2;
-      const p = Number(q.f2) / Math.pow(10, dec);
-      apply(q.f13 + '.' + q.f12, p, (Number(q.f3) || 0) / 100);
+  const q = '/api/qt/ulist.np/get?secids='+ids+
+            '&fields=f1,f2,f3,f12,f13,f14&_='+Date.now();
+  /* 多个东财 CDN 节点轮换: 手机网络/风控可能对单个节点返回空数据 */
+  const hosts = ['https://push2.eastmoney.com',
+                 'https://19.push2.eastmoney.com',
+                 'https://60.push2.eastmoney.com'];
+  let hi = 0;
+  function attempt(){
+    emLoad(hosts[hi] + q).then(function(j){
+      const rows = (j && j.data && j.data.diff) || [];
+      if(!rows.length){
+        if(++hi < hosts.length){ attempt(); return; }
+        setMeta('📡 浏览器直连行情不可用，正在显示服务端缓存（刷新页面自动更新）');
+        return;
+      }
+      rows.forEach(function(qq){
+        if(qq.f2 === '-' || qq.f2 === undefined) return;
+        const dec = Number(qq.f1) || 2;
+        const p = Number(qq.f2) / Math.pow(10, dec);
+        apply(qq.f13 + '.' + qq.f12, p, (Number(qq.f3) || 0) / 100);
+      });
+      const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
+      setMeta('🕒 '+t+' 更新 · 悬停国家看行情 · 点击看 K 线 · 2 秒刷新（东方财富 / OKX）');
+    }).catch(function(){
+      if(++hi < hosts.length){ attempt(); return; }
+      setMeta('📡 浏览器直连行情不可用，正在显示服务端缓存（刷新页面自动更新）');
     });
-    const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
-    setMeta('🕒 '+t+' 更新 · 悬停国家看行情 · 点击看 K 线 · 2 秒刷新（东方财富 / OKX）');
-  }).catch(function(){ setMeta('⚠️ 行情接口连接失败，自动重试中'); });
+  }
+  attempt();
 }
 function pullCrypto(inst, code){
   fetch('https://www.okx.com/api/v5/market/ticker?instId='+inst)
@@ -2945,10 +2968,19 @@ setInterval(pull, 2000);
 setInterval(function(){ pullCrypto('BTC-USDT','BTC'); pullCrypto('ETH-USDT','ETH'); }, 5000);
 setInterval(paintSessions, 30000);
 /* ---- iframe 高度自适应: 内容(地图+胶囊+脚注/开K线面板)始终完整可见 ----
-   Streamlit 组件协议 setFrameHeight, 失败时保持服务端传入的固定高度兜底 */
+   Streamlit 组件协议 setFrameHeight。必须测量**实际内容底部**:
+   document.scrollHeight 在 body 被撑高时(如 620 兜底)会虚报, 造成手机端大片空白 */
 function fitFrame(){
   try{
-    var h = document.documentElement.scrollHeight;
+    var b = 0;
+    var cw = document.getElementById('chartwrap');
+    if(cw && cw.classList.contains('on')) b = cw.getBoundingClientRect().bottom;
+    else{
+      var ch = document.getElementById('chips'), f = document.getElementById('meta');
+      b = Math.max(ch ? ch.getBoundingClientRect().bottom : 0,
+                   f ? f.getBoundingClientRect().bottom : 0);
+    }
+    var h = Math.ceil(b + 12);
     window.parent.postMessage({isStreamlitMessage:true, type:'streamlit:setFrameHeight', height:h}, '*');
   }catch(e){}
 }
