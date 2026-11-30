@@ -237,8 +237,13 @@ def _price_map(codes: list[str], intraday: bool = False) -> dict[str, float]:
     return out
 
 
-def _refresh_realtime(codes: list[str], min_interval: float = 30.0) -> None:
-    """拉一次实时快照 (全进程 30 秒节流, 避免多账户重复请求)"""
+def _refresh_realtime(codes: list[str], min_interval: float = 30.0,
+                      wait: float = 10.0) -> None:
+    """拉一次实时快照 (全进程 30 秒节流, 避免多账户重复请求)
+
+    行情接口偶发长时间无响应, 直接调用会把推进线程永久卡死 (表现为模拟盘不动)。
+    这里放到子线程并限时等待, 超时就用库内已有的实时价/最新收盘价继续推进。
+    """
     global _RT_TS
     if not _RT_LOCK.acquire(blocking=False):
         return
@@ -247,7 +252,16 @@ def _refresh_realtime(codes: list[str], min_interval: float = 30.0) -> None:
             return
         _RT_TS = time.time()
         import data_manager
-        data_manager.ensure_realtime(list(codes))
+
+        def _work():
+            try:
+                data_manager.ensure_realtime(list(codes))
+            except Exception as exc:
+                print(f"[paper] 实时行情刷新失败: {exc}", file=sys.stderr)
+
+        t = threading.Thread(target=_work, name="paper-rt", daemon=True)
+        t.start()
+        t.join(wait)
     except Exception:
         pass
     finally:
