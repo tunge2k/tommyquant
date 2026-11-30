@@ -2570,7 +2570,8 @@ _MARKET_CARDS_HTML = r"""
          display:flex; flex-direction:column; }
   /* ---- 世界地图: 横向填满容器, 纵向按 viewBox 比例 (1000:500=2:1) 等比缩放 ---- */
   .mapwrap { position:relative; border:1px solid rgba(0,229,255,.16);
-             border-radius:12px; background:linear-gradient(180deg,#0c0c24,#0a0a1f); padding:2px 4px; }
+             border-radius:12px; background:linear-gradient(180deg,#0c0c24,#0a0a1f); padding:2px 4px;
+             container-type: inline-size; }
   svg.ww { width:100%; height:auto; display:block; }
   .ctx path { fill:#131a30; stroke:#1e2942; stroke-width:.45; stroke-linejoin:round; }
   .cty { fill:#2a3050; stroke:#41507a; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
@@ -2583,7 +2584,11 @@ _MARKET_CARDS_HTML = r"""
   .mk circle { stroke:#ffc53d; fill:rgba(255,197,61,.45); stroke-width:1.2; transition:fill .25s; }
   .mk:hover circle { filter:brightness(1.5) !important; }
   .mk.live circle { animation:breathe 1.9s ease-in-out infinite alternate; }
-  .cname { position:absolute; transform:translate(-50%,-50%); font-size:11px; font-weight:600;
+  /* 国名随地图容器宽度等比缩放: 手机窄屏不再只看到国名看不到地图
+     (cqw=容器宽度百分比, 不支持时退回 vw) */
+  .cname { position:absolute; transform:translate(-50%,-50%);
+           font-size: clamp(5px, 1.35vw, 12px);
+           font-size: clamp(5px, 1.35cqw, 12px); font-weight:600;
            color:#a9b8dc; pointer-events:none; text-shadow:0 1px 3px #000; letter-spacing:.2px; }
   /* ---- 悬停浮层: 该国全部指数实时行情 ---- */
   .tipbox { position:absolute; z-index:20; min-width:200px; display:none;
@@ -2626,6 +2631,7 @@ _MARKET_CARDS_HTML = r"""
     <g class="ctx">__CTX_PATHS__</g>
     <g class="trk">__TRK_PATHS__</g>
     <g class="mk" data-c="香港"><circle cx="817" cy="192" r="4.2"/></g>
+    <g class="mk" data-c="新加坡"><circle cx="788" cy="246" r="4.2"/></g>
   </svg>
 __LABELS__
   <div class="hint">悬停查看 · 点击看 K 线</div>
@@ -2737,17 +2743,18 @@ function openChart(group, it){
   document.getElementById('mapwrap').style.display = 'none';
   document.getElementById('chips').style.display = 'none';
   document.getElementById('chartwrap').classList.add('on');
-  barHtml(); loadK();
+  barHtml(); loadK(); fitFrame();
 }
 function closeChart(){
   document.getElementById('chartwrap').classList.remove('on');
   document.getElementById('mapwrap').style.display = '';
   document.getElementById('chips').style.display = '';
+  fitFrame();
 }
 function loadK(){
   const it = ITEMS.find(function(x){ return x.code === CH.code; });
   if(!it) return;
-  if(it.btc){ loadBtcK(); return; }
+  if(it.btc){ loadCryptoK(); return; }
   const url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid='+it.code+
               '&fields1=f1,f2,f3,f4,f5&fields2=f51,f52,f53,f54,f55,f56,f57'+
               '&klt='+CH.klt+'&fqt=1&end=20500101&lmt=180';
@@ -2761,9 +2768,10 @@ function loadK(){
     drawK();
   });
 }
-function loadBtcK(){
+function loadCryptoK(){
+  const inst = CH.code === 'BTC' ? 'BTC-USDT' : 'ETH-USDT';
   const bar = CH.klt===103 ? '1M' : (CH.klt===102 ? '1W' : '1D');
-  fetch('https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar='+bar+'&limit=180')
+  fetch('https://www.okx.com/api/v5/market/candles?instId='+inst+'&bar='+bar+'&limit=180')
     .then(function(r){ return r.json(); })
     .then(function(j){
       const rows = (j && j.data) || [];
@@ -2871,28 +2879,39 @@ function pull(){
     setMeta('🕒 '+t+' 更新 · 悬停国家看行情 · 点击看 K 线 · 2 秒刷新（东方财富 / OKX）');
   }).catch(function(){ setMeta('⚠️ 行情接口连接失败，自动重试中'); });
 }
-function pullBtc(){
-  fetch('https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT')
+function pullCrypto(inst, code){
+  fetch('https://www.okx.com/api/v5/market/ticker?instId='+inst)
     .then(function(r){ return r.json(); })
     .then(function(j){
       const d = j && j.data && j.data[0];
       if(!d) return;
       const p = Number(d.last), o = Number(d.open24h);
-      if(p && o) apply('BTC', p, (p / o - 1) * 100);
+      if(p && o) apply(code, p, (p / o - 1) * 100);
     })
     .catch(function(){});
 }
-/* 各国交易时段 (北京时间, 分钟) */
+/* 各国交易时段 (北京时间, 分钟; 夏令时近似取夏季口径, 与既有欧洲口径一致) */
 const SESSIONS = {
   "中国":     [[570,690],[780,900]],
   "香港":     [[570,720],[780,960]],
+  "台湾":     [[540,810]],
+  "新加坡":   [[540,720],[780,1020]],
   "日本":     [[480,690],[750,900]],
   "韩国":     [[480,930]],
   "澳大利亚": [[480,840]],
+  "泰国":     [[660,810],[900,1050]],
+  "印尼":     [[600,750],[870,1010]],
+  "马来西亚": [[540,750],[870,1020]],
+  "越南":     [[600,750],[840,960]],
   "德国":     [[900,1410]],
   "法国":     [[900,1410]],
+  "瑞士":     [[900,1410]],
+  "荷兰":     [[900,1410]],
+  "西班牙":   [[900,1410]],
   "英国":     [[960,1470]],
-  "美国":     [[1290,1440],[0,240]]
+  "美国":     [[1290,1440],[0,240]],
+  "巴西":     [[1260,1440],[0,270]],
+  "墨西哥":   [[1350,1440],[0,300]]
 };
 function bjClock(){
   const d = new Date(Date.now() + 8*3600*1000);
@@ -2921,10 +2940,20 @@ document.querySelectorAll('.cty,.mk').forEach(function(el){
     if(its.length) openChart(el.dataset.c, its[0]);
   });
 });
-renderChips(); paintCountries(); pull(); pullBtc(); paintSessions();
+renderChips(); paintCountries(); pull(); pullCrypto('BTC-USDT','BTC'); pullCrypto('ETH-USDT','ETH'); paintSessions();
 setInterval(pull, 2000);
-setInterval(pullBtc, 5000);
+setInterval(function(){ pullCrypto('BTC-USDT','BTC'); pullCrypto('ETH-USDT','ETH'); }, 5000);
 setInterval(paintSessions, 30000);
+/* ---- iframe 高度自适应: 内容(地图+胶囊+脚注/开K线面板)始终完整可见 ----
+   Streamlit 组件协议 setFrameHeight, 失败时保持服务端传入的固定高度兜底 */
+function fitFrame(){
+  try{
+    var h = document.documentElement.scrollHeight;
+    window.parent.postMessage({isStreamlitMessage:true, type:'streamlit:setFrameHeight', height:h}, '*');
+  }catch(e){}
+}
+window.addEventListener('load', function(){ fitFrame(); setTimeout(fitFrame, 300); });
+window.addEventListener('resize', fitFrame);
 </script></body></html>
 """
 
@@ -4034,10 +4063,22 @@ if page == "home":
         ("澳洲标普200", "澳大利亚", "🇦🇺", "100.AS51"),
         ("恒生指数", "香港", "🇭🇰", "100.HSI"),
         ("恒生科技", "香港", "🇭🇰", "124.HSTECH"),
+        ("台湾加权", "台湾", "🇨🇳", "100.TWII"),
+        ("新加坡海峡指数", "新加坡", "🇸🇬", "100.STI"),
+        ("泰国SET", "泰国", "🇹🇭", "100.SET"),
+        ("印尼雅加达综合", "印尼", "🇮🇩", "100.JKSE"),
+        ("马来西亚KLCI", "马来西亚", "🇲🇾", "100.KLSE"),
+        ("越南胡志明", "越南", "🇻🇳", "100.VNINDEX"),
+        ("瑞士SMI", "瑞士", "🇨🇭", "100.SSMI"),
+        ("荷兰AEX", "荷兰", "🇳🇱", "100.AEX"),
+        ("西班牙IBEX35", "西班牙", "🇪🇸", "100.IBEX"),
+        ("巴西BOVESPA", "巴西", "🇧🇷", "100.BVSP"),
+        ("墨西哥BOLSA", "墨西哥", "🇲🇽", "100.MXX"),
         ("COMEX黄金", "其他", "🥇", "101.GC00Y"),
         ("WTI原油", "其他", "🛢️", "102.CL00Y"),
         ("美元/人民币", "其他", "💱", "133.USDCNH"),
         ("比特币", "其他", "₿", "BTC"),
+        ("以太坊", "其他", "Ξ", "ETH"),
     ]
     _fb_map = {}
     try:
@@ -4050,7 +4091,7 @@ if page == "home":
         _fb = _fb_map.get(_nm) or {}
         _items.append({
             "name": _nm, "group": _gp, "flag": _fl, "code": _secid,
-            "btc": _secid == "BTC",
+            "btc": _secid in ("BTC", "ETH"),
             "price": _fb.get("price") or 0,
             "pct": _fb.get("pct") if _fb.get("pct") is not None else 0,
         })
@@ -4068,6 +4109,10 @@ if page == "home":
         "美国": (20.5, 30.0), "英国": (46.8, 21.5), "法国": (50.2, 25.0),
         "德国": (54.0, 20.0), "中国": (78.5, 33.0), "日本": (86.0, 30.5),
         "韩国": (83.2, 26.8), "澳大利亚": (84.5, 66.0), "香港": (81.7, 41.5),
+        "台湾": (83.8, 36.6), "新加坡": (78.8, 49.3), "泰国": (77.6, 43.4),
+        "印尼": (81.6, 50.4), "马来西亚": (78.3, 47.4), "越南": (79.9, 38.9),
+        "瑞士": (52.4, 23.7), "荷兰": (51.5, 21.0), "西班牙": (49.0, 27.6),
+        "巴西": (35.3, 55.6), "墨西哥": (21.5, 36.9),
     }
     _labels = "".join(
         f'<div class="cname" style="left:{_x}%;top:{_y}%">{_c}</div>'
@@ -4078,12 +4123,18 @@ if page == "home":
     _RED_SHADES = {
         "中国": "#d32f2f", "美国": "#e64a19", "日本": "#c2185b", "韩国": "#b71c1c",
         "澳大利亚": "#f4511e", "德国": "#d81b60", "英国": "#bf360c", "法国": "#ad1457",
-        "香港": "#ef5350",
+        "香港": "#ef5350", "台湾": "#c62828", "新加坡": "#fb8c00", "泰国": "#e53935",
+        "印尼": "#dd2c00", "马来西亚": "#ff7043", "越南": "#e91e63",
+        "瑞士": "#ff5252", "荷兰": "#ffab91", "西班牙": "#f06292",
+        "巴西": "#d84315", "墨西哥": "#ef9a9a",
     }
     _GREEN_SHADES = {
         "中国": "#2e7d32", "美国": "#00897b", "日本": "#558b2f", "韩国": "#1b5e20",
         "澳大利亚": "#33691e", "德国": "#00695c", "英国": "#689f38", "法国": "#004d40",
-        "香港": "#66bb6a",
+        "香港": "#66bb6a", "台湾": "#388e3c", "新加坡": "#7cb342", "泰国": "#43a047",
+        "印尼": "#4caf50", "马来西亚": "#9ccc65", "越南": "#26a69a",
+        "瑞士": "#a5d6a7", "荷兰": "#c5e1a5", "西班牙": "#81c784",
+        "巴西": "#4db6ac", "墨西哥": "#b2dfdb",
     }
     _zh = lang() != "en"
     _palette = {
@@ -4103,7 +4154,9 @@ if page == "home":
                 .replace("__TRK_PATHS__", "".join(_trk_paths))
                 .replace("__LABELS__", _labels),
             _mc),
-        height=540, scrolling=False)
+        # 高度由 JS postMessage(setFrameHeight) 自适应; 620 为兜底
+        # (postMessage 不生效时, 桌面端宽屏下仍能露出商品/加密货币胶囊行)
+        height=620, scrolling=False)
 
     st.divider()
 
