@@ -2571,8 +2571,9 @@ _MARKET_CARDS_HTML = r"""
   .mapwrap { position:relative; border:1px solid rgba(0,229,255,.16);
              border-radius:12px; background:linear-gradient(180deg,#0c0c24,#0a0a1f); padding:2px 4px;
              container-type: inline-size;
-             /* 宽屏限宽 960 (地图高 480): 内容总高约 580, 配合 600 兜底不留空白 */
-             max-width:960px; margin:0 auto; }
+             /* flex 列容器里 margin:auto 会放弃拉伸按内容收缩, 必须显式 width:100%,
+                否则容器塌缩到 padding 宽度 (曾实测 9.6px), 地图 0×0 不可见 */
+             width:100%; max-width:960px; margin:0 auto; }
   svg.ww { width:100%; height:auto; display:block; }
   .ctx path { fill:#131a30; stroke:#1e2942; stroke-width:.45; stroke-linejoin:round; }
   .cty { fill:#2a3050; stroke:#41507a; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
@@ -2986,12 +2987,12 @@ function fitFrame(){
                    f ? f.getBoundingClientRect().bottom : 0);
     }
     var h = Math.ceil(b + 12);
+    /* Streamlit 的 html() 是静态帧, 会忽略 setFrameHeight 消息;
+       同源 iframe 可直接改 frameElement 高度, 两路都试 */
+    try{ if(window.frameElement) window.frameElement.style.height = h + 'px'; }catch(e){}
     window.parent.postMessage({isStreamlitMessage:true, type:'streamlit:setFrameHeight', height:h}, '*');
   }catch(e){}
 }
-/* Streamlit 前端在收到 componentReady 握手之前会忽略 setFrameHeight,
-   缺少这一步会导致组件高度停留在服务端兜底值, 手机端出现大片空白 */
-window.parent.postMessage({isStreamlitMessage:true, type:'streamlit:componentReady'}, '*');
 window.addEventListener('load', function(){ fitFrame(); setTimeout(fitFrame, 300); setTimeout(fitFrame, 1200); });
 window.addEventListener('resize', fitFrame);
 </script></body></html>
