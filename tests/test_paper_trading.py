@@ -68,6 +68,16 @@ class PaperTradingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pt.create_account("x", "ETF网格策略", 0)
 
+    def test_list_accounts_by_status_and_tick_all(self):
+        """回归: list_accounts(status=...) 曾漏传参数, 导致后台线程每分钟崩一次"""
+        a1 = pt.create_account("A", "ETF网格策略", 100000)
+        a2 = pt.create_account("B", "ETF网格策略", 100000)
+        pt.set_status(a2, "paused")
+        self.assertEqual([a["id"] for a in pt.list_accounts(status="active")], [a1])
+        self.assertEqual(len(pt.list_accounts()), 2)
+        with mock.patch.object(pt, "_in_trading_hours", return_value=False):
+            self.assertEqual(pt.tick_all()["trades"], 0)   # 不抛异常即通过
+
     # ---------- 网格 ----------
     def _run_grid(self, prices: dict, fee=None):
         aid = pt.create_account("网格", "ETF网格策略", 1_000_000, GRID_PARAMS,

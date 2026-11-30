@@ -142,7 +142,7 @@ def list_accounts(status: str | None = None) -> list[dict]:
     if status:
         q += " WHERE status=?"
         args = (status,)
-    rows = conn.execute(q + " ORDER BY id").fetchall()
+    rows = conn.execute(q + " ORDER BY id", args).fetchall()
     conn.close()
     return [_row_to_account(r, _ACC_COLS) for r in rows]
 
