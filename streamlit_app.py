@@ -2928,6 +2928,16 @@ setInterval(paintSessions, 30000);
 """
 
 
+def _auto_height(n_rows: int, row_px: int = 35, header_px: int = 38,
+                 min_h: int = 140, max_h: int = 520) -> int:
+    """表格高度随内容自适应
+
+    少量数据时不留大片空白, 超出上限后才出现内部滚动条。
+    row_px 为单行高度(含分隔线), header_px 为表头高度。
+    """
+    return int(max(min_h, min(header_px + row_px * max(int(n_rows), 1), max_h)))
+
+
 _POSITIONS_HTML = r"""
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
   * { box-sizing: border-box; }
@@ -5172,7 +5182,8 @@ elif page == "backtest":
                             fills_show = fills_show.drop(columns=["时间"])
                     fills_show = fills_show.sort_values("日期").reset_index(drop=True)
                     st.dataframe(fills_show, use_container_width=True,
-                                 hide_index=True, height=440)
+                                 hide_index=True,
+                                 height=_auto_height(len(fills_show), max_h=440))
                     st.caption(f"共 {len(fills_show)} 笔成交 · 按时间顺序排列")
             with tab_hold:
                 holds = result.get("holdings_log") or []
@@ -5212,7 +5223,8 @@ elif page == "backtest":
                     holds_df = holds_df[[c for c in _show_cols
                                          if c in holds_df.columns]]
                     st.dataframe(holds_df, use_container_width=True,
-                                 hide_index=True, height=500)
+                                 hide_index=True,
+                                 height=_auto_height(len(holds_df), max_h=500))
                     st.caption(f"共 {len(holds_df)} 条持仓快照 · 按日期倒序排列")
             with tab_report:
                 if not perf_report.available():
@@ -5513,10 +5525,12 @@ elif page == "portfolio":
             "shares": int(p["qty"]),
         } for p in _summary.get("positions", [])]
         if _rows:
+            # 高度按持仓数量自适应 (汇总卡 65 + 表头 33 + 每行 32 + meta 25)
+            _pos_h = int(max(150, 123 + 32 * len(_rows)))
             _comp.html(
                 paint_colors(_POSITIONS_HTML.replace("__ROWS__", json.dumps(_rows, ensure_ascii=False)),
                              market_colors()),
-                height=340, scrolling=False)
+                height=_pos_h, scrolling=False)
         else:
             st.caption("暂无持仓（策略尚未出现建仓信号）")
 
@@ -5535,7 +5549,8 @@ elif page == "portfolio":
                          "fee", "pnl", "reason"]]
             _tdf.columns = ["成交时间", "代码", "名称", "方向", "价格", "数量",
                             "成交额", "费用", "已实现盈亏", "原因"]
-            st.dataframe(_tdf, use_container_width=True, hide_index=True, height=280)
+            st.dataframe(_tdf, use_container_width=True, hide_index=True,
+                         height=_auto_height(len(_tdf), max_h=420))
         else:
             st.caption("暂无成交记录")
         st.divider()
@@ -5999,7 +6014,8 @@ elif page == "data":
         if tasks:
             df_task = pd.DataFrame(tasks)[["id", "dataset", "status", "progress", "message", "created_at"]]
             df_task.columns = ["ID", "数据集", "状态", "进度", "说明", "创建时间"]
-            st.dataframe(df_task.head(15), use_container_width=True, hide_index=True, height=280)
+            st.dataframe(df_task.head(15), use_container_width=True, hide_index=True,
+                         height=_auto_height(min(len(df_task), 15), max_h=380))
         else:
             st.caption("暂无任务。Worker 会在交易日盘后自动补全，策略运行时也会自动提交缺口任务。")
 
@@ -6104,7 +6120,8 @@ elif page == "data":
         df_news = pd.DataFrame(news)
         df_news = df_news[["date", "source", "symbol", "title"]]
         df_news.columns = ["日期", "来源", "个股", "标题"]
-        st.dataframe(df_news, use_container_width=True, hide_index=True, height=300)
+        st.dataframe(df_news, use_container_width=True, hide_index=True,
+                     height=_auto_height(len(df_news), max_h=400))
     else:
         st.caption("暂无新闻，点击「立即抓取新闻」")
 
@@ -6121,7 +6138,8 @@ elif page == "data":
                 "成交额": v.get("amount"),
             })
         st.caption(f"共 {len(rt):,} 只标的 · 最新采集 {rt_latest} · 交易时段每 60 秒采样一次")
-        st.dataframe(pd.DataFrame(rt_rows), use_container_width=True, hide_index=True, height=260)
+        st.dataframe(pd.DataFrame(rt_rows), use_container_width=True, hide_index=True,
+                     height=_auto_height(len(rt_rows), max_h=360))
     else:
         st.caption("尚无实时快照。交易时段 (9:15-15:05) Worker 会自动采集，无需手动操作。")
 
