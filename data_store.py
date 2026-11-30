@@ -433,6 +433,11 @@ def init_db():
         conn.execute("ALTER TABLE paper_account ADD COLUMN last_tick_msg TEXT")
     except Exception:
         pass
+    # 跨进程推进租约 (网页线程与 update_worker 都会推进, 用时间戳互斥避免重复下单)
+    try:
+        conn.execute("ALTER TABLE paper_account ADD COLUMN tick_lock REAL")
+    except Exception:
+        pass
     conn.commit()
     conn.close()
 

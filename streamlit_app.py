@@ -91,31 +91,9 @@ def _start_feat_watcher() -> bool:
 _start_feat_watcher()
 
 
-# 模拟交易调度: 每 60 秒推进一次所有运行中的账户。
-# 四类策略都在连续竞价时段用实时价成交; 选股类策略的信号取最近一个已完成日线,
-# 时点/去重由 paper_trading.session_gate 与 last_daily_date 把关。
-def _paper_watch_loop():
-    while True:
-        try:
-            import paper_trading
-            paper_trading.tick_all()
-        except Exception as exc:      # 线程必须活着: 打印到 stderr, 不静默吞掉
-            print(f"[paper-watcher] {exc}", file=sys.stderr)
-        time.sleep(60)
-
-
-def _ensure_paper_watcher() -> None:
-    """确保模拟交易调度线程存活
-
-    不用 @st.cache_resource: 线程一旦异常退出就再也不会重启。
-    每次脚本运行(rerun)都检查一次, 线程不存在/已死就重新拉起。
-    """
-    if any(t.name == "paper-watcher" and t.is_alive() for t in threading.enumerate()):
-        return
-    threading.Thread(target=_paper_watch_loop, name="paper-watcher", daemon=True).start()
-
-
-_ensure_paper_watcher()
+# 模拟交易调度: 由常驻 update_worker 进程每 60 秒推进一次 (不放在网页线程里,
+# 否则没人打开页面就不会运行, 容器重启后也要等首次访问才启动)。
+# 网页端「🔁 立即推进」仍可手动触发; 跨进程互斥由 paper_trading._claim_tick 保证。
 
 # 研究阶段: 界面暴露「ETF策略」与「市值策略(股票)」两个入口, 共用 MarketCapStrategy 引擎
 # 顺序即界面顺序, 第一项为默认选中: ETF 在前 (2026-11-24 用户要求)

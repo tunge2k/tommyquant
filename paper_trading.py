@@ -720,57 +720,96 @@ def _mark_tick(aid: int, msg: str) -> None:
         conn.close()
 
 
+def _claim_tick(aid: int, lease: float = 15.0) -> bool:
+    """跨进程推进租约
+
+    网页「立即推进」与常驻 update_worker 都可能推进同一账户, 单进程的 _LOCK
+    拦不住另一个进程, 用 DB 时间戳做互斥, 避免同一次信号被下两次单。
+    租约到期自动可被接管, 进程崩溃不会永久锁住账户。
+    """
+    now = time.time()
+    conn = data_store.get_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE paper_account SET tick_lock=? "
+            "WHERE id=? AND (tick_lock IS NULL OR tick_lock<?)",
+            (now, aid, now - lease))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def tick_account(aid: int) -> dict:
     """推进单个账户一次, 返回 {"trades": 新增成交数, "reason": 未成交原因}"""
     with _LOCK:
         acc = get_account(aid)
         if not acc or acc.get("status") != "active":
             return {"trades": 0, "reason": "账户未运行"}
-        strategy = acc["strategy"]
-        block = session_gate(strategy)
-        if block:
-            _mark_tick(aid, f"未成交：{block}")
-            return {"trades": 0, "reason": block}
-        latest_date = _latest_bar_date()
-        # 选股类策略每日最多推进一次, 避免盘中反复调仓
-        if strategy not in INTRADAY_STRATEGIES and acc.get("last_daily_date") == _today():
-            _mark_tick(aid, "今日已推进")
-            return {"trades": 0, "reason": "今日已推进"}
-
-        before = conn_count(aid)
-        conn = data_store.get_conn()
-        ok, n = True, 0
+        if not _claim_tick(aid):
+            return {"trades": 0, "reason": "其他进程正在推进，稍后自动重试"}
         try:
-            if strategy == STRATEGY_GRID:
-                _tick_grid(conn, acc, _now(), intraday=True)
-            elif strategy == STRATEGY_REBALANCE:
-                _tick_rebalance(conn, acc, _now(), intraday=True)
-            else:
-                ok = bool(_tick_factor(conn, acc, latest_date, _now()))
-                if ok:
-                    conn.execute(
-                        "UPDATE paper_account SET last_daily_date=? WHERE id=?",
-                        (_today(), aid))
-            if ok:
-                n = conn_count(aid, conn) - before
-                msg = f"已成交 {n} 笔" if n else "无触发（价格/偏离未达阈值）"
-                conn.execute(
-                    "UPDATE paper_account SET last_tick=?, last_tick_msg=? WHERE id=?",
-                    (_now(), msg, aid))
-                conn.commit()
-            else:
-                conn.rollback()
-        except Exception as exc:
-            conn.rollback()
-            _mark_tick(aid, f"推进异常：{exc}")
-            raise
+            return _tick_locked(aid, acc)
         finally:
-            conn.close()
-        if not ok:
-            msg = "因子/日线未就绪，稍后自动重试"
-            _mark_tick(aid, msg)
-            return {"trades": 0, "reason": msg}
-        return {"trades": n, "reason": ""}
+            _release_tick(aid)
+
+
+def _release_tick(aid: int) -> None:
+    """归还推进租约 (只在推进执行期间持锁, 完成后立即可被下一次推进接管)"""
+    conn = data_store.get_conn()
+    try:
+        conn.execute("UPDATE paper_account SET tick_lock=0 WHERE id=?", (aid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _tick_locked(aid: int, acc: dict) -> dict:
+    strategy = acc["strategy"]
+    block = session_gate(strategy)
+    if block:
+        _mark_tick(aid, f"未成交：{block}")
+        return {"trades": 0, "reason": block}
+    latest_date = _latest_bar_date()
+    # 选股类策略每日最多推进一次, 避免盘中反复调仓
+    if strategy not in INTRADAY_STRATEGIES and acc.get("last_daily_date") == _today():
+        _mark_tick(aid, "今日已推进")
+        return {"trades": 0, "reason": "今日已推进"}
+
+    before = conn_count(aid)
+    conn = data_store.get_conn()
+    ok, n = True, 0
+    try:
+        if strategy == STRATEGY_GRID:
+            _tick_grid(conn, acc, _now(), intraday=True)
+        elif strategy == STRATEGY_REBALANCE:
+            _tick_rebalance(conn, acc, _now(), intraday=True)
+        else:
+            ok = bool(_tick_factor(conn, acc, latest_date, _now()))
+            if ok:
+                conn.execute(
+                    "UPDATE paper_account SET last_daily_date=? WHERE id=?",
+                    (_today(), aid))
+        if ok:
+            n = conn_count(aid, conn) - before
+            msg = f"已成交 {n} 笔" if n else "无触发（价格/偏离未达阈值）"
+            conn.execute(
+                "UPDATE paper_account SET last_tick=?, last_tick_msg=? WHERE id=?",
+                (_now(), msg, aid))
+            conn.commit()
+        else:
+            conn.rollback()
+    except Exception as exc:
+        conn.rollback()
+        _mark_tick(aid, f"推进异常：{exc}")
+        raise
+    finally:
+        conn.close()
+    if not ok:
+        msg = "因子/日线未就绪，稍后自动重试"
+        _mark_tick(aid, msg)
+        return {"trades": 0, "reason": msg}
+    return {"trades": n, "reason": ""}
 
 
 def conn_count(aid: int, conn=None) -> int:

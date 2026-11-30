@@ -78,6 +78,15 @@ class PaperTradingTest(unittest.TestCase):
         with mock.patch.object(pt, "_in_trading_hours", return_value=False):
             self.assertEqual(pt.tick_all()["trades"], 0)   # 不抛异常即通过
 
+    def test_tick_claim_blocks_concurrent_process(self):
+        """跨进程租约: 另一个进程已持有时, 本进程不得重复推进"""
+        aid = pt.create_account("A", "ETF网格策略", 100000)
+        self.assertTrue(pt._claim_tick(aid))
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True):
+            r = pt.tick_account(aid)
+        self.assertEqual(r["trades"], 0)
+        self.assertIn("正在推进", r["reason"])
+
     # ---------- 网格 ----------
     def _run_grid(self, prices: dict, fee=None):
         aid = pt.create_account("网格", "ETF网格策略", 1_000_000, GRID_PARAMS,

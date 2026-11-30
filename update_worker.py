@@ -37,6 +37,7 @@ RT_INTERVAL_SEC = int(os.environ.get("RT_INTERVAL_SEC", "5"))        # 实时快
 GM_INTERVAL_SEC = int(os.environ.get("GM_INTERVAL_SEC", "5"))        # 全球市场刷新间隔(交易时段)
 GM_INTERVAL_IDLE = int(os.environ.get("GM_INTERVAL_IDLE", "300"))    # 全球市场刷新间隔(非交易时段)
 NEWS_INTERVAL_MIN = int(os.environ.get("NEWS_INTERVAL_MIN", "120"))  # 新闻间隔
+PAPER_INTERVAL_SEC = int(os.environ.get("PAPER_INTERVAL_SEC", "60"))  # 模拟交易推进间隔
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "5"))          # 主循环间隔
 AUTO_DOWNLOAD_COUNT = os.environ.get("AUTO_DOWNLOAD_COUNT", "0")     # 0=全量
 FUNDAMENTAL_WEEKDAY = int(os.environ.get("FUNDAMENTAL_WEEKDAY", "4"))  # 周五刷新财务
@@ -320,6 +321,8 @@ def main():
     last_close_date = None
     last_news_time = None
     last_rt_time = None
+    last_paper_time = None
+    paper_mod = None
     last_fund_week = None
     last_global_mkt_time = None
     logger.info(f"Worker 启动 | 盘后 {CLOSE_HOUR}:{CLOSE_MINUTE:02d} 补全 | "
@@ -400,6 +403,23 @@ def main():
                     except Exception as e:
                         logger.error(f"实时快照异常: {e}")
                     last_rt_time = now
+
+            # 1.5 模拟交易推进: 与浏览器会话无关, 容器常驻即持续运行
+            #     (交易时段由 paper_trading.session_gate 把关, 非交易时段只记录原因)
+            if paper_mod is None:
+                try:
+                    import paper_trading as paper_mod
+                except Exception as e:
+                    logger.error(f"模拟交易模块加载失败: {e}")
+            if paper_mod is not None and (last_paper_time is None
+                                          or (now - last_paper_time).total_seconds() >= PAPER_INTERVAL_SEC):
+                try:
+                    r = paper_mod.tick_all()
+                    if r.get("trades"):
+                        logger.info(f"模拟交易推进: 新增成交 {r['trades']} 笔")
+                except Exception as e:
+                    logger.error(f"模拟交易推进异常: {e}")
+                last_paper_time = now
 
             # 2. 盘后: 当日K线补全
             hm = now.hour * 100 + now.minute
