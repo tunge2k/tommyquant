@@ -1571,11 +1571,12 @@ st.markdown("""
     }
 
     /* ---- 代码块 ---- */
+    /* 中文语境绿=亏损: 代码芯片不用绿色文字/边框, 改主题冷青色中性标识 */
     code, pre {
         font-family: 'Courier New', 'Consolas', monospace !important;
         background: var(--cp-bg-2) !important;
-        color: var(--cp-down) !important;
-        border: 1px solid rgba(61, 220, 132, 0.25) !important;
+        color: var(--cp-text) !important;
+        border: 1px solid rgba(0, 229, 255, 0.25) !important;
         border-radius: 4px !important;
     }
 
@@ -3009,7 +3010,7 @@ function build(){
 
   const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
   document.getElementById('meta').textContent = rt
-    ? '🟢 '+rt+' 只实时行情 · '+t+' 更新 · 每 2 秒自动刷新（与东方财富同一数据源）'
+    ? '🔵 '+rt+' 只实时行情 · '+t+' 更新 · 每 2 秒自动刷新（与东方财富同一数据源）'
     : '⚪ 非交易时段或行情未连接 · 显示最新收盘价';
 }
 /* 东财 push2 接口用 JSONP 方式请求: 绕过浏览器 CORS 限制(fetch 会报 net::ERR_FAILED) */
@@ -3134,7 +3135,7 @@ function build(){
   document.getElementById('tbl').innerHTML = hdr+'<tbody>'+body+'</tbody>';
   const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
   document.getElementById('meta').textContent = (rt
-    ? '🟢 '+rt+' 只实时报价 · '+t+' 更新 · 每 2 秒自动刷新（与东方财富同一数据源）'
+    ? '🔵 '+rt+' 只实时报价 · '+t+' 更新 · 每 2 秒自动刷新（与东方财富同一数据源）'
     : '⚪ 非交易时段或行情未连接 · 现价显示选股日收盘价') + ' · 点击行看K线';
 }
 
@@ -3452,7 +3453,7 @@ function build(){
   document.getElementById('tbl').innerHTML = hdr+'<tbody>'+body+'</tbody>';
   const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
   document.getElementById('meta').textContent = rt
-    ? '🟢 '+rt+' 只实时报价 · '+t+' 更新 · 每 2 秒自动刷新（与东方财富同一数据源）'
+    ? '🔵 '+rt+' 只实时报价 · '+t+' 更新 · 每 2 秒自动刷新（与东方财富同一数据源）'
     : '⚪ 非交易时段或行情未连接 · 显示选股日收盘价';
 }
 /* 东财 push2 接口用 JSONP 方式请求: 绕过浏览器 CORS 限制(fetch 会报 net::ERR_FAILED) */
@@ -5507,7 +5508,9 @@ elif page == "portfolio":
         _active = _acc.get("status") == "active"
         _pnl = float(_summary.get("pnl", 0) or 0)
         _pct = float(_summary.get("return_pct", 0) or 0)
-        _label = (f"{'🟢' if _active else '⏸️'} {_acc['name']} · `{_acc['strategy']}` · "
+        # 中文语境绿=亏损, 运行状态不用绿点: ▶️ 运行 / ⏸️ 暂停;
+        # 策略名不加反引号 (代码芯片被全局 CSS 染绿, 同样违反中文红涨绿跌习惯)
+        _label = (f"{'▶️' if _active else '⏸️'} {_acc['name']} · {_acc['strategy']} · "
                   f"总资产 {float(_summary.get('total', 0) or 0):,.2f} · "
                   f"累计收益 {_pnl:+,.2f}（{_pct:+.2f}%）")
         with st.expander(_label, expanded=len(_accounts) == 1):
