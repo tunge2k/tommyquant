@@ -3399,7 +3399,11 @@ cvEl.addEventListener('mousemove', function(e){
 cvEl.addEventListener('mouseleave', function(){ if(HOV !== -1){ HOV = -1; draw(); } });
 window.addEventListener('resize', function(){ draw(); });
 
-build(); pull(); setInterval(pull, 1000); draw();
+build(); pull(); setInterval(pull, 1000);
+/* 默认选中第一个标的, 避免K线面板长期显示空白占位; 无标的时整块收起 */
+if(ROWS.length){ select(ROWS[0].q, ROWS[0].c); }
+else { var _ch = document.querySelector('.chart'); if(_ch){ _ch.style.display = 'none'; } }
+draw();
 </script></body></html>
 """
 
@@ -5394,7 +5398,8 @@ elif page == "picks":
         # 表格 + K线面板 (点击行在下方就地显示K线)
         _html = _PICKS_HTML.replace("__ROWS__", json.dumps(_rows, ensure_ascii=False))
         _html = _html.replace("__KLINES__", json.dumps(_kl, ensure_ascii=False))
-        _comp.html(paint_colors(_html, market_colors()), height=48 + 29 * len(_rows) + 390, scrolling=False)
+        _comp.html(paint_colors(_html, market_colors()),
+                   height=48 + 29 * len(_rows) + (390 if _rows else 0), scrolling=False)
 
         # 可视化: ETF 只画动量分布; 股票额外画市值分布
         _mc = market_colors()
