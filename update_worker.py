@@ -13,7 +13,9 @@
   python update_worker.py --once   # 立即执行一次盘后补全
 """
 import os
+import socket
 import sys
+import threading
 import time
 import logging
 from datetime import datetime
@@ -45,6 +47,35 @@ FUNDAMENTAL_WEEKDAY = int(os.environ.get("FUNDAMENTAL_WEEKDAY", "4"))  # 周五�
 logger = logging.getLogger("update_worker")
 if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s %(message)s")
+
+# 外网接口(akshare/新浪/蛋卷)默认无超时, 会永久挂住调用线程; 兜底给 socket 默认超时
+SOCKET_TIMEOUT = int(os.environ.get("SOCKET_TIMEOUT", "60"))
+
+
+def _run_step(label: str, fn, timeout: float):
+    """执行一步外部同步: 限时等待 + 异常隔离, 返回结果(超时/异常返回 None)
+
+    接口偶发长时间无响应, 直接调用会把补全流程或主循环卡死;
+    放到守护线程里限时等待, 超时就放弃本次, 继续后续步骤。
+    """
+    box: dict = {}
+
+    def _work():
+        try:
+            box["v"] = fn()
+        except Exception as e:
+            box["e"] = e
+
+    t = threading.Thread(target=_work, name=f"step-{label}", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        logger.warning(f"{label}: 超过 {int(timeout)}s 未返回, 本次跳过")
+        return None
+    if "e" in box:
+        logger.error(f"{label}异常: {box['e']}")
+        return None
+    return box.get("v")
 
 
 def _end_date() -> str:
@@ -151,51 +182,45 @@ def warm_web_backtests(feat: dict):
 
 
 def after_close(fundamentals: bool = False):
-    """盘后增量补全"""
+    """盘后增量补全
+
+    每一步都限时(单步卡住不阻塞后续步骤)。外部接口不可用时只是本次跳过,
+    已落库的部分保留, 下次运行按缺口续补。
+    """
     logger.info("=== 盘后补全开始 ===")
-    try:
-        r = data_manager.after_close_sync(fundamentals=fundamentals)
+    r = _run_step("盘后补全", lambda: data_manager.after_close_sync(fundamentals=fundamentals), 900)
+    if r is not None:
         logger.info(f"盘后补全完成: {r}")
-    except Exception as e:
-        logger.error(f"盘后补全异常: {e}")
     # ETF 清单同步: 次日新上市的 ETF 自动纳入并按缺口补历史
-    try:
-        r = data_manager.ensure_etf_universe()
+    r = _run_step("ETF 清单同步", data_manager.ensure_etf_universe, 300)
+    if r is not None:
         logger.info(f"ETF 清单同步: {r}")
-    except Exception as e:
-        logger.error(f"ETF 清单同步异常: {e}")
     # ETF 增强数据 (华泰柏瑞): 资金流/规模份额/两融/溢价, 受每日配额限制
-    try:
-        r = data_manager.ensure_etf_extras()
+    r = _run_step("ETF 增强数据", data_manager.ensure_etf_extras, 600)
+    if r is not None:
         logger.info(f"ETF 增强数据: {r}")
-    except Exception as e:
-        logger.error(f"ETF 增强数据异常: {e}")
     # 交易所官方份额 (免配额): 当日沪市 ETF 份额, 供资金流/溢价因子
-    try:
-        r = data_manager.ensure_etf_shares()
+    r = _run_step("ETF 官方份额", data_manager.ensure_etf_shares, 300)
+    if r is not None:
         logger.info(f"ETF 官方份额: {r}")
-    except Exception as e:
-        logger.error(f"ETF 官方份额异常: {e}")
     # ETF 跟踪指数估值 (蛋卷 PE/PB): 周频数据, 6 天内同步过会自动跳过
-    try:
-        r = data_manager.ensure_etf_index_valuation()
+    r = _run_step("ETF 指数估值", data_manager.ensure_etf_index_valuation, 300)
+    if r is not None:
         logger.info(f"ETF 指数估值: {r}")
-    except Exception as e:
-        logger.error(f"ETF 指数估值异常: {e}")
-    try:
-        symbols = data_store.list_symbols()[:10]
-        logger.info(f"新闻: {news_fetcher.fetch_all_news(symbols=symbols)}")
-    except Exception as e:
-        logger.error(f"新闻异常: {e}")
+    r = _run_step("新闻", lambda: news_fetcher.fetch_all_news(
+        symbols=data_store.list_symbols()[:10]), 180)
+    if r is not None:
+        logger.info(f"新闻: {r}")
+
     # 预热因子磁盘缓存: 网页端打开「回测/选股」时无需现算 (~80s)
-    try:
+    def _warm():
         t0 = time.time()
         data_store.invalidate_stats()          # 保证指纹反映刚补完的数据
         feat = data_store.load_feat_cached()
         logger.info(f"因子缓存预热完成: {len(feat)} 只 / {round(time.time() - t0, 1)}s")
         warm_web_backtests(feat)
-    except Exception as e:
-        logger.error(f"因子缓存预热异常: {e}")
+
+    _run_step("因子缓存预热", _warm, 1800)
     logger.info("=== 盘后补全结束 ===")
 
 
@@ -283,6 +308,9 @@ def run_task(t: dict):
 
 
 def main():
+    # 所有未显式指定 timeout 的 HTTP/socket 调用的兜底超时, 防止接口无响应时永久挂住
+    socket.setdefaulttimeout(SOCKET_TIMEOUT)
+
     if "--once" in sys.argv:
         data_store.init_db()
         after_close()
@@ -323,12 +351,13 @@ def main():
     last_rt_time = None
     last_fund_week = None
     last_global_mkt_time = None
+    rt_busy = threading.Event()      # 实时快照是否仍在进行 (防止接口慢时线程堆积)
+    gm_busy = threading.Event()      # 全球行情是否仍在进行
+    close_busy = threading.Event()   # 盘后补全是否仍在进行
     logger.info(f"Worker 启动 | 盘后 {CLOSE_HOUR}:{CLOSE_MINUTE:02d} 补全 | "
                 f"实时 {RT_INTERVAL_SEC}s | 新闻 {NEWS_INTERVAL_MIN}min")
 
-    # 模拟交易推进: 独立线程, 必须在启动补全之前拉起
-    # (补全里的 ensure_etf_universe/新闻等外网调用没有超时, 可能长时间挂住主线程,
-    #  放在它后面会导致模拟盘线程永远启动不了)
+    # 模拟交易推进: 独立线程, 与补全/实时/行情互不阻塞
     def _paper_loop():
         paper_mod = None
         while True:
@@ -347,23 +376,33 @@ def main():
             time.sleep(PAPER_INTERVAL_SEC)
 
     try:
-        import threading
         threading.Thread(target=_paper_loop, name="paper-loop", daemon=True).start()
         logger.info("模拟交易线程已启动")
     except Exception as e:
         logger.error(f"模拟交易线程启动失败: {e}")
 
-    # 启动时数据落后于最近交易日 → 立即补一次 (比如容器在盘后重启)
+    # 启动时数据落后于最近交易日 → 后台线程补一次 (不阻塞主循环;
+    # 补全里的外网调用即使卡住也只影响这个线程, 实时/新闻/模拟交易照常)
     try:
         s = data_store.db_stats()
         ltd = data_manager.last_trading_day()
         have = s.get("coverage_last_date") or s.get("last_date")
         if have and have < ltd:
-            logger.info(f"数据落后 ({have} < {ltd}), 启动即补全")
-            after_close()
-            last_close_date = datetime.now().date()
+            logger.info(f"数据落后 ({have} < {ltd}), 后台启动补全")
+            last_close_date = datetime.now().date()   # 占位, 避免主循环当日重复补全
+
+            def _bg_catchup():
+                try:
+                    after_close()
+                except Exception as e:
+                    logger.error(f"启动补全失败: {e}")
+                finally:
+                    close_busy.clear()
+
+            close_busy.set()
+            threading.Thread(target=_bg_catchup, name="startup-catchup", daemon=True).start()
     except Exception as e:
-        logger.error(f"启动补全失败: {e}")
+        logger.error(f"启动补全检查失败: {e}")
 
     # 启动时若仪表盘回测缓存缺失 → 后台线程预热 (不阻塞主循环)
     def _bg_warm():
@@ -387,21 +426,43 @@ def main():
         except Exception as e:
             logger.error(f"后台预热异常: {e}")
 
-    # 启动时后台刷新全球市场数据 (耗时数分钟, 不阻塞主循环)
+    # 后台刷新全球市场数据 (耗时数分钟, 不阻塞主循环; 完成/失败都释放忙标志)
     def _bg_global_mkt():
         try:
-            logger.info("后台刷新全球市场数据 ...")
+            logger.info("全球市场数据刷新 ...")
             m = data_manager.refresh_global_markets()
             logger.info(f"全球市场数据刷新完成: {len(m)} 条")
         except Exception as e:
             logger.error(f"全球市场刷新异常: {e}")
+        finally:
+            gm_busy.clear()
+
+    # 实时快照线程体: 只抓当前模拟持仓(最新一次选股)的标的, 走新浪直连避免东财限流
+    def _bg_realtime(syms):
+        try:
+            n = data_manager.ensure_realtime(syms)
+            logger.info(f"实时快照入库 {n} 条 (标的 {len(syms)} 只)")
+        except Exception as e:
+            logger.error(f"实时快照异常: {e}")
+        finally:
+            rt_busy.clear()
+
+    # 盘后补全线程体: 多步外部同步, 每步限时 (见 after_close)
+    def _bg_after_close(fundamentals: bool = False):
+        try:
+            after_close(fundamentals=fundamentals)
+        except Exception as e:
+            logger.error(f"盘后补全线程异常: {e}")
+        finally:
+            close_busy.clear()
 
     # 启动预热线程 (回测缓存 / 全球行情): 均不阻塞主循环
     try:
-        import threading
+        gm_busy.set()
         threading.Thread(target=_bg_warm, daemon=True).start()
-        threading.Thread(target=_bg_global_mkt, daemon=True).start()
+        threading.Thread(target=_bg_global_mkt, name="global-mkt", daemon=True).start()
     except Exception as e:
+        gm_busy.clear()
         logger.error(f"启动预热线程失败: {e}")
 
     while True:
@@ -411,10 +472,13 @@ def main():
             today_str = now.strftime("%Y-%m-%d")
 
             # 1. 交易时段: 实时快照落库 (模拟交易数据源)
+            #    放到后台线程, 接口慢/卡住不会阻塞主循环; 上一轮未返回则跳过本轮
             if data_manager.is_trading_time(now):
                 if last_rt_time is None or (now - last_rt_time).total_seconds() >= RT_INTERVAL_SEC:
-                    try:
-                        # 只抓当前模拟持仓 (最新一次选股) 的标的, 走新浪直连避免东财限流
+                    last_rt_time = now
+                    if rt_busy.is_set():
+                        pass                      # 上一轮实时快照尚未返回
+                    else:
                         picks = data_store.get_recent_picks(limit=200)
                         syms = []
                         if not picks.empty:
@@ -422,44 +486,44 @@ def main():
                             syms = sorted(set(
                                 picks[picks["pick_date"] == _latest]["symbol"].tolist()))
                         if syms:
-                            n = data_manager.ensure_realtime(syms)
-                            logger.info(f"实时快照入库 {n} 条 (标的 {len(syms)} 只)")
+                            rt_busy.set()
+                            threading.Thread(target=_bg_realtime, args=(syms,),
+                                             name="realtime", daemon=True).start()
                         else:
                             logger.info("实时快照跳过: 暂无选股持仓")
-                    except Exception as e:
-                        logger.error(f"实时快照异常: {e}")
-                    last_rt_time = now
 
-            # 2. 盘后: 当日K线补全
+            # 2. 盘后: 当日K线补全 (后台线程执行, 多步限时合计可能数十分钟,
+            #    不能阻塞主循环; 上一轮未结束则不重复触发)
             hm = now.hour * 100 + now.minute
             if (hm >= CLOSE_HOUR * 100 + CLOSE_MINUTE and last_close_date != today
                     and data_manager.is_trading_day(today_str)):
-                need_fund = (today.weekday() == FUNDAMENTAL_WEEKDAY and last_fund_week != today.isocalendar()[1])
-                after_close(fundamentals=need_fund)
-                if need_fund:
-                    last_fund_week = today.isocalendar()[1]
                 last_close_date = today
                 last_news_time = now
+                if close_busy.is_set():
+                    logger.info("盘后补全仍在进行, 本次不重复触发")
+                else:
+                    need_fund = (today.weekday() == FUNDAMENTAL_WEEKDAY
+                                 and last_fund_week != today.isocalendar()[1])
+                    if need_fund:
+                        last_fund_week = today.isocalendar()[1]
+                    close_busy.set()
+                    threading.Thread(target=_bg_after_close, kwargs={"fundamentals": need_fund},
+                                     name="after-close", daemon=True).start()
 
-            # 3. 新闻滚动
+            # 3. 新闻滚动 (限时, 单源无响应不阻塞主循环)
             if last_news_time is None or (now - last_news_time).total_seconds() >= NEWS_INTERVAL_MIN * 60:
-                try:
-                    symbols = data_store.list_symbols()[:10]
-                    news_fetcher.fetch_all_news(symbols=symbols, per_source_timeout=12)
-                except Exception as e:
-                    logger.error(f"新闻异常: {e}")
                 last_news_time = now
+                _run_step("新闻", lambda: news_fetcher.fetch_all_news(
+                    symbols=data_store.list_symbols()[:10], per_source_timeout=12), 180)
 
             # 4. 全球市场数据定时刷新 (交易时段 30 秒, 非交易时段 5 分钟)
+            #    放后台线程, 抓取耗时数分钟也不拖住主循环; 上一轮未返回则跳过
             _gm_iv = GM_INTERVAL_SEC if data_manager.is_trading_time(now) else GM_INTERVAL_IDLE
             if last_global_mkt_time is None or (now - last_global_mkt_time).total_seconds() >= _gm_iv:
-                try:
-                    m = data_manager.refresh_global_markets()
-                    logger.info(f"全球市场数据刷新: {len(m)} 条")
-                except Exception as e:
-                    logger.error(f"全球市场刷新异常: {e}")
-                # 以本次刷新完成时刻为基准, 避免抓取耗时长时连续触发
-                last_global_mkt_time = datetime.now()
+                last_global_mkt_time = now
+                if not gm_busy.is_set():
+                    gm_busy.set()
+                    threading.Thread(target=_bg_global_mkt, name="global-mkt", daemon=True).start()
 
             # 5. 消费策略提交的数据任务
             t = data_store.task_next_pending()
