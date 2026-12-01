@@ -2637,6 +2637,8 @@ _MARKET_CARDS_HTML = r"""
      胶囊行本身单行横向滚动 (见 .chips) */
   @media (max-width:700px){
     .hint { display:none; }   /* 触屏无悬停, 省掉右下角提示 */
+    /* 手机组件高度有限: 打开 K 线时收起地图, 高度让给图表 */
+    body:has(.chartwrap.on) .mapwrap { display:none; }
   }
 </style></head><body>
 <div class="mapwrap" id="mapwrap">
@@ -3049,6 +3051,25 @@ function fitFrame(){
 }
 window.addEventListener('load', function(){ fitFrame(); setTimeout(fitFrame, 300); setTimeout(fitFrame, 1200); });
 window.addEventListener('resize', fitFrame);
+/* ---- 胶囊行缓慢自动往返滚动 ----
+   一行放不下时自动左右巡游 (约 18px/s, 单程十几秒); 手动触摸/悬停暂停 8s/3s */
+(function(){
+  const el = document.getElementById('chips');
+  if(!el) return;
+  let dir = 1, paused = 0;
+  el.addEventListener('touchstart', function(){ paused = Date.now() + 8000; }, {passive:true});
+  el.addEventListener('mouseenter', function(){ paused = Date.now() + 3000; });
+  function step(){
+    const max = el.scrollWidth - el.clientWidth;
+    if(max > 10 && Date.now() > paused){
+      el.scrollLeft += dir * 0.3;
+      if(el.scrollLeft >= max - 1) dir = -1;
+      if(el.scrollLeft <= 1) dir = 1;
+    }
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+})();
 </script></body></html>
 """
 
@@ -4240,6 +4261,15 @@ if page == "home":
 
     st.markdown(f"### {t('global_markets')}")
     _mc = market_colors()
+    # 高度兜底按设备区分: 手机 WebView 会屏蔽 JS 调 iframe 高度
+    # (frameElement/postMessage 均失效), 600 固定值在手机端留下大片空白。
+    # 手机内容约 320 (地图按屏宽 2:1 约 190 + 胶囊 + 两行脚注), 桌面约 580。
+    _ua = ""
+    try:
+        _ua = str(st.context.headers.get("User-Agent", ""))
+    except Exception:
+        pass
+    _is_mobile = any(k in _ua for k in ("Android", "iPhone", "iPad", "Mobile"))
     _comp.html(
         paint_colors(
             _MARKET_CARDS_HTML
@@ -4249,9 +4279,8 @@ if page == "home":
                 .replace("__TRK_PATHS__", "".join(_trk_paths))
                 .replace("__LABELS__", _labels),
             _mc),
-        # 高度由 JS postMessage(componentReady + setFrameHeight) 自适应;
-        # 600 为握手失效时兜底 (mapwrap 限宽 960 后桌面端内容总高约 580)
-        height=600, scrolling=False)
+        # JS fitFrame 仍会按内容微调 (桌面生效); 此处仅为握手失效时的兜底
+        height=340 if _is_mobile else 600, scrolling=False)
 
     st.divider()
 
