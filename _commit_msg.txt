@@ -1,0 +1,11 @@
+接入 TickPlus 按日全市场日线快补 (治库日线停更/worker 超时)
+
+- data_store.tickplus_update_daily: 每交易日一次调用拉全市场 (etf+stock),
+  前复权 dividend=1 与本地库对账 0.0000%, volume 手→股(×100), amount 真实成交额
+- 新增 upsert_bars_batch / coverage_set_batch: 单事务批量写, 替代逐只
+  connect+commit (实测单日全市场 290s → 8.7s, 治 1-3 只/秒写库根因)
+- data_manager.ensure_bars: 缺口 ≤12 交易日先走 TickPlus bulk 快补,
+  补齐重新规划, 历史大缺口仍走原逐只路径; after_close_sync 经 ensure_bars 同享
+- token 链路: .env → docker-compose 注入 → deploy_update.py 同步远端
+- requirements 加 tickplus==0.1.4; 文档 02 采集层/数据流同步
+- 测试: test_tickplus_backfill 12 项 (含 coverage 批量合并), 全量 274 项通过

@@ -47,6 +47,8 @@ services:
       - THS_API_KEY=${THS_API_KEY:-}
       # ---- zzshare 交易日历兜底 (值取宿主 .env, 未配置时跳过) ----
       - ZZSHARE_TOKEN=${ZZSHARE_TOKEN:-}
+      # ---- TickPlus 按日全市场日线快补 (值取宿主 .env, 未配置时跳过) ----
+      - TICKPLUS_TOKEN=${TICKPLUS_TOKEN:-}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3).status==200 else 1)"]
       interval: 30s

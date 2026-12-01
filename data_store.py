@@ -495,6 +495,50 @@ def upsert_bars(symbol: str, df: pd.DataFrame, asset_type: str = "stock"):
     return n
 
 
+def upsert_bars_batch(buckets: dict, asset_type: str = "stock") -> int:
+    """多标的单事务批量写日线与下载日志 (TickPlus 按日全市场快补专用)
+
+    逐只 upsert_bars 每只一次 connect+commit, 全市场 2000+ 只实测仅 1-3 只/秒,
+    必然超出 worker 时限; 本函数 daily_bar / download_log 各一次 executemany +
+    单次 commit, 秒级完成。buckets: {symbol: [record,...]}, record 含
+    date/open/high/low/close/volume/amount 等列。返回写入行数。
+    """
+    if not buckets:
+        return 0
+    cols = ["symbol", "date", "open", "high", "low", "close",
+            "volume", "amount", "outstanding_share", "turnover", "asset_type"]
+    now = datetime.now().isoformat(timespec="seconds")
+    bar_rows, log_rows = [], []
+    for sym, recs in buckets.items():
+        if not recs:
+            continue
+        dates = []
+        for r in recs:
+            d = r["date"]
+            # 已是 YYYY-MM-DD 直接用 (逐行 pd.to_datetime 对 2000+ 行要 3s)
+            if not (isinstance(d, str) and len(d) == 10 and d[4] == "-"):
+                d = pd.to_datetime(d).strftime("%Y-%m-%d")
+            dates.append(d)
+            bar_rows.append([sym, d, r.get("open"), r.get("high"), r.get("low"),
+                             r.get("close"), r.get("volume"), r.get("amount"),
+                             r.get("outstanding_share"), r.get("turnover"),
+                             asset_type])
+        log_rows.append((sym, "ok", len(recs), min(dates), max(dates), now))
+    if not bar_rows:
+        return 0
+    conn = get_conn()
+    try:
+        conn.executemany(
+            f"INSERT OR REPLACE INTO daily_bar ({','.join(cols)}) "
+            f"VALUES ({','.join(['?'] * len(cols))})", bar_rows)
+        conn.executemany(
+            "INSERT OR REPLACE INTO download_log VALUES (?,?,?,?,?,?)", log_rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return len(bar_rows)
+
+
 def load_bars(symbol: str) -> pd.DataFrame | None:
     conn = get_conn()
     df = pd.read_sql(
@@ -1439,6 +1483,72 @@ def download_one(code: str, start: str, end: str) -> tuple[str, int]:
         return sina, 0
 
 
+def _tickplus_token() -> str:
+    """TickPlus token: 容器由 compose 注入, 本地从 .env 补加载"""
+    tok = os.environ.get("TICKPLUS_TOKEN", "").strip()
+    if not tok:
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+            tok = os.environ.get("TICKPLUS_TOKEN", "").strip()
+        except Exception:
+            pass
+    return tok
+
+
+def tickplus_update_daily(trade_date: str, kind: str = "etf",
+                          only: set | None = None) -> int:
+    """TickPlus 按日全市场日线一次拉取 (盘后增量接口), 返回写入行数
+
+    与库内口径一致: 前复权 (dividend=1, 与本地对账 0.0000%)、volume 手→股(×100)、
+    amount 为真实成交额 (元)。无 token / 接口失败 / 无匹配标的返回 0,
+    由调用方回退原有逐只路径。
+    """
+    tok = _tickplus_token()
+    if not tok:
+        return 0
+    try:
+        from tickplus.scripts.api import BasicApi
+        rows = BasicApi.getUpdateDayKline(symbol=kind, dividend="1",
+                                          tradeDate=trade_date, token=tok)
+    except Exception as e:
+        _note_dl_error(f"tickplus-{kind}", e)
+        return 0
+    if not rows:
+        return 0
+    buckets: dict[str, list] = {}
+    for r in rows:
+        code = str(r.get("code") or "")
+        if not (code.isdigit() and len(code) == 6):
+            continue
+        # 沪深代码前缀过滤: ETF 5(sh)/1(sz); 股票 6(sh)/0,3(sz); 其余(北交所/可转债)跳过
+        if kind == "etf":
+            if code[0] not in ("5", "1"):
+                continue
+        elif code[0] not in ("6", "0", "3"):
+            continue
+        sym = ("sh" if code[0] in ("5", "6") else "sz") + code
+        if only is not None and sym not in only:
+            continue
+        try:
+            close, o = float(r["c"]), float(r["o"])
+            h, l = float(r["h"]), float(r["l"])
+            vol = float(r["v"]) * 100.0          # 接口单位是手, 库内是股/份
+            amt = float(r.get("a") or 0) or None
+        except (KeyError, TypeError, ValueError):
+            continue
+        if close <= 0:
+            continue
+        buckets.setdefault(sym, []).append(
+            {"date": trade_date, "open": o, "high": h, "low": l, "close": close,
+             "volume": vol, "amount": amt})
+    n = upsert_bars_batch(buckets, asset_type=kind)   # 单事务批量写, 秒级
+    coverage_set_batch("daily_bar",
+                       {sym: (trade_date, trade_date, len(recs))
+                        for sym, recs in buckets.items()})
+    return n
+
+
 def download_batch(codes: list[str], start: str, end: str,
                    workers: int = 8, progress_cb=None, fetch_fn=None) -> dict:
     """并发下载多只, progress_cb(done, total, symbol)。fetch_fn 默认股票接口, ETF 传 download_etf_one"""
@@ -1877,6 +1987,45 @@ def coverage_set(dataset: str, symbol: str, start: str, end: str, rows: int = 0)
             "VALUES (?,?,?,?,?,?)", (dataset, symbol, start, end, rows, now))
     conn.commit()
     conn.close()
+
+
+def coverage_set_batch(dataset: str, updates: dict) -> int:
+    """多标的单事务批量合并覆盖索引, 返回处理标的数
+
+    逐只 coverage_set 每只一次 connect+commit, 实测 2212 只要 291s —— 是
+    TickPlus 全市场快补的真正瓶颈; 本函数一次事务「读现有区间→合并→写回」,
+    秒级完成。updates: {symbol: (start, end, rows)}
+    """
+    if not updates:
+        return 0
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    items = list(updates.items())
+    out = []
+    conn = get_conn()
+    try:
+        for i in range(0, len(items), 500):   # 分批查, 避开 SQLite 变量数上限
+            chunk = items[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            have = {r[0]: r[1:] for r in conn.execute(
+                f"SELECT symbol, start_date, end_date, rows FROM data_coverage "
+                f"WHERE dataset=? AND symbol IN ({marks})",
+                [dataset] + [s for s, _ in chunk]).fetchall()}
+            for sym, (start, end, n) in chunk:
+                cur = have.get(sym)
+                if cur:
+                    s = min(filter(None, [cur[0], start])) if start else cur[0]
+                    e = max(filter(None, [cur[1], end])) if end else cur[1]
+                    out.append((dataset, sym, s, e, (cur[2] or 0) + n, now))
+                else:
+                    out.append((dataset, sym, start, end, n, now))
+        conn.executemany(
+            "INSERT OR REPLACE INTO data_coverage "
+            "(dataset,symbol,start_date,end_date,rows,updated_at) VALUES (?,?,?,?,?,?)",
+            out)
+        conn.commit()
+    finally:
+        conn.close()
+    return len(out)
 
 
 def coverage_stats(dataset: str = "daily_bar") -> dict:

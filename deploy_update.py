@@ -115,10 +115,10 @@ _local_env = {}
 if os.path.exists(_env_local):
     with open(_env_local, encoding="utf-8") as _fh:
         for _line in _fh:
-            for _k in ("THS_API_KEY", "ZZSHARE_TOKEN"):
+            for _k in ("THS_API_KEY", "ZZSHARE_TOKEN", "TICKPLUS_TOKEN"):
                 if _line.strip().startswith(_k + "="):
                     _local_env[_k] = _line.split("=", 1)[1].strip().strip('"').strip("'")
-for _k in ("THS_API_KEY", "ZZSHARE_TOKEN"):
+for _k in ("THS_API_KEY", "ZZSHARE_TOKEN", "TICKPLUS_TOKEN"):
     _v = _local_env.get(_k, "")
     if _v:
         if run(f"grep -q '^{_k}=' {REMOTE_DIR}/.env 2>/dev/null && echo yes || echo no") == "yes":

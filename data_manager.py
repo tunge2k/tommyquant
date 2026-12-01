@@ -231,6 +231,39 @@ def plan_bars(symbols: list[str], start: str, end: str) -> dict:
 
 # ==================== 日线补全 ====================
 
+_TP_MAX_DAYS = 12   # TickPlus 按日全市场快补的缺口上限 (交易日)
+
+
+def _trading_days_between(gs: str, ge: str) -> list[str]:
+    """[gs, ge] 内的交易日; 日历两路都失败时退化为工作日"""
+    cal = trading_days()
+    if cal:
+        return [d for d in cal if gs <= d <= ge]
+    return [d.strftime("%Y-%m-%d")
+            for d in pd.date_range(_norm_day(gs), _norm_day(ge)) if d.weekday() < 5]
+
+
+def _tickplus_fill_small_gaps(symbols: list[str], plan: dict) -> int:
+    """缺口区间 ≤12 个交易日时, 用 TickPlus 按日全市场每日期一次调用快补
+
+    盘后增量补全的典型形态就是「最近几个交易日」缺口: 逐只新浪要拉全历史
+    (1680 只 ETF 串行必然超过 worker 的 300s 时限)。历史大缺口不走这里,
+    仍由原逐只路径处理。返回写入行数; 无 token / 接口失败返回 0。
+    """
+    if not plan:
+        return 0
+    rows = 0
+    for (gs, ge), syms in plan.items():
+        days = _trading_days_between(gs, ge)
+        if not days or len(days) > _TP_MAX_DAYS:
+            continue
+        only = set(syms)
+        for d in days:
+            rows += data_store.tickplus_update_daily(d, "etf", only=only)
+            rows += data_store.tickplus_update_daily(d, "stock", only=only)
+    return rows
+
+
 def ensure_bars(symbols: list[str], start: str, end: str,
                 progress_cb=None, workers: int = 8) -> dict:
     """
@@ -239,8 +272,16 @@ def ensure_bars(symbols: list[str], start: str, end: str,
     """
     p = plan_bars(symbols, start, end)
     plan = p["plan"]
+    # 小缺口先走 TickPlus 按日全市场快补 (每日期 1 次调用), 补齐后重新规划;
+    # 剩余缺口 (新上市/历史缺失) 仍走原逐只路径
+    bulk_rows = 0
+    if plan:
+        bulk_rows = _tickplus_fill_small_gaps(symbols, plan)
+        if bulk_rows:
+            p = plan_bars(symbols, start, end)   # coverage 已前移
+            plan = p["plan"]
     if not plan:
-        return {"downloaded": 0, "rows": 0, "skipped": p["skipped"]}
+        return {"downloaded": 0, "rows": bulk_rows, "skipped": p["skipped"]}
 
     total = sum(len(v) for v in plan.values())
     done, rows = 0, 0
@@ -270,7 +311,7 @@ def ensure_bars(symbols: list[str], start: str, end: str,
                 progress_cb(done, total, sym, n)
         time.sleep(0.2)
 
-    return {"downloaded": done, "rows": rows, "skipped": p["skipped"]}
+    return {"downloaded": done, "rows": rows + bulk_rows, "skipped": p["skipped"]}
 
 
 def ensure_etf_universe(start: str = "20200101", end: str = None,
