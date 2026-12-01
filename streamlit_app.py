@@ -2733,7 +2733,7 @@ function showTip(c, ev){
 }
 function hideTip(){ document.getElementById('tipbox').style.display = 'none'; }
 /* ---- K线面板 ---- */
-let CH = { code:'', name:'', group:'', klt:101, bars:[], view:null };   // view: 滚轮缩放可视窗口 {i0,i1}, null=全量
+let CH = { code:'', name:'', group:'', klt:101, bars:[], view:null, hov:-1 };   // view: 滚轮缩放可视窗口 {i0,i1}, null=全量; hov: 悬停K线索引
 function barHtml(){
   const ps = [['日K',101],['周K',102],['月K',103]];
   let html = itemsOf(CH.group).map(function(x){
@@ -2752,11 +2752,11 @@ function barHtml(){
     };
   });
   box.querySelectorAll('[data-klt]').forEach(function(el){
-    el.onclick = function(){ CH.klt = Number(el.dataset.klt); CH.view = null; barHtml(); loadK(); };
+    el.onclick = function(){ CH.klt = Number(el.dataset.klt); CH.view = null; CH.hov = -1; barHtml(); loadK(); };
   });
 }
 function openChart(group, it){
-  CH = {code:it.code, name:it.name, group:group, klt:CH.klt||101, bars:[], view:null};
+  CH = {code:it.code, name:it.name, group:group, klt:CH.klt||101, bars:[], view:null, hov:-1};
   document.getElementById('mtitle').textContent = group + ' · ' + it.name;
   document.getElementById('mfoot').textContent = '加载中...';
   document.getElementById('mapwrap').style.display = 'none';
@@ -2845,6 +2845,35 @@ function drawK(){
     else if(b.c >= b.o){ ctx.strokeRect(cx-bw/2, top, bw, bot-top); }
     else { ctx.fillRect(cx-bw/2, top, bw, bot-top); }
   }
+  /* 悬停十字光标 + OHLC 信息框 (光标所在K线的当日数据) */
+  if(CH.hov >= i0 && CH.hov < i1){
+    const b = bars[CH.hov], cx = xOf(CH.hov);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(150,170,210,.7)'; ctx.setLineDash([4,4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, PT); ctx.lineTo(cx, H-PB); ctx.stroke();
+    ctx.restore();
+    const pc = CH.hov > 0 ? bars[CH.hov-1].c : b.o;
+    const pct = pc ? (b.c/pc - 1)*100 : 0;
+    const lines = [b.d,
+      '开 '+b.o.toFixed(2)+'   收 '+b.c.toFixed(2),
+      '高 '+b.h.toFixed(2)+'   低 '+b.l.toFixed(2),
+      '涨跌 '+(pct>0?'+':'')+pct.toFixed(2)+'%   量 '+(b.v/10000).toFixed(2)+'万手'];
+    const boxW = 250, boxH = 4*24 + 12;
+    let bx = cx + 16;
+    if(bx + boxW > W - 4) bx = cx - 16 - boxW;
+    const by = PT + 8;
+    ctx.fillStyle = 'rgba(10,14,34,.94)';
+    ctx.strokeStyle = 'rgba(120,140,180,.4)';
+    ctx.beginPath();
+    if(ctx.roundRect){ ctx.roundRect(bx, by, boxW, boxH, 8); } else { ctx.rect(bx, by, boxW, boxH); }
+    ctx.fill(); ctx.stroke();
+    ctx.font = '16px Inter,"PingFang SC",sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    lines.forEach(function(s, i){
+      ctx.fillStyle = i === 0 ? '#9fb0d6' : (i === 3 ? (pct>=0?'#f87171':'#4ade80') : '#e8edf8');
+      ctx.fillText(s, bx + 12, by + 8 + i*24);
+    });
+  }
   const last = bars[bars.length-1];
   document.getElementById('mfoot').textContent =
     last.d+'  开 '+last.o.toFixed(2)+'  高 '+last.h.toFixed(2)+
@@ -2880,9 +2909,33 @@ document.getElementById('mcv').addEventListener('wheel', function(e){
     if(ni0 < 0) ni0 = 0;
     if(ni0 + nc > n) ni0 = n - nc;
     CH.view = {i0: ni0, i1: ni0 + nc};
+    if(CH.hov >= 0){ CH.hov = Math.max(ni0, Math.min(ni0 + nc - 1, CH.hov)); }
   }
   drawK();
 }, {passive:false});
+/* 悬停十字光标: 光标所在K线显示当日 OHLC/涨跌/量 (mcv 固定1480px画布, 客户端坐标按比例换算) */
+document.getElementById('mcv').addEventListener('mousemove', function(e){
+  const bars = CH.bars;
+  if(!bars.length) return;
+  const n = bars.length;
+  const rect = this.getBoundingClientRect();
+  const scale = this.width / (rect.width || this.width);
+  const PL = 62, PR = 8;
+  let i0 = 0, i1 = n;
+  if(CH.view){
+    i0 = Math.max(0, Math.min(n-1, CH.view.i0));
+    i1 = Math.max(i0+1, Math.min(n, CH.view.i1));
+  }
+  const cw = (this.width - PL - PR) / (i1 - i0);
+  const px = (e.clientX - rect.left) * scale;
+  let idx = i0 + Math.floor((px - PL) / cw);
+  if(idx < i0) idx = i0;
+  if(idx > i1 - 1) idx = i1 - 1;
+  if(idx !== CH.hov){ CH.hov = idx; drawK(); }
+});
+document.getElementById('mcv').addEventListener('mouseleave', function(){
+  if(CH.hov !== -1){ CH.hov = -1; drawK(); }
+});
 /* ---- 实时行情 ---- */
 function setMeta(txt){ document.getElementById('meta').textContent = txt; }
 function emLoad(url){
