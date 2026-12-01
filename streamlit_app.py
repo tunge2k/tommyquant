@@ -2575,17 +2575,6 @@ _MARKET_CARDS_HTML = r"""
                 否则容器塌缩到 padding 宽度 (曾实测 9.6px), 地图 0×0 不可见 */
              width:100%; max-width:960px; margin:0 auto; }
   .mapinner { position:relative; }
-  /* 手机窄屏: iframe 高度无法由 JS 压缩 (html() 是 Streamlit 静态帧),
-     改为地图放大填满组件高度、左右滑动看全球 —— 页面级空白随之消除 */
-  @media (max-width:700px){
-    html, body { height:100%; }
-    .mapwrap { flex:1 1 auto; min-height:180px; overflow-x:auto; overflow-y:hidden;
-               touch-action:pan-x; overscroll-behavior-x:contain; }
-    .mapinner { height:100%; width:auto; display:inline-block; }
-    svg.ww { height:100%; width:auto; display:block; }
-    .hint { display:none; }   /* 触屏无悬停, 省掉右下角提示 */
-    .cname { font-size: clamp(7px, 2.6cqw, 12px); }
-  }
   svg.ww { width:100%; height:auto; display:block; }
   .ctx path { fill:#131a30; stroke:#1e2942; stroke-width:.45; stroke-linejoin:round; }
   .cty { fill:#2a3050; stroke:#41507a; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
@@ -2643,6 +2632,18 @@ _MARKET_CARDS_HTML = r"""
   .tg.on { background:rgba(0,229,255,.14); border-color:#00e5ff; color:#7fe9ff; }
   canvas { width:100%; flex:1; min-height:0; display:block; }
   .mfoot { font-size:10px; color:#5c6688; text-align:right; }
+  /* 手机窄屏: iframe 高度无法由 JS 压缩 (html() 是 Streamlit 静态帧),
+     改为地图放大填满组件高度、左右滑动看全球 —— 页面级空白随之消除。
+     必须放在基础规则之后, 同优先级后写者胜 */
+  @media (max-width:700px){
+    html, body { height:100%; }
+    .mapwrap { flex:1 1 auto; min-height:180px; overflow-x:auto; overflow-y:hidden;
+               touch-action:pan-x; overscroll-behavior-x:contain; }
+    .mapinner { height:100%; width:auto; display:inline-block; }
+    svg.ww { height:100%; width:auto; display:block; }
+    .hint { display:none; }   /* 触屏无悬停, 省掉右下角提示 */
+    .cname { font-size: clamp(7px, 2.6cqw, 12px); }
+  }
 </style></head><body>
 <div class="mapwrap" id="mapwrap">
   <div class="mapinner" id="mapinner">
@@ -2889,7 +2890,37 @@ function apply(code, price, pct){
   if(tb.style.display === 'block' && tb.dataset.c) tb.innerHTML = buildTip(tb.dataset.c);
   paintCountries();
 }
+/* 腾讯行情兜底: 东财被风控/断连时用 qt.gtimg.cn 覆盖 A股/美股/港股 (9 个核心标的)。
+   脚本执行后直接在 window 上挂 v_s_xxx 变量, 无需 JSONP 回调 */
+const TX_MAP = {
+  '1.000001':'s_sh000001', '0.399001':'s_sz399001', '0.399006':'s_sz399006',
+  '1.000300':'s_sh000300', '100.DJIA':'s_usDJI', '100.SPX':'s_usINX',
+  '100.NDX':'s_usNDX', '100.HSI':'s_hkHSI', '124.HSTECH':'s_hkHSTECH'
+};
+function loadTx(done){
+  const codes = Object.keys(TX_MAP).filter(function(c){
+    return ITEMS.some(function(i){ return i.code === c; }); });
+  if(!codes.length){ done(false); return; }
+  let got = false;
+  const s = document.createElement('script');
+  s.src = 'https://qt.gtimg.cn/q=' + codes.map(function(c){ return TX_MAP[c]; }).join(',') +
+          '&_=' + Date.now();
+  s.onload = function(){
+    codes.forEach(function(c){
+      const v = window['v_' + TX_MAP[c]];
+      if(!v) return;
+      const f = v.split('~');
+      const p = parseFloat(f[3]), pct = parseFloat(f[5]);
+      if(p > 0 && !isNaN(pct)){ apply(c, p, pct); got = true; }
+    });
+    done(got);
+  };
+  s.onerror = function(){ done(false); };
+  document.body.appendChild(s);
+}
+let _em_cool_until = 0;   /* 全部失败后退避 60s, 避免每 2 秒硬撞风控越撞越黑 */
 function pull(){
+  if(Date.now() < _em_cool_until) return;
   const ids = ITEMS.filter(function(i){ return i.code.indexOf('.') > 0; })
                    .map(function(i){ return i.code; }).join(',');
   if(!ids) return;
@@ -2900,12 +2931,23 @@ function pull(){
                  'https://19.push2.eastmoney.com',
                  'https://60.push2.eastmoney.com'];
   let hi = 0;
+  function failAll(){
+    loadTx(function(ok){
+      if(ok){
+        const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
+        setMeta('🕒 '+t+' 更新 · 腾讯行情兜底 (A股/美股/港股) · 点击看 K 线');
+      } else {
+        _em_cool_until = Date.now() + 60000;
+        setMeta('📡 浏览器直连行情不可用，正在显示服务端缓存（刷新页面自动更新）');
+      }
+    });
+  }
   function attempt(){
     emLoad(hosts[hi] + q).then(function(j){
       const rows = (j && j.data && j.data.diff) || [];
       if(!rows.length){
         if(++hi < hosts.length){ attempt(); return; }
-        setMeta('📡 浏览器直连行情不可用，正在显示服务端缓存（刷新页面自动更新）');
+        failAll();
         return;
       }
       rows.forEach(function(qq){
@@ -2918,7 +2960,7 @@ function pull(){
       setMeta('🕒 '+t+' 更新 · 悬停国家看行情 · 点击看 K 线 · 2 秒刷新（东方财富 / OKX）');
     }).catch(function(){
       if(++hi < hosts.length){ attempt(); return; }
-      setMeta('📡 浏览器直连行情不可用，正在显示服务端缓存（刷新页面自动更新）');
+      failAll();
     });
   }
   attempt();
