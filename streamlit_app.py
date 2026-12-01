@@ -2574,6 +2574,18 @@ _MARKET_CARDS_HTML = r"""
              /* flex 列容器里 margin:auto 会放弃拉伸按内容收缩, 必须显式 width:100%,
                 否则容器塌缩到 padding 宽度 (曾实测 9.6px), 地图 0×0 不可见 */
              width:100%; max-width:960px; margin:0 auto; }
+  .mapinner { position:relative; }
+  /* 手机窄屏: iframe 高度无法由 JS 压缩 (html() 是 Streamlit 静态帧),
+     改为地图放大填满组件高度、左右滑动看全球 —— 页面级空白随之消除 */
+  @media (max-width:700px){
+    html, body { height:100%; }
+    .mapwrap { flex:1 1 auto; min-height:180px; overflow-x:auto; overflow-y:hidden;
+               touch-action:pan-x; overscroll-behavior-x:contain; }
+    .mapinner { height:100%; width:auto; display:inline-block; }
+    svg.ww { height:100%; width:auto; display:block; }
+    .hint { display:none; }   /* 触屏无悬停, 省掉右下角提示 */
+    .cname { font-size: clamp(7px, 2.6cqw, 12px); }
+  }
   svg.ww { width:100%; height:auto; display:block; }
   .ctx path { fill:#131a30; stroke:#1e2942; stroke-width:.45; stroke-linejoin:round; }
   .cty { fill:#2a3050; stroke:#41507a; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
@@ -2606,7 +2618,8 @@ _MARKET_CARDS_HTML = r"""
   /* ---- 商品/汇率/加密 胶囊 ---- */
   /* 胶囊单行横向滚动: 手机窄屏不换行, 避免堆叠 5 行挤高组件 */
   .chips { display:flex; flex-wrap:nowrap; gap:6px; margin-top:8px; flex:none;
-           overflow-x:auto; scrollbar-width:thin; -webkit-overflow-scrolling:touch; }
+           overflow-x:auto; scrollbar-width:thin; -webkit-overflow-scrolling:touch;
+           touch-action:pan-x; overscroll-behavior-x:contain; }
   .chip { display:flex; align-items:center; gap:6px; background:#141430; cursor:pointer;
           white-space:nowrap; flex:0 0 auto;
           border:1px solid rgba(0,229,255,.2); border-radius:999px; padding:4px 10px;
@@ -2632,6 +2645,7 @@ _MARKET_CARDS_HTML = r"""
   .mfoot { font-size:10px; color:#5c6688; text-align:right; }
 </style></head><body>
 <div class="mapwrap" id="mapwrap">
+  <div class="mapinner" id="mapinner">
   <svg class="ww" viewBox="0 0 1000 500" preserveAspectRatio="xMidYMid meet" aria-label="世界主要市场国家分布图">
     <g class="ctx">__CTX_PATHS__</g>
     <g class="trk">__TRK_PATHS__</g>
@@ -2641,6 +2655,7 @@ _MARKET_CARDS_HTML = r"""
 __LABELS__
   <div class="hint">悬停查看 · 点击看 K 线</div>
   <div class="tipbox" id="tipbox"></div>
+  </div>
 </div>
 <div class="chips" id="chips"></div>
 <div class="foot" id="meta">连接行情中...</div>
@@ -2709,7 +2724,7 @@ function showTip(c, ev){
   box.dataset.c = c;
   box.innerHTML = buildTip(c);
   box.style.display = 'block';
-  const wrap = document.getElementById('mapwrap').getBoundingClientRect();
+  const wrap = document.getElementById('mapinner').getBoundingClientRect();
   let x = ev.clientX - wrap.left + 14, y = ev.clientY - wrap.top + 10;
   const bw = box.offsetWidth, bh = box.offsetHeight;
   if(x + bw > wrap.width - 4) x = ev.clientX - wrap.left - bw - 12;
