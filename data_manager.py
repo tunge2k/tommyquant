@@ -248,7 +248,8 @@ def _tickplus_fill_small_gaps(symbols: list[str], plan: dict) -> int:
 
     盘后增量补全的典型形态就是「最近几个交易日」缺口: 逐只新浪要拉全历史
     (1680 只 ETF 串行必然超过 worker 的 300s 时限)。历史大缺口不走这里,
-    仍由原逐只路径处理。返回写入行数; 无 token / 接口失败返回 0。
+    仍由原逐只路径处理。TickPlus 整日写不进 (token 失效/接口挂) 时降级到
+    通达信官网盘后包 (同为按日全市场)。返回写入行数; 两路都失败返回 0。
     """
     if not plan:
         return 0
@@ -259,8 +260,12 @@ def _tickplus_fill_small_gaps(symbols: list[str], plan: dict) -> int:
             continue
         only = set(syms)
         for d in days:
-            rows += data_store.tickplus_update_daily(d, "etf", only=only)
-            rows += data_store.tickplus_update_daily(d, "stock", only=only)
+            n = (data_store.tickplus_update_daily(d, "etf", only=only)
+                 + data_store.tickplus_update_daily(d, "stock", only=only))
+            if n == 0:
+                n = (data_store.tdx_update_daily(d, "etf", only=only)
+                     + data_store.tdx_update_daily(d, "stock", only=only))
+            rows += n
     return rows
 
 

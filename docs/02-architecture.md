@@ -63,6 +63,7 @@
 | 采集层 | `exchange_source.py` | 交易所官方 ETF 份额（沪市，可回溯历史）+ 东财单位净值，无 Key 无配额 | 只覆盖沪市份额；深市仍走华泰柏瑞 |
 | 采集层 | `danjuan_source.py` | 蛋卷指数估值：指数清单 / 详情 / PE-PB 周频历史，免费无 Key | 只提供「跟踪指数」口径，非 ETF 净值 |
 | 采集层 | TickPlus（`data_store.tickplus_update_daily`） | 按日全市场日线一次拉取（前复权、量纲已对齐），小缺口（≤12 交易日）bulk 快补，替代逐只新浪串行 | 不做历史大缺口（仍走逐只路径）；token 走 `.env`→compose 注入 |
+| 采集层 | 通达信官网盘后包（`data_store.tdx_update_daily`） | TickPlus 整日写不进时的**备胎**：某交易日沪深全市场 zip（约 2.7MB，含成交额），同为按日全市场 | 价格不复权：写入前用包内昨收与库内前收比对（容差 0.5%），除权标的跳过交逐只前复权路径；包未发布（收盘后数小时）返回 0 |
 | 采集层 | `vendor/htbr/` | 技能运行时（`api_client.py`/`config.py`/`guardrails.py`），凭据经 `/root/.htbr` 只读挂载 | 不含凭据 |
 | 调度层 | `update_worker.py` | 定时任务、自举、任务消费、缓存预热 | 不提供 HTTP |
 | 基础设施 | `doh_patch.py` | DoH 兜底 | — |
@@ -113,7 +114,8 @@ streamlit_app ──▶ backtest_engine ──▶ (pandas/numpy)
        ├─ data_store.get_main_board_codes()  → 全部主板股票
        ├─ data_store.get_etf_codes()         → 全部 ETF
        └─ data_manager.ensure_bars(...)      → 小缺口先 TickPlus 按日全市场 bulk 快补
-                                               （≤12 交易日, 每日期 1 次调用, 单事务写入）
+                                               （≤12 交易日, 每日期 1 次调用, 单事务写入;
+                                               TickPlus 整日写不进时降级通达信官网盘后包）
                                                → 剩余缺口并发下载 → upsert_bars（幂等）→ 写 data_coverage
 
 交易日 15:35

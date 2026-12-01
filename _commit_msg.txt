@@ -1,11 +1,14 @@
-接入 TickPlus 按日全市场日线快补 (治库日线停更/worker 超时)
+通达信官网盘后包接入为 TickPlus 备胎 (按日全市场第二源)
 
-- data_store.tickplus_update_daily: 每交易日一次调用拉全市场 (etf+stock),
-  前复权 dividend=1 与本地库对账 0.0000%, volume 手→股(×100), amount 真实成交额
-- 新增 upsert_bars_batch / coverage_set_batch: 单事务批量写, 替代逐只
-  connect+commit (实测单日全市场 290s → 8.7s, 治 1-3 只/秒写库根因)
-- data_manager.ensure_bars: 缺口 ≤12 交易日先走 TickPlus bulk 快补,
-  补齐重新规划, 历史大缺口仍走原逐只路径; after_close_sync 经 ensure_bars 同享
-- token 链路: .env → docker-compose 注入 → deploy_update.py 同步远端
-- requirements 加 tickplus==0.1.4; 文档 02 采集层/数据流同步
-- 测试: test_tickplus_backfill 12 项 (含 coverage 批量合并), 全量 274 项通过
+- data_store.tdx_download/解析: 官网每日增量 zip (~2.7MB, 沪深全市场含成交额),
+  二进制布局参考 tdx2db (MIT); volume=股 / amount=元与库内一致
+- 除权校验: 包内价格不复权, 写入前用昨收与库内前收比对 (容差 0.5%),
+  期间除权标的跳过交逐只前复权路径, 避免口径污染; 库内无前收的新标的直接写
+- 池过滤按市场+首字符联合判定 (sh000 指数绝不映射成 sz000 股票),
+  口径与 ensure_bars 一致: ETF=sh51/56/58+sz15, 股票=sh6+sz0/3
+- data_manager._tickplus_fill_small_gaps: 每日 TickPlus etf+stock 合计写 0
+  (token 失效/接口挂) 时降级盘后包, 两路都失败才回退逐只路径
+- 真实对拍: 12-01/11-30 包与库内同日数据一致率 99.39%/99.28%
+  (close 100% 一致, 差异均为 TickPlus 手×100 舍尾数, 盘后包按股更精确),
+  除权标的正确跳过; 下载+解析 11-15s
+- 测试 test_tdx_package 16 项, 全量 290 项通过; 文档 02 采集层/数据流同步
