@@ -2733,7 +2733,7 @@ function showTip(c, ev){
 }
 function hideTip(){ document.getElementById('tipbox').style.display = 'none'; }
 /* ---- K线面板 ---- */
-let CH = { code:'', name:'', group:'', klt:101, bars:[] };
+let CH = { code:'', name:'', group:'', klt:101, bars:[], view:null };   // view: 滚轮缩放可视窗口 {i0,i1}, null=全量
 function barHtml(){
   const ps = [['日K',101],['周K',102],['月K',103]];
   let html = itemsOf(CH.group).map(function(x){
@@ -2752,11 +2752,11 @@ function barHtml(){
     };
   });
   box.querySelectorAll('[data-klt]').forEach(function(el){
-    el.onclick = function(){ CH.klt = Number(el.dataset.klt); barHtml(); loadK(); };
+    el.onclick = function(){ CH.klt = Number(el.dataset.klt); CH.view = null; barHtml(); loadK(); };
   });
 }
 function openChart(group, it){
-  CH = {code:it.code, name:it.name, group:group, klt:CH.klt||101, bars:[]};
+  CH = {code:it.code, name:it.name, group:group, klt:CH.klt||101, bars:[], view:null};
   document.getElementById('mtitle').textContent = group + ' · ' + it.name;
   document.getElementById('mfoot').textContent = '加载中...';
   document.getElementById('mapwrap').style.display = 'none';
@@ -2808,12 +2808,20 @@ function drawK(){
   ctx.clearRect(0,0,W,H);
   const bars = CH.bars;
   if(!bars.length) return;
+  /* 可视窗口 [i0,i1): 滚轮缩放后只画这段, CH.view=null 时为全量 */
+  let i0 = 0, i1 = bars.length;
+  if(CH.view){
+    i0 = Math.max(0, Math.min(bars.length-1, CH.view.i0));
+    i1 = Math.max(i0+1, Math.min(bars.length, CH.view.i1));
+  }
+  const vn = i1 - i0;
   let hi = -Infinity, lo = Infinity;
-  bars.forEach(function(b){ if(b.h>hi)hi=b.h; if(b.l<lo)lo=b.l; });
+  for(let i=i0;i<i1;i++){ const b = bars[i]; if(b.h>hi)hi=b.h; if(b.l<lo)lo=b.l; }
   const pad = (hi-lo)*0.06 || 1;
   hi += pad; lo -= pad;
   const y = function(v){ return PT + (hi-v)/(hi-lo)*(H-PT-PB); };
-  const cw = (W-PL-PR)/bars.length;
+  const cw = (W-PL-PR)/vn;
+  const xOf = function(i){ return PL + (i-i0)*cw + cw/2; };
   ctx.font = '19px Inter,"PingFang SC",sans-serif';
   ctx.lineWidth = 1;
   for(let i=0;i<=4;i++){
@@ -2822,12 +2830,12 @@ function drawK(){
     ctx.beginPath(); ctx.moveTo(PL, yy); ctx.lineTo(W-PR, yy); ctx.stroke();
     ctx.fillStyle = '#5c6688'; ctx.fillText(v.toFixed(2), 5, yy+6);
   }
-  const step = Math.max(1, Math.floor(bars.length/6));
-  bars.forEach(function(b,i){
-    if(i%step===0){ ctx.fillStyle = '#5c6688'; ctx.fillText(b.d.slice(2), PL+i*cw-16, H-6); }
-  });
-  bars.forEach(function(b,i){
-    const cx = PL + i*cw + cw/2;
+  const dstep = Math.max(1, Math.floor(vn/6));
+  for(let i=i0;i<i1;i++){
+    if((i-i0)%dstep===0){ ctx.fillStyle = '#5c6688'; ctx.fillText(bars[i].d.slice(2), PL+(i-i0)*cw-16, H-6); }
+  }
+  for(let i=i0;i<i1;i++){
+    const b = bars[i], cx = xOf(i);
     const col = b.c >= b.o ? UP : DOWN;
     ctx.strokeStyle = col; ctx.fillStyle = col;
     ctx.beginPath(); ctx.moveTo(cx, y(b.h)); ctx.lineTo(cx, y(b.l)); ctx.stroke();
@@ -2836,13 +2844,45 @@ function drawK(){
     if(bot-top < 1){ ctx.fillRect(cx-bw/2, top, bw, 1); }
     else if(b.c >= b.o){ ctx.strokeRect(cx-bw/2, top, bw, bot-top); }
     else { ctx.fillRect(cx-bw/2, top, bw, bot-top); }
-  });
+  }
   const last = bars[bars.length-1];
   document.getElementById('mfoot').textContent =
     last.d+'  开 '+last.o.toFixed(2)+'  高 '+last.h.toFixed(2)+
-    '  低 '+last.l.toFixed(2)+'  收 '+last.c.toFixed(2)+'  (共 '+bars.length+' 根)';
+    '  低 '+last.l.toFixed(2)+'  收 '+last.c.toFixed(2)+
+    '  (共 '+bars.length+' 根'+(vn < bars.length ? ' · 可视 '+vn+' 根' : '')+')';
 }
 document.getElementById('mclose').onclick = closeChart;
+/* 滚轮横向缩放: 以光标所在K线为锚点; mcv 固定1480px画布被CSS拉伸, 客户端坐标按比例换算 */
+document.getElementById('mcv').addEventListener('wheel', function(e){
+  const bars = CH.bars;
+  if(!bars.length) return;
+  e.preventDefault();
+  const n = bars.length;
+  const rect = this.getBoundingClientRect();
+  const scale = this.width / (rect.width || this.width);   // 画布坐标 / CSS坐标
+  const PL = 62, PR = 8;
+  let i0 = 0, i1 = n;
+  if(CH.view){
+    i0 = Math.max(0, Math.min(n-1, CH.view.i0));
+    i1 = Math.max(i0+1, Math.min(n, CH.view.i1));
+  }
+  const cnt = i1 - i0;
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : (e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY);
+  const factor = Math.exp(dy * 0.005);   // 上滚放大看细节, 下滚缩小看全局
+  const px = (e.clientX - rect.left) * scale;
+  const anchor = i0 + (px - PL) / ((this.width - PL - PR) / cnt);   // 光标锚点(连续索引)
+  const frac = (anchor - i0) / cnt;
+  let nc = Math.round(cnt * factor);
+  nc = Math.max(20, Math.min(n, nc));
+  if(nc >= n){ CH.view = null; }
+  else {
+    let ni0 = Math.round(anchor - frac * nc);
+    if(ni0 < 0) ni0 = 0;
+    if(ni0 + nc > n) ni0 = n - nc;
+    CH.view = {i0: ni0, i1: ni0 + nc};
+  }
+  drawK();
+}, {passive:false});
 /* ---- 实时行情 ---- */
 function setMeta(txt){ document.getElementById('meta').textContent = txt; }
 function emLoad(url){
@@ -3255,6 +3295,9 @@ const RT = {};
 const KL = {};                 // K线缓存: secid|klt -> {name, arr}
 const PRELOAD = __KLINES__;    // 预置 K 线 (来自本地库, 避免东财 push2his 在 iframe 内被拒)
 let SEL = null, KLT = 101, CUR = null, HOV = -1;
+/* 滚轮缩放的可视窗口 {i0,i1} (左闭右开), null=全量显示; 以光标位置为锚点横向缩放 */
+let VIEW = null;
+const ZOOM_MIN = 20;   // 放大后至少保留的K线根数
 
 function money(v){ return (v==null||!isFinite(v)) ? '-' : v.toFixed(2); }
 function cls(v){ return v>0?'pos':(v<0?'neg':'flat'); }
@@ -3322,7 +3365,7 @@ function setTitle(txt){ document.getElementById('chart-title').textContent = txt
 
 function select(q, c){
   if(SEL && SEL.q === q && CUR){ return; }   // 已选中同一标的
-  SEL = {q:q, c:c}; HOV = -1; CUR = null;
+  SEL = {q:q, c:c}; HOV = -1; CUR = null; VIEW = null;
   build(); draw();
   loadKline();
 }
@@ -3378,6 +3421,14 @@ function maOf(a, n){
   return out;
 }
 
+/* 可视窗口换算: 返回 [i0,i1) 左闭右开区间, VIEW=null 时为全量 */
+function visRange(n){
+  if(!VIEW) return [0, n];
+  const a = Math.max(0, Math.min(n-1, VIEW.i0));
+  const b = Math.max(a+1, Math.min(n, VIEW.i1));
+  return [a, b];
+}
+
 function draw(){
   const cv = document.getElementById('cv');
   if(!cv) return;
@@ -3396,16 +3447,17 @@ function draw(){
   }
 
   const arr = CUR.arr, n = arr.length;
+  const vr = visRange(n), i0 = vr[0], i1 = vr[1], vn = i1 - i0;
   const PL = 6, PR = 52, PT = 22, PB = 18;
   const volH = Math.round((H - PT - PB) * 0.20);
   const priceH = H - PT - PB - volH - 10;
   const plotW = W - PL - PR;
-  const step = plotW / n;
-  const bw = Math.max(1, Math.min(9, step * 0.64));
-  const xOf = function(i){ return PL + i*step + step/2; };
+  const step = plotW / vn;
+  const bw = Math.max(1, Math.min(step * 0.64, 26));
+  const xOf = function(i){ return PL + (i-i0)*step + step/2; };
 
   let hi = -Infinity, lo = Infinity;
-  for(let i=0;i<n;i++){ if(arr[i].h > hi) hi = arr[i].h; if(arr[i].l < lo) lo = arr[i].l; }
+  for(let i=i0;i<i1;i++){ if(arr[i].h > hi) hi = arr[i].h; if(arr[i].l < lo) lo = arr[i].l; }
   const padP = (hi-lo)*0.06 || Math.max(hi*0.01, 0.01);
   hi += padP; lo -= padP;
   const yOf = function(p){ return PT + (hi-p)/(hi-lo)*priceH; };
@@ -3420,7 +3472,7 @@ function draw(){
   }
 
   /* 蜡烛 (红涨绿跌) */
-  for(let i=0;i<n;i++){
+  for(let i=i0;i<i1;i++){
     const k = arr[i], x = xOf(i);
     const col = k.c >= k.o ? '#ef4444' : '#16a34a';
     g.strokeStyle = col; g.fillStyle = col;
@@ -3431,9 +3483,9 @@ function draw(){
 
   /* 成交量 */
   let maxV = 0;
-  for(let i=0;i<n;i++) if(arr[i].v > maxV) maxV = arr[i].v;
+  for(let i=i0;i<i1;i++) if(arr[i].v > maxV) maxV = arr[i].v;
   const yV = function(v){ return H - PB - (maxV ? v/maxV*volH : 0); };
-  for(let i=0;i<n;i++){
+  for(let i=i0;i<i1;i++){
     const k = arr[i], x = xOf(i);
     g.fillStyle = k.c >= k.o ? 'rgba(239,68,68,.5)' : 'rgba(22,163,74,.5)';
     g.fillRect(x - bw/2, yV(k.v), bw, (H-PB) - yV(k.v));
@@ -3447,7 +3499,7 @@ function draw(){
     g.strokeStyle = item.col; g.lineWidth = 1.2;
     g.beginPath();
     let started = false;
-    for(let i=0;i<n;i++){
+    for(let i=i0;i<i1;i++){
       if(item.v[i] == null) continue;
       const y = yOf(item.v[i]);
       if(!started){ g.moveTo(xOf(i), y); started = true; } else { g.lineTo(xOf(i), y); }
@@ -3460,32 +3512,34 @@ function draw(){
   let lx = PL + 2;
   g.textAlign = 'left'; g.textBaseline = 'top';
   maData.forEach(function(item){
-    const last = item.v[n-1];
+    const last = item.v[i1-1];
     const txt = 'MA' + item.n + ' ' + (last==null ? '-' : last.toFixed(2));
     g.fillStyle = item.col;
     g.fillText(txt, lx, 4);
     lx += g.measureText(txt).width + 12;
   });
 
-  /* 底部日期 */
+  /* 底部日期 (按可视区间均分) */
   g.fillStyle = '#94a3b8'; g.textBaseline = 'top';
-  const cnt = Math.min(6, n);
+  const cnt = Math.min(6, vn);
   for(let i=0;i<cnt;i++){
-    const idx = cnt > 1 ? Math.round(i*(n-1)/(cnt-1)) : 0;
+    const idx = cnt > 1 ? i0 + Math.round(i*(vn-1)/(cnt-1)) : i0;
     g.textAlign = i === 0 ? 'left' : (i === cnt-1 ? 'right' : 'center');
     const x = Math.max(PL, Math.min(xOf(idx), PL+plotW));
     g.fillText(arr[idx].d, x, H-PB+4);
   }
 
-  /* 最新价标签 */
-  const lk = arr[n-1], ly = yOf(lk.c);
-  g.fillStyle = lk.c >= lk.o ? '#ef4444' : '#16a34a';
-  g.fillRect(PL+plotW+2, ly-8, PR-4, 16);
-  g.fillStyle = '#fff'; g.textAlign = 'left'; g.textBaseline = 'middle';
-  g.fillText(lk.c.toFixed(2), PL+plotW+6, ly);
+  /* 最新价标签 (仅当末根在可视窗口内) */
+  if(n-1 >= i0 && n-1 < i1){
+    const lk = arr[n-1], ly = yOf(lk.c);
+    g.fillStyle = lk.c >= lk.o ? '#ef4444' : '#16a34a';
+    g.fillRect(PL+plotW+2, ly-8, PR-4, 16);
+    g.fillStyle = '#fff'; g.textAlign = 'left'; g.textBaseline = 'middle';
+    g.fillText(lk.c.toFixed(2), PL+plotW+6, ly);
+  }
 
   /* 十字光标 + 信息框 */
-  if(HOV >= 0 && HOV < n){
+  if(HOV >= i0 && HOV < i1){
     const k = arr[HOV], x = xOf(HOV);
     g.save();
     g.strokeStyle = '#94a3b8'; g.setLineDash([3,3]);
@@ -3528,7 +3582,7 @@ Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function
     Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function(x){
       if(x === b){ x.classList.add('on'); } else { x.classList.remove('on'); }
     });
-    HOV = -1;
+    HOV = -1; VIEW = null;
     if(SEL){ CUR = null; loadKline(); } else { draw(); }
   });
 });
@@ -3538,13 +3592,39 @@ cvEl.addEventListener('mousemove', function(e){
   if(!CUR || !CUR.arr || CUR.arr.length < 2) return;
   const rect = this.getBoundingClientRect();
   const W = this.clientWidth, PL = 6, PR = 52, n = CUR.arr.length;
-  const step = (W - PL - PR) / n;
-  let idx = Math.floor((e.clientX - rect.left - PL) / step);
+  const vr = visRange(n), i0 = vr[0];
+  const step = (W - PL - PR) / (vr[1] - i0);
+  let idx = i0 + Math.floor((e.clientX - rect.left - PL) / step);
   if(idx < 0) idx = 0;
   if(idx > n-1) idx = n-1;
   if(idx !== HOV){ HOV = idx; draw(); }
 });
 cvEl.addEventListener('mouseleave', function(){ if(HOV !== -1){ HOV = -1; draw(); } });
+/* 滚轮横向缩放: 以光标所在K线为锚点放大/缩小可视区间 (阻止页面随之滚动) */
+cvEl.addEventListener('wheel', function(e){
+  if(!CUR || !CUR.arr || CUR.arr.length < 2) return;
+  e.preventDefault();
+  const n = CUR.arr.length;
+  const rect = this.getBoundingClientRect();
+  const W = this.clientWidth, PL = 6, PR = 52;
+  const vr = visRange(n), r0 = vr[0], cnt = vr[1] - r0;
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : (e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY);
+  const factor = Math.exp(dy * 0.005);   // 上滚(deltaY<0)放大看细节, 下滚缩小看全局
+  // 光标对应的连续K线索引(锚点)及其在窗口中的相对位置, 缩放后保持不变
+  const anchor = r0 + (e.clientX - rect.left - PL) / ((W - PL - PR) / cnt);
+  const frac = (anchor - r0) / cnt;
+  let nc = Math.round(cnt * factor);
+  nc = Math.max(ZOOM_MIN, Math.min(n, nc));
+  if(nc >= n){ VIEW = null; }
+  else {
+    let ni0 = Math.round(anchor - frac * nc);
+    if(ni0 < 0) ni0 = 0;
+    if(ni0 + nc > n) ni0 = n - nc;
+    VIEW = {i0: ni0, i1: ni0 + nc};
+    if(HOV >= 0){ HOV = Math.max(ni0, Math.min(ni0 + nc - 1, HOV)); }
+  }
+  draw();
+}, {passive:false});
 window.addEventListener('resize', function(){ draw(); });
 
 build(); pull(); setInterval(pull, 1000);
@@ -3808,7 +3888,7 @@ def _chart_equity(m):
         yaxis=dict(showgrid=True, gridcolor="rgba(0,229,255,0.08)", showline=False, zeroline=False,
                    tickfont=dict(size=10, color="#c0cbe8")),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
 
 
 def _chart_drawdown(m):
@@ -3835,7 +3915,7 @@ def _chart_drawdown(m):
         yaxis=dict(showgrid=True, gridcolor="rgba(0,229,255,0.08)", showline=False, zeroline=False,
                    tickfont=dict(size=10, color="#c0cbe8"), tickformat=".1f"),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
 
 
 def _chart_daily(m):
@@ -3864,7 +3944,7 @@ def _chart_daily(m):
                    zerolinecolor="#e8ecf1", zerolinewidth=1,
                    tickfont=dict(size=10, color="#94a3b8"), tickformat=".1f"),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
 
 
 # ==================== 参数稳健性 / 滚动样本外 ====================
@@ -4503,7 +4583,7 @@ if page == "home":
                           font=dict(color="#f5f8ff"), legend=dict(font=dict(color="#c0cbe8")))
         fig.update_xaxes(showgrid=False, tickfont=dict(color="#c0cbe8"))
         fig.update_yaxes(showgrid=True, gridcolor="rgba(0,229,255,0.08)", tickfont=dict(color="#c0cbe8"))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
 
 
 # --- 📰 资讯详情页 (独立页面) ---
@@ -5645,7 +5725,7 @@ elif page == "picks":
                 fig_cap.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
                                       height=300, margin=dict(l=0, r=20, t=20, b=0),
                                       font=dict(color="#f5f8ff"))
-                st.plotly_chart(fig_cap, use_container_width=True)
+                st.plotly_chart(fig_cap, use_container_width=True, config={"scrollZoom": True})
             with col2:
                 st.subheader("📊 动量分布 (20日涨幅)")
                 colors = [_mc["up"] if v > 20 else "#f59e0b" if v > 0 else _mc["down"] for v in display["20日涨幅%"]]
@@ -5657,7 +5737,7 @@ elif page == "picks":
                 fig_ret.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
                                       height=300, margin=dict(l=0, r=20, t=20, b=0),
                                       font=dict(color="#f5f8ff"))
-                st.plotly_chart(fig_ret, use_container_width=True)
+                st.plotly_chart(fig_ret, use_container_width=True, config={"scrollZoom": True})
         else:
             st.subheader("📊 动量分布 (20日涨幅)")
             colors = [_mc["up"] if v > 20 else "#f59e0b" if v > 0 else _mc["down"] for v in display["20日涨幅%"]]
@@ -5669,7 +5749,7 @@ elif page == "picks":
             fig_ret.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
                                   height=300, margin=dict(l=0, r=20, t=20, b=0),
                                   font=dict(color="#f5f8ff"))
-            st.plotly_chart(fig_ret, use_container_width=True)
+            st.plotly_chart(fig_ret, use_container_width=True, config={"scrollZoom": True})
 
 
 # --- 💼 投资组合 (模拟交易) ---

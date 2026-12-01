@@ -1,6 +1,8 @@
-宏观数据源兼容 akshare 1.20 接口改名 (M2/中美国债候选名)
+图表滚轮横向缩放：K线以光标位置为锚点缩放，plotly 开启 scrollZoom
 
-- 容器版 akshare 1.20.63 中 macro_china_money_supply →
-  macro_china_money_supply_em、bond_zh_us_rate → bond_zh_us_yield_em
-- 候选名依次尝试, 1.16/1.20 两版本均可解析 (列名一致)
-- 容器实测三源恢复: akshare 18645 行 / chinabond 22 / whatsid 29471
+- 主面板 K线(cv)：新增可视窗口 VIEW 状态，draw()/十字光标/日期轴/最新价按窗口渲染；
+  滚轮事件(passive:false)以上下滚动缩放可视根数，光标所在K线为锚点保持不动，
+  最少保留 20 根，缩到底自动恢复全量；切标的/切周期重置窗口
+- 地图弹窗 K线(mcv)：drawK 同样按可视窗口渲染，滚轮缩放逻辑一致；
+  固定1480px画布被CSS拉伸，客户端坐标按比例换算；底部信息条显示可视根数
+- 7 处 plotly 图表统一加 config={"scrollZoom": True}（2D笛卡尔图默认关闭滚轮缩放）
