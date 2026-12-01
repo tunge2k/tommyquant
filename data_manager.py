@@ -1297,39 +1297,57 @@ def _try_global_index_em() -> dict:
 
 
 def _try_btc() -> dict:
-    """加密货币现价 (比特币/以太坊): OKX -> Binance -> Coinbase 依次兜底"""
+    """加密货币现价 (比特币/以太坊)
+    源顺序按大陆可达性排: Binance 只读镜像 -> 新浪 -> OKX -> Coinbase
+    (okx.com / api.binance.com 在国内多数网络被 SSL 阻断, 实测不可用)
+    """
     import json
     import urllib.request
     out = {}
-    sources = (
-        ("https://www.okx.com/api/v5/market/ticker?instId={inst}", "okx"),
-        ("https://api.binance.com/api/v3/ticker/24hr?symbol={sym}", "binance"),
-        ("https://api.coinbase.com/v2/prices/{sym}/spot", "coinbase"),
+    ua = {"User-Agent": "Mozilla/5.0",
+          "Referer": "https://finance.sina.com.cn"}
+    json_sources = (
+        "https://data-api.binance.vision/api/v3/ticker/24hr?symbol={sym}",
+        "https://www.okx.com/api/v5/market/ticker?instId={inst}",
     )
+    sina_sym = {"比特币": "btc_btcbtcusd"}
     for cn_name, inst, sym in (("比特币", "BTC-USDT", "BTCUSDT"),
                                ("以太坊", "ETH-USDT", "ETHUSDT")):
-        for url_t, kind in sources:
+        got = False
+        for url_t in json_sources:
             try:
                 url = url_t.format(inst=inst, sym=sym)
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                j = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-                if kind == "okx" and j.get("data"):
+                req = urllib.request.Request(url, headers=ua)
+                j = json.loads(urllib.request.urlopen(req, timeout=6)
+                               .read().decode("utf-8"))
+                if "lastPrice" in j:                 # Binance vision
+                    price, pct = float(j["lastPrice"]), float(j["priceChangePercent"])
+                elif j.get("data"):                  # OKX
                     d = j["data"][0]
                     price = float(d["last"])
                     pct = (price / float(d["open24h"]) - 1) * 100
-                elif kind == "binance":
-                    price = float(j["lastPrice"])
-                    pct = float(j["priceChangePercent"])
-                elif kind == "coinbase":
-                    price = float(j["data"]["amount"])
-                    pct = 0.0
                 else:
                     continue
                 if price > 0:
                     out[cn_name] = {"price": price, "pct": pct}
+                    got = True
                     break
             except Exception:
                 continue
+        if got or cn_name not in sina_sym:
+            continue
+        # 新浪兜底 (仅比特币): 字段 3=昨收, 8=现价
+        try:
+            url = "https://hq.sinajs.cn/list=" + sina_sym[cn_name]
+            req = urllib.request.Request(url, headers=ua)
+            raw = urllib.request.urlopen(req, timeout=6).read().decode("gbk", "replace")
+            body = raw.split('="', 1)[1].rstrip('";\n')
+            f = body.split(",")
+            last, prev = float(f[8]), float(f[3])
+            if last > 0 and prev > 0:
+                out[cn_name] = {"price": last, "pct": (last / prev - 1) * 100}
+        except Exception:
+            pass
     return out
 
 
@@ -1434,25 +1452,39 @@ def _try_fx() -> dict:
                     out["英镑/美元"] = {"price": price, "pct": 0}
     except Exception:
         pass
-    # akshare 外汇源在 NAS 上不稳定, 东财 133.USDCNH 兜底 (字段编码与浏览器端一致)
+    # akshare 外汇源在 NAS 上不稳定; push2.eastmoney.com 在部分网络被风控,
+    # 改用 push2his (实测可达, f43=价*1e4, f170=涨跌幅*100), 再退新浪 fx 现价
     if "美元/人民币" not in out:
         try:
             import json as _json
-            import time as _time
             import urllib.request
-            url = ("https://push2.eastmoney.com/api/qt/ulist.np/get?"
-                   "secids=133.USDCNH&fields=f1,f2,f3,f12,f13,f14&_="
-                   + str(int(_time.time() * 1000)))
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            j = _json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-            for q in (j.get("data") or {}).get("diff") or []:
-                if q.get("f2") in ("-", None):
-                    continue
-                dec = int(q.get("f1") or 2)
-                price = float(q["f2"]) / (10 ** dec)
-                if price > 0:
-                    out["美元/人民币"] = {"price": price,
-                                         "pct": float(q.get("f3") or 0) / 100}
+            url = ("https://push2his.eastmoney.com/api/qt/stock/get?"
+                   "secid=133.USDCNH&fields=f43,f58,f60,f170")
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://quote.eastmoney.com/"})
+            j = _json.loads(urllib.request.urlopen(req, timeout=6)
+                            .read().decode("utf-8"))
+            d = j.get("data") or {}
+            price = float(d.get("f43") or 0) / 10000
+            if price > 0:
+                out["美元/人民币"] = {"price": price,
+                                     "pct": float(d.get("f170") or 0) / 100}
+        except Exception:
+            pass
+    if "美元/人民币" not in out:
+        try:
+            import urllib.request
+            url = "https://hq.sinajs.cn/list=fx_susdcny"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://finance.sina.com.cn"})
+            raw = urllib.request.urlopen(req, timeout=6).read().decode("gbk", "replace")
+            f = raw.split('="', 1)[1].rstrip('";\n').split(",")
+            bid, ask = float(f[1]), float(f[2])
+            price = (bid + ask) / 2 if bid and ask else (bid or ask)
+            if price > 0:
+                out["美元/人民币"] = {"price": price, "pct": 0}
         except Exception:
             pass
     return out

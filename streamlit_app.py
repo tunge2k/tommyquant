@@ -2632,15 +2632,15 @@ _MARKET_CARDS_HTML = r"""
   .tg.on { background:rgba(0,229,255,.14); border-color:#00e5ff; color:#7fe9ff; }
   canvas { width:100%; flex:1; min-height:0; display:block; }
   .mfoot { font-size:10px; color:#5c6688; text-align:right; }
-  /* 手机窄屏: iframe 高度无法由 JS 压缩 (html() 是 Streamlit 静态帧),
-     改为地图放大填满组件高度、左右滑动看全球 —— 页面级空白随之消除。
-     必须放在基础规则之后, 同优先级后写者胜 */
+  /* 手机窄屏: iframe 高度固定 600, 用 vh 换算成确定像素高度 (vh 相对 iframe),
+     不用 flex/百分比高度链 (会与 svg 固有比例形成循环, 实测被撑到上万像素)。
+     地图按高度等比放大, 左右滑动看全球; 剩余高度由胶囊/脚注/提示填满 */
   @media (max-width:700px){
-    html, body { height:100%; }
-    .mapwrap { flex:1 1 auto; min-height:180px; overflow-x:auto; overflow-y:hidden;
+    .mapwrap { width:100%; max-width:none; height:calc(100vh - 84px);
+               overflow-x:auto; overflow-y:hidden;
                touch-action:pan-x; overscroll-behavior-x:contain; }
-    .mapinner { height:100%; width:auto; display:inline-block; }
-    svg.ww { height:100%; width:auto; display:block; }
+    .mapinner { display:inline-block; height:100%; }
+    svg.ww { height:100%; width:auto; max-width:none; display:block; }
     .hint { display:none; }   /* 触屏无悬停, 省掉右下角提示 */
     .cname { font-size: clamp(7px, 2.6cqw, 12px); }
   }
@@ -3044,6 +3044,9 @@ function fitFrame(){
                    f ? f.getBoundingClientRect().bottom : 0);
     }
     var h = Math.ceil(b + 12);
+    /* 合理性保护: 布局自反馈时测量值会暴涨到上万像素, 直接放弃调整,
+       否则 iframe 会被撑到几万像素 (曾实测 21025px) */
+    if (h < 200 || h > 720) return;
     /* Streamlit 的 html() 是静态帧, 会忽略 setFrameHeight 消息;
        同源 iframe 可直接改 frameElement 高度, 两路都试 */
     try{ if(window.frameElement) window.frameElement.style.height = h + 'px'; }catch(e){}
