@@ -223,6 +223,19 @@ def init_db():
             updated_at TEXT
         )
     """)
+    # ===== 宏观序列 (AKShare 主源 + 中债官方备份 + whatsid 第三参考) =====
+    # 同一序列可来自多个 source 并存, 供页面三源互验; 仅展示用, 不接入策略触发
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS macro_series (
+            series     TEXT NOT NULL,   -- gdp_yoy / cpi_yoy / m2_yoy / treasury_10y / all_market_pe ...
+            date       TEXT NOT NULL,   -- YYYY-MM-DD (月度/季度序列取周期末日)
+            value      REAL,
+            source     TEXT NOT NULL,   -- akshare / chinabond / whatsid
+            updated_at TEXT,
+            PRIMARY KEY (series, date, source)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_macro_series ON macro_series(series, date)")
     # 升级: 旧库补 link 列
     try:
         conn.execute("ALTER TABLE news ADD COLUMN link TEXT")
@@ -466,6 +479,59 @@ def get_all_settings() -> dict:
     rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
     conn.close()
     return dict(rows)
+
+
+# ==================== 宏观序列 (展示用, 不接入策略) ====================
+
+def macro_upsert(series: str, points: list, source: str) -> int:
+    """批量写入宏观序列 points=[(YYYY-MM-DD, value), ...], 幂等 REPLACE"""
+    if not points:
+        return 0
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows = [(series, d, float(v), source, now) for d, v in points
+            if d and v is not None]
+    if not rows:
+        return 0
+    conn = get_conn()
+    conn.executemany(
+        "INSERT OR REPLACE INTO macro_series (series, date, value, source, updated_at) "
+        "VALUES (?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+    return len(rows)
+
+
+def macro_history(series: str, source: str | None = None,
+                  limit: int = 5000) -> list[tuple]:
+    """序列历史 [(date, value, source), ...] 按日期升序; source=None 取全部源"""
+    conn = get_conn()
+    if source:
+        rows = conn.execute(
+            "SELECT date, value, source FROM macro_series WHERE series=? AND source=? "
+            "ORDER BY date DESC LIMIT ?", (series, source, limit)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT date, value, source FROM macro_series WHERE series=? "
+            "ORDER BY date DESC LIMIT ?", (series, limit)).fetchall()
+    conn.close()
+    return list(reversed(rows))
+
+
+def macro_latest() -> dict:
+    """各序列各源的最新值 {series: {source: (date, value)}} —— 页面指标卡 + 三源互验"""
+    conn = get_conn()
+    rows = conn.execute("""
+        SELECT m.series, m.source, m.date, m.value
+        FROM macro_series m
+        JOIN (SELECT series, source, MAX(date) AS d
+              FROM macro_series GROUP BY series, source) t
+          ON m.series=t.series AND m.source=t.source AND m.date=t.d
+    """).fetchall()
+    conn.close()
+    out: dict = {}
+    for s, src, d, v in rows:
+        out.setdefault(s, {})[src] = (d, v)
+    return out
 
 
 # ==================== 行情写入/读取 ====================

@@ -211,6 +211,8 @@ I18N = {
     "home_sub": ("策略研究 · 模拟交易 · 全球市场", "Strategy Research · Paper Trading · Global Markets"),
     "quick_actions": ("快捷入口", "Quick Actions"),
     "global_markets": ("🌍 全球主要市场", "🌍 Global Markets"),
+    "macro_env": ("🏛️ 宏观环境（AKShare 主源 · 中债备份 · whatsid 三参）",
+                  "🏛️ Macro Environment (AKShare primary · ChinaBond backup · whatsid ref)"),
     "news_summary": ("📰 资讯摘要", "📰 News Summary"),
     "strat_perf": ("💎 策略绩效概览", "💎 Strategy Performance"),
     "dash_range": ("回测区间", "Backtest range"),
@@ -4282,6 +4284,57 @@ if page == "home":
         # JS fitFrame 仍会按内容微调 (桌面生效); 此处仅为握手失效时的兜底
         height=340 if _is_mobile else 600, scrolling=False)
 
+    st.divider()
+
+    # ---- 宏观环境 (AKShare 主源 + 中债备份 + whatsid 三参, Worker 盘后同步; 仅展示) ----
+    with st.expander(t("macro_env"), expanded=False):
+        try:
+            _ml = data_store.macro_latest()
+        except Exception:
+            _ml = {}
+        if not _ml:
+            st.caption("暂无数据，Worker 盘后补全时自动同步（AKShare/中债/whatsid 三源）。"
+                       if lang() == "zh"
+                       else "No data yet. Worker syncs after close (AKShare/ChinaBond/whatsid).")
+        else:
+            def _mv(series, source=None):
+                """取序列最新 (date, value); source 指定时只看该源"""
+                seg = _ml.get(series) or {}
+                cands = [seg[source]] if source and source in seg else list(seg.values())
+                return max(cands, key=lambda p: p[0]) if cands else (None, None)
+
+            _cards = [
+                ("GDP 同比", "gdp_yoy", "%", "akshare"),
+                ("CPI 同比", "cpi_yoy", "%", "akshare"),
+                ("PPI 同比", "ppi_yoy", "%", "akshare"),
+                ("M2 同比", "m2_yoy", "%", "akshare"),
+                ("中10Y国债", "treasury_10y", "%", None),
+                ("美10Y国债", "us_treasury_10y", "%", None),
+                ("中美利差", "cn_us_spread_10y", "pp", "akshare"),
+                ("全市场PE", "all_market_pe", "×", "whatsid"),
+                ("红利股息率", "csi_dividend_yield", "%", "whatsid"),
+                ("融资余额", "margin_balance", "亿", "whatsid"),
+            ]
+            _cols = st.columns(5)
+            for i, (_name, _s, _unit, _src) in enumerate(_cards):
+                _d, _v = _mv(_s, _src)
+                with _cols[i % 5]:
+                    if _v is None:
+                        st.metric(_name, "—")
+                    else:
+                        st.metric(_name, f"{_v:.2f}{_unit}",
+                                  help=f"{_d} · {_src or '多源'}")
+            # 三源互验: 10Y 国债各源最新值 (口径/时点差异, 仅供交叉核对)
+            _tr = _ml.get("treasury_10y") or {}
+            if len(_tr) >= 2:
+                _tri = " · ".join(f"{s} {v[1]:.3f}%({v[0][5:]})"
+                                  for s, v in sorted(_tr.items()))
+                st.caption(f"🔍 10Y 国债三源互验: {_tri}")
+            _pe_d, _pe_v = _mv("all_market_pe", "whatsid")
+            if _pe_v:
+                st.caption("ℹ️ 全市场 PE 为 whatsid 自算正值中位数口径，与蛋卷指数估值并列参考；"
+                           "宏观数据仅展示，不参与策略触发。" if lang() == "zh"
+                           else "All-market PE is whatsid's own median caliber; macro data is display-only.")
     st.divider()
 
     # ---- 新闻摘要 (默认折叠, 进「📰 资讯中心」看全部) ----

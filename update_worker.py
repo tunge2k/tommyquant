@@ -207,6 +207,14 @@ def after_close(fundamentals: bool = False):
     r = _run_step("ETF 指数估值", data_manager.ensure_etf_index_valuation, 300)
     if r is not None:
         logger.info(f"ETF 指数估值: {r}")
+    # 宏观序列 (AKShare 主源 + 中债备份 + whatsid 三参): 仅展示用, 单源失败不影响其他源
+    try:
+        import macro_source
+        r = _run_step("宏观数据", macro_source.sync_macro, 300)
+        if r is not None:
+            logger.info(f"宏观数据: {r}")
+    except Exception as e:
+        logger.error(f"宏观数据模块加载失败: {e}")
     r = _run_step("新闻", lambda: news_fetcher.fetch_all_news(
         symbols=data_store.list_symbols()[:10]), 180)
     if r is not None:

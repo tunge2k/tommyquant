@@ -64,6 +64,7 @@
 | 采集层 | `danjuan_source.py` | 蛋卷指数估值：指数清单 / 详情 / PE-PB 周频历史，免费无 Key | 只提供「跟踪指数」口径，非 ETF 净值 |
 | 采集层 | TickPlus（`data_store.tickplus_update_daily`） | 按日全市场日线一次拉取（前复权、量纲已对齐），小缺口（≤12 交易日）bulk 快补，替代逐只新浪串行 | 不做历史大缺口（仍走逐只路径）；token 走 `.env`→compose 注入 |
 | 采集层 | 通达信官网盘后包（`data_store.tdx_update_daily`） | TickPlus 整日写不进时的**备胎**：某交易日沪深全市场 zip（约 2.7MB，含成交额），同为按日全市场 | 价格不复权：写入前用包内昨收与库内前收比对（容差 0.5%），除权标的跳过交逐只前复权路径；包未发布（收盘后数小时）返回 0 |
+| 采集层 | `macro_source.py` | 宏观序列三源：**AKShare 主源**（GDP/CPI/PPI/M2/中美国债利差）+ **中债官方备份**（国债收益率曲线 10Y）+ **whatsid 第三参**（10Y/全市场PE/红利股息率/融资余额），落 `macro_series` 多源并存供互验 | 仅落库+页面展示，**不接入策略触发**；单源失败不影响其他源；whatsid 为个人站自算口径，只作交叉参考 |
 | 采集层 | `vendor/htbr/` | 技能运行时（`api_client.py`/`config.py`/`guardrails.py`），凭据经 `/root/.htbr` 只读挂载 | 不含凭据 |
 | 调度层 | `update_worker.py` | 定时任务、自举、任务消费、缓存预热 | 不提供 HTTP |
 | 基础设施 | `doh_patch.py` | DoH 兜底 | — |
@@ -121,6 +122,7 @@ streamlit_app ──▶ backtest_engine ──▶ (pandas/numpy)
 交易日 15:35
   └─ after_close()
        ├─ data_manager.after_close_sync()    → 只补当日缺口（同样优先 TickPlus bulk）
+       ├─ macro_source.sync_macro()          → 宏观三源（akshare/中债/whatsid）→ macro_series
        ├─ news_fetcher.fetch_all_news()
        └─ data_store.load_feat_cached()      → 预热因子缓存
 ```
