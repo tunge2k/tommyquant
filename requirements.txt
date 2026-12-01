@@ -8,3 +8,4 @@ PySocks>=1.7.1
 quantstats-lumi==1.1.6
 vectorbt==0.28.0
 matplotlib>=3.8.0
+zzshare>=0.4.16

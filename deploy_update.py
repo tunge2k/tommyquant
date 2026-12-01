@@ -109,23 +109,26 @@ if not only:
     else:
         print("  ⚠ 未找到本机 ~/.htbr/credentials.json, 跳过凭据同步")
 
-# 同花顺 API Key: 写入远端 .env (已有则保留), 由 compose 的 ${THS_API_KEY} 注入容器
-_ths_key = ""
+# 凭据: 写入远端 .env (已有则保留), 由 compose 的 ${KEY} 注入容器
 _env_local = os.path.join(LOCAL_DIR, ".env")
+_local_env = {}
 if os.path.exists(_env_local):
     with open(_env_local, encoding="utf-8") as _fh:
         for _line in _fh:
-            if _line.strip().startswith("THS_API_KEY="):
-                _ths_key = _line.split("=", 1)[1].strip().strip('"').strip("'")
-if _ths_key:
-    if run(f"grep -q '^THS_API_KEY=' {REMOTE_DIR}/.env 2>/dev/null && echo yes || echo no") == "yes":
-        print("  ℹ 远端 .env 已有 THS_API_KEY, 保留原值")
+            for _k in ("THS_API_KEY", "ZZSHARE_TOKEN"):
+                if _line.strip().startswith(_k + "="):
+                    _local_env[_k] = _line.split("=", 1)[1].strip().strip('"').strip("'")
+for _k in ("THS_API_KEY", "ZZSHARE_TOKEN"):
+    _v = _local_env.get(_k, "")
+    if _v:
+        if run(f"grep -q '^{_k}=' {REMOTE_DIR}/.env 2>/dev/null && echo yes || echo no") == "yes":
+            print(f"  ℹ 远端 .env 已有 {_k}, 保留原值")
+        else:
+            run("touch %s/.env && printf '\\n%s=%%s\\n' '%s' >> %s/.env && chmod 600 %s/.env"
+                % (REMOTE_DIR, _k, _v, REMOTE_DIR, REMOTE_DIR))
+            print(f"  ✅ {_k} 已写入远端 .env")
     else:
-        run("touch %s/.env && printf '\\nTHS_API_KEY=%%s\\n' '%s' >> %s/.env && chmod 600 %s/.env"
-            % (REMOTE_DIR, _ths_key, REMOTE_DIR, REMOTE_DIR))
-        print("  ✅ THS_API_KEY 已写入远端 .env")
-else:
-    print("  ⚠ 本地未配置 THS_API_KEY, 跳过")
+        print(f"  ⚠ 本地未配置 {_k}, 跳过")
 
 
 scp.close()

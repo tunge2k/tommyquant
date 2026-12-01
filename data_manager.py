@@ -25,19 +25,16 @@ _CAL_TIMEOUT = 30   # 日历接口限时(秒)
 
 # ==================== 交易日历 ====================
 
-def _fetch_calendar(timeout: float = _CAL_TIMEOUT) -> list[str]:
-    """限时抓取交易日历
+def _timed_call(fn, timeout: float, tag: str):
+    """在限时线程里执行 fn; 超时/异常返回 None (带日志)
 
-    接口无响应时不能让调用方 (worker 主循环 / 页面) 永久卡住,
-    超时/异常一律返回空列表, 由 is_trading_day 退化为"工作日"判断。
+    日历类外网接口不能让调用方 (worker 主循环 / 页面) 永久卡住。
     """
     box: dict = {}
 
     def _work():
         try:
-            import akshare as ak
-            df = ak.tool_trade_date_hist_sina()
-            box["v"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
+            box["v"] = fn()
         except Exception as e:
             box["e"] = e
 
@@ -45,12 +42,64 @@ def _fetch_calendar(timeout: float = _CAL_TIMEOUT) -> list[str]:
     t.start()
     t.join(timeout)
     if t.is_alive():
-        print(f"[data_manager] 交易日历接口超过 {int(timeout)}s 未返回, 退化为工作日判断",
-              file=sys.stderr)
-        return []
+        print(f"[data_manager] {tag} 超过 {int(timeout)}s 未返回", file=sys.stderr)
+        return None
     if "e" in box:
+        print(f"[data_manager] {tag} 失败: {type(box['e']).__name__}: {box['e']}",
+              file=sys.stderr)
+        return None
+    return box.get("v") or None
+
+
+def _ak_calendar() -> list[str]:
+    """主源: 新浪全历史交易日历 (akshare)"""
+    import akshare as ak
+    df = ak.tool_trade_date_hist_sina()
+    return pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
+
+
+def _zz_calendar() -> list[str]:
+    """兜底源: zzshare 交易日历 (需 ZZSHARE_TOKEN, 匿名限频过低不可用)
+
+    只取 [今天-730, 今天+370] 区间: 调用方只用于「今天/近期回看 10 天/
+    未来是否覆盖」判断, 不需要全历史。
+    """
+    tok = os.environ.get("ZZSHARE_TOKEN", "").strip()
+    if not tok:
+        # 本地开发: 容器内由 compose 注入, 本地从 .env 补加载
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+            tok = os.environ.get("ZZSHARE_TOKEN", "").strip()
+        except Exception:
+            pass
+    if not tok:
         return []
-    return box.get("v") or []
+    from zzshare.client import DataApi
+    api = DataApi(token=tok)
+    today = datetime.now()
+    out = api.trade_days(
+        day_start=(today - timedelta(days=730)).strftime("%Y-%m-%d"),
+        day_end=(today + timedelta(days=370)).strftime("%Y-%m-%d"))
+    if out is None:
+        return []
+    if isinstance(out, pd.DataFrame):
+        return pd.to_datetime(out.iloc[:, 0]).dt.strftime("%Y-%m-%d").tolist()
+    return [str(x) for x in out]
+
+
+def _fetch_calendar(timeout: float = _CAL_TIMEOUT) -> list[str]:
+    """限时抓取交易日历: 新浪主源, 失败时 zzshare 兜底
+
+    两路都失败返回空列表, 由 is_trading_day 退化为"工作日"判断。
+    """
+    v = _timed_call(_ak_calendar, timeout * 0.6, "交易日历(新浪)")
+    if v is None:
+        v = _timed_call(_zz_calendar, timeout * 0.4, "交易日历(zzshare)")
+    if v is None:
+        print("[data_manager] 两路交易日历均失败, 退化为工作日判断", file=sys.stderr)
+        return []
+    return v
 
 
 def trading_days() -> list[str]:
