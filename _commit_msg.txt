@@ -1,1 +1,6 @@
-Dockerfile 补 COPY macro_source.py (镜像内缺模块导致 import 失败)
+宏观数据源兼容 akshare 1.20 接口改名 (M2/中美国债候选名)
+
+- 容器版 akshare 1.20.63 中 macro_china_money_supply →
+  macro_china_money_supply_em、bond_zh_us_rate → bond_zh_us_yield_em
+- 候选名依次尝试, 1.16/1.20 两版本均可解析 (列名一致)
+- 容器实测三源恢复: akshare 18645 行 / chinabond 22 / whatsid 29471

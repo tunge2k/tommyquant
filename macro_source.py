@@ -114,10 +114,11 @@ def fetch_akshare() -> dict:
     except Exception:
         pass
 
-    # M2 同比 (月度); 接口名跨版本候选
+    # M2 同比 (月度); 接口名跨版本候选 (1.16=money_supply, 1.20=money_supply_em)
     try:
         df = None
-        for name in ("macro_china_money_supply", "macro_china_supply_of_money"):
+        for name in ("macro_china_money_supply", "macro_china_money_supply_em",
+                     "macro_china_money_supply_sina", "macro_china_supply_of_money"):
             fn = getattr(ak, name, None)
             if fn is None:
                 continue
@@ -141,9 +142,20 @@ def fetch_akshare() -> dict:
     except Exception:
         pass
 
-    # 中美国债收益率 + 利差 (日频)
+    # 中美国债收益率 + 利差 (日频); 接口名跨版本候选 (1.16=bond_zh_us_rate, 1.20=bond_zh_us_yield_em)
     try:
-        df = ak.bond_zh_us_rate()
+        df = None
+        for name in ("bond_zh_us_rate", "bond_zh_us_yield_em"):
+            fn = getattr(ak, name, None)
+            if fn is None:
+                continue
+            try:
+                df = fn()
+                break
+            except Exception:
+                continue
+        if df is None:
+            raise RuntimeError("bond_zh_us_rate/bond_zh_us_yield_em 均不可用")
         cn, us, spread = [], [], []
         for _, r in df.iterrows():
             d = str(r.get("日期", ""))[:10]
