@@ -1,13 +1,1 @@
-接入宏观数据三源 (AKShare 主源 + 中债备份 + whatsid 三参)
-
-- 新增 macro_source.py: AKShare 主源 (GDP/CPI/PPI/M2/中美国债利差),
-  中债官方国债收益率曲线 10Y 备份, whatsid 第三参 (10Y/全市场PE/
-  红利股息率/融资余额); 单源失败不影响其他源
-- data_store: macro_series 表 (series+date+source 多源并存) 及
-  macro_upsert / macro_latest / macro_history 读写
-- update_worker: 盘后补全增加宏观同步步骤 (限时 300s)
-- 首页新增「宏观环境」折叠区: 10 项指标卡 + 10Y 三源互验 + 口径说明
-- 仅落库与展示, 不接入策略触发 (业务原则边界)
-- 测试 9 项 (日期解析/落库多源/whatsid 解析/单源故障隔离), 全量 299 过
-- 实测三源同步: akshare 18645 行 / chinabond 22 行 / whatsid 29471 行,
-  10Y 三源互验极差 0.035pp
+Dockerfile 补 COPY macro_source.py (镜像内缺模块导致 import 失败)
