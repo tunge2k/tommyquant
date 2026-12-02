@@ -9,8 +9,10 @@
   5. 实时订阅落库         —— 交易时段轮询快照, 支撑模拟交易
   6. 策略声明数据需求     —— 策略需要什么数据, 由策略自己声明, 系统按需补全
 """
+import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +29,7 @@ if not logger.handlers:
 
 _CAL = None   # 交易日历缓存
 _CAL_TIMEOUT = 30   # 日历接口限时(秒)
+_CAL_SUB_TIMEOUT = 15   # 日历子进程限时(秒): 子进程要重新 import akshare, 须小于外层线程预算
 
 
 # ==================== 交易日历 ====================
@@ -57,20 +60,42 @@ def _timed_call(fn, timeout: float, tag: str):
     return box.get("v") or None
 
 
+_CAL_SUB_CODE = (
+    "import json,sys\n"
+    "import akshare as ak\n"
+    "import pandas as pd\n"
+    "fn=getattr(ak,'calendar_trade_date_hist_sina',None) or "
+    "getattr(ak,'tool_trade_date_hist_sina',None)\n"
+    "if fn is None:\n"
+    "    sys.exit(3)\n"
+    "df=fn()\n"
+    "days=pd.to_datetime(df['trade_date']).dt.strftime('%Y-%m-%d').tolist()\n"
+    "sys.stdout.write('@@CAL@@'+json.dumps(days))\n"
+)
+
+
 def _ak_calendar() -> list[str]:
-    """主源: 新浪全历史交易日历 (akshare)
+    """主源: 新浪全历史交易日历 (akshare), 在独立子进程里跑
+
+    akshare 该接口用 py_mini_racer 执行 JS 解密新浪加密日历; py_mini_racer
+    在同进程内重复/跨线程创建 MiniRacer 实例会触发 V8 断言 abort
+    (FATAL:partition_address_space.cc), 直接打死整个 worker 进程。
+    放进子进程后, V8 崩溃只影响子进程, 主进程照常存活 (子进程返回非 0 码
+    即视为该源失败, 由调用方走兜底)。
 
     接口在 akshare 1.20.45 更名: tool_trade_date_hist_sina -> calendar_trade_date_hist_sina。
     容器锁 1.20.63 (新名), 本地开发环境可能是旧版 (旧名), 故按新旧顺序探测。
     """
-    import akshare as ak
-    fn = getattr(ak, "calendar_trade_date_hist_sina", None) or \
-        getattr(ak, "tool_trade_date_hist_sina", None)
-    if fn is None:
-        raise AttributeError("akshare 未提供交易日历接口 "
-                             "(calendar_trade_date_hist_sina / tool_trade_date_hist_sina)")
-    df = fn()
-    return pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
+    p = subprocess.run([sys.executable, "-c", _CAL_SUB_CODE],
+                       capture_output=True, text=True, errors="replace",
+                       timeout=_CAL_SUB_TIMEOUT)
+    if p.returncode != 0:
+        raise RuntimeError(f"交易日历子进程退出码 {p.returncode}: "
+                           f"{(p.stderr or '')[-200:]}")
+    i = p.stdout.rfind("@@CAL@@")
+    if i < 0:
+        raise RuntimeError("交易日历子进程未返回数据")
+    return json.loads(p.stdout[i + len("@@CAL@@"):])
 
 
 def _zz_calendar() -> list[str]:

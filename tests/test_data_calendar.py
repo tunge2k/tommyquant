@@ -6,10 +6,13 @@
   3. 两路都失败返回空列表 (调用方退化为工作日判断)
   4. 无 token 时兜底立即返回空, 不发网络请求
   5. zzshare 返回 DataFrame / list 两种形态都转成 YYYY-MM-DD
+  6. 新浪主源在独立子进程里跑 (py_mini_racer 的 V8 abort 不能打死主进程)
+  7. 子进程非零退出 / 无数据标记时视为该源失败
 
 运行: py -3.13 -m unittest tests.test_data_calendar
 """
 import os
+import subprocess
 import sys
 import types
 import unittest
@@ -85,6 +88,39 @@ class TestCalendar(unittest.TestCase):
                     mock.patch.dict(sys.modules, _fake_zzshare(out)):
                 self.assertEqual(dm._zz_calendar(),
                                  ["2026-12-01", "2026-12-02"])
+
+
+class TestCalendarSubprocess(unittest.TestCase):
+    """新浪主源必须跑在子进程里: py_mini_racer 的 V8 abort 会打死主进程"""
+
+    def _fake_run(self, stdout="", returncode=0, stderr=""):
+        return subprocess.CompletedProcess(
+            args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def test_runs_in_subprocess(self):
+        """主源走 subprocess, 不在主进程里直接调 akshare"""
+        out = '@@CAL@@["2026-12-01", "2026-12-02"]'
+        with mock.patch.object(dm.subprocess, "run",
+                               return_value=self._fake_run(stdout=out)) as run:
+            self.assertEqual(dm._ak_calendar(), ["2026-12-01", "2026-12-02"])
+            args = run.call_args[0][0]
+            self.assertIn("-c", args)
+            self.assertIn(dm._CAL_SUB_CODE, args)
+
+    def test_child_crash_raises(self):
+        """子进程被 V8 abort 打死 (非 0 退出码) → 该源失败, 主进程存活"""
+        with mock.patch.object(dm.subprocess, "run",
+                               return_value=self._fake_run(returncode=-6,
+                                                          stderr="FATAL: V8")):
+            with self.assertRaises(RuntimeError):
+                dm._ak_calendar()
+
+    def test_missing_payload_raises(self):
+        """子进程正常退出但没有数据标记 → 该源失败"""
+        with mock.patch.object(dm.subprocess, "run",
+                               return_value=self._fake_run(stdout="noise")):
+            with self.assertRaises(RuntimeError):
+                dm._ak_calendar()
 
 
 if __name__ == "__main__":
