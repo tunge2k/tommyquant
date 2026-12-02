@@ -5998,23 +5998,18 @@ elif page == "lab":
     c_new, c_mine = st.columns(2)
     col_edit = st.container()
     with c_new:
-        # ---- 新建策略: 引用模板 / 全新编写 ----
+        # ---- 新建策略: 下拉选空白/模板, 一键载入 ----
         st.markdown("**🆕 新建策略**")
-        _mode = st.radio("新建方式", ["引用模板", "全新编写"], horizontal=True,
-                         key="lab_newmode", label_visibility="collapsed")
-        if _mode == "引用模板":
-            _tpl = st.selectbox("选择模板", _tpl_labels, key="lab_tpl")
-            if st.button("📥 引用该模板", use_container_width=True, key="lab_loadtpl"):
-                _code = dict((n, c) for n, k, c in custom_strategy.TEMPLATES)[_tpl]
-                st.session_state["lab_code"] = _code
-                st.session_state["lab_name"] = ""
-                st.rerun()
-        else:
-            st.caption("从空白骨架开始编写")
-            if st.button("📝 全新编写", use_container_width=True, key="lab_blank"):
-                st.session_state["lab_code"] = custom_strategy.TEMPLATE_BLANK
-                st.session_state["lab_name"] = ""
-                st.rerun()
+        _new_opts = ["✍️ 空白骨架"] + _tpl_labels
+        _sel = st.selectbox("起始内容", _new_opts, key="lab_newtpl")
+        if st.button("📥 载入并编辑", use_container_width=True, key="lab_loadnew"):
+            if _sel == "✍️ 空白骨架":
+                _code = custom_strategy.TEMPLATE_BLANK
+            else:
+                _code = dict((n, c) for n, k, c in custom_strategy.TEMPLATES)[_sel]
+            st.session_state["lab_code"] = _code
+            st.session_state["lab_name"] = ""
+            st.rerun()
     with c_mine:
         # ---- 我的策略: 编辑 / 复制 / 删除 ----
         st.markdown("**📚 我的策略**")
