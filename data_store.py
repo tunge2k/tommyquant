@@ -435,6 +435,8 @@ def init_db():
         mb          INTEGER DEFAULT 0,      -- 当前连续买入计数
         ms          INTEGER DEFAULT 0,      -- 当前连续卖出计数
         last_dir    TEXT DEFAULT '',        -- 上次成交方向 buy/sell
+        sig_dir     TEXT DEFAULT '',        -- 去抖: 上轮越阈方向 up/down (空=未触发)
+        sig_cnt     INTEGER DEFAULT 0,      -- 去抖: 连续同向越阈次数
         PRIMARY KEY (account_id, code)
     );
 
@@ -463,6 +465,15 @@ def init_db():
     # 跨进程推进租约 (网页线程与 update_worker 都会推进, 用时间戳互斥避免重复下单)
     try:
         conn.execute("ALTER TABLE paper_account ADD COLUMN tick_lock REAL")
+    except Exception:
+        pass
+    # paper_position 去抖字段: 网格/调仓触发需连续两轮同向越阈, 抑制瞬时穿刺假信号
+    try:
+        conn.execute("ALTER TABLE paper_position ADD COLUMN sig_dir TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE paper_position ADD COLUMN sig_cnt INTEGER DEFAULT 0")
     except Exception:
         pass
     conn.commit()

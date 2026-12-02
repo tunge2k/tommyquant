@@ -67,7 +67,8 @@ py -3.13 deploy_update.py --check
 | `AUTO_DOWNLOAD_COUNT` | `0` | `0` | `0` = 全量自举；正数 = 限制股票数量 |
 | `CLOSE_HOUR` | `15` | `15` | 盘后补全小时 |
 | `CLOSE_MINUTE` | `35` | `35` | 盘后补全分钟 |
-| `RT_INTERVAL_SEC` | `5` | `60` | 实时快照入库间隔（秒） |
+| `RT_INTERVAL_SEC` | `5` | `10` | 实时快照入库间隔（秒） |
+| `PAPER_INTERVAL_SEC` | `60` | `15` | 模拟交易推进间隔（秒） |
 | `GM_INTERVAL_SEC` | `5` | 未设置（=5） | 交易时段全球市场刷新间隔 |
 | `GM_INTERVAL_IDLE` | `300` | 未设置（=300） | 非交易时段全球市场刷新间隔 |
 | `NEWS_INTERVAL_MIN` | `120` | `120` | 新闻抓取间隔（分钟） |
@@ -91,6 +92,7 @@ py -3.13 deploy_update.py --check
 | 启动（数据落后） | 立即盘后补全一次 | 如容器在盘后重启 |
 | 启动（后台线程） | 预热仪表盘回测、刷新全球市场 | 不阻塞主循环 |
 | 交易时段每 `RT_INTERVAL_SEC` | 最新选股持仓的实时快照入库 | 仅持仓标的，走新浪直连 |
+| 交易时段每 `PAPER_INTERVAL_SEC` | 模拟交易账户推进一轮 | 网格/调仓用实时价判定；日线信号策略按最近已完成日线推进 |
 | 交易日 ≥ 15:35 | 补当日 K 线 + 新闻 + 因子预热 | 每天一次 |
 | 周五盘后 | 额外刷新财务季报 | `FUNDAMENTAL_WEEKDAY` |
 | 每 `NEWS_INTERVAL_MIN` | 多源新闻抓取 | 含翻译与去重 |

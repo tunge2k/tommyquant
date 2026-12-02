@@ -43,6 +43,7 @@ PRICE_REBAL_THRESHOLD = 0.04     # 价格相对上次成交价 ±4% 触发调仓
 _LOCK = threading.RLock()
 _RT_LOCK = threading.Lock()
 _RT_TS = 0.0
+_RT_CODES: dict[str, float] = {}      # 标的 → 最近一次刷新成功时间
 _RT_THREAD: threading.Thread | None = None
 _BARS_CACHE = {"ts": 0.0, "data": {}}
 
@@ -186,13 +187,14 @@ def get_positions(aid: int, conn=None) -> list[dict]:
         conn = data_store.get_conn()
     try:
         rows = conn.execute(
-            "SELECT code,name,qty,cost,entry_date,ref_price,mb,ms,last_dir "
+            "SELECT code,name,qty,cost,entry_date,ref_price,mb,ms,last_dir,"
+            "sig_dir,sig_cnt "
             "FROM paper_position WHERE account_id=? ORDER BY code", (aid,)).fetchall()
     finally:
         if own:
             conn.close()
     cols = ("code", "name", "qty", "cost", "entry_date", "ref_price",
-            "mb", "ms", "last_dir")
+            "mb", "ms", "last_dir", "sig_dir", "sig_cnt")
     return [dict(zip(cols, r)) for r in rows if r[2]]
 
 
@@ -216,15 +218,45 @@ def get_trades(aid: int, limit: int = 200, conn=None) -> list[dict]:
 
 # ==================== 行情 ====================
 
-def _price_map(codes: list[str], intraday: bool = False) -> dict[str, float]:
+# 盘中快照最大可接受年龄(秒): 超过则视为过期, 不参与撮合判定
+# worker 每 10s 落一批, 取 90s 留足余量(接口偶发慢/网络抖动)
+MAX_SNAPSHOT_AGE_SEC = 90.0
+
+
+def _snapshot_age_sec(ts_str: str) -> float | None:
+    """快照 ts 距今多少秒; 无法解析返回 None"""
+    try:
+        ts = datetime.strptime(str(ts_str)[:19], "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+    return (datetime.now() - ts).total_seconds()
+
+
+# 撮合过程中记录行情可用性诊断 (供界面显示"未成交原因"); 线程本地, 避免多线程串味
+_PRICE_STATE = threading.local()
+
+
+def _price_note() -> str:
+    """最近一次 _price_map 记录的行情可用性诊断"""
+    return getattr(_PRICE_STATE, "note", "") or ""
+
+
+def _price_map(codes: list[str], intraday: bool = False,
+               max_age_sec: float | None = None) -> dict[str, float]:
     """取价格: 优先库内当日实时快照, 缺失退回最新收盘价
 
     快照只接受**当天**的: 盘中主动刷新拉取; 盘后不拉外网, 但仍用当天最后一条
     快照估值 (约等于收盘价)。否则日线未补到当天时, 非交易时段会退回上周五的
     收盘价, 与界面浏览器直连的实时行情对不上 (表现为上下盈亏数字矛盾)。
+
+    max_age_sec > 0 (盘中撮合场景): 快照年龄超限的标的**既不返回价格也不退回
+    日线收盘价** —— 用几十秒前的旧价 (或昨日收盘价) 判定网格/调仓阈值, 正是
+    "该成交却没成交" 的根因; 本轮宁可不下单, 等新快照落地。
+    max_age_sec 为 None (估值展示场景): 不限年龄, 保持原有口径 (含退回日线收盘价)。
     """
     codes = [c for c in dict.fromkeys(codes) if c]
     out: dict[str, float] = {}
+    _PRICE_STATE.note = ""
     if not codes:
         return out
     if intraday:
@@ -234,13 +266,24 @@ def _price_map(codes: list[str], intraday: bool = False) -> dict[str, float]:
     except Exception:
         rt = {}
     today = _today()
+    limit = 0 if max_age_sec is None else max_age_sec
     for code, row in rt.items():
         if str(row.get("ts") or "")[:10] != today:
             continue                      # 隔日旧快照不用于估值
         px = row.get("price")
-        if px:
-            out[code] = float(px)
+        if not px:
+            continue
+        if limit > 0:
+            age = _snapshot_age_sec(row.get("ts"))
+            if age is not None and age > limit:
+                continue                  # 快照过期: 本轮不用它判定
+        out[code] = float(px)
     missing = [c for c in codes if c not in out]
+    skipped: list[str] = []
+    if limit > 0:
+        # 盘中严格模式: 缺失/过期的标的直接不参与撮合, 不退回日线收盘价
+        skipped = missing
+        missing = []
     if missing:
         try:
             closes = data_store.get_latest_closes(missing)
@@ -249,38 +292,58 @@ def _price_map(codes: list[str], intraday: bool = False) -> dict[str, float]:
         for code, (_d, px) in closes.items():
             if px:
                 out[code] = float(px)
+    if skipped:
+        _PRICE_STATE.note = (f"行情快照不可用 ({len(skipped)}/{len(codes)} 只: "
+                              f"过期或缺失, 等待新快照)")
     return out
 
 
-def _refresh_realtime(codes: list[str], min_interval: float = 30.0,
-                      wait: float = 10.0) -> None:
-    """拉一次实时快照 (全进程 30 秒节流, 避免多账户重复请求)
+def _refresh_realtime(codes: list[str], min_interval: float = 5.0,
+                      wait: float = 20.0) -> bool:
+    """拉一次实时快照 (全进程节流, 避免多账户重复请求)
+
+    返回 True 表示本次确实拿到了**新鲜**快照 (已写库), False 表示被节流或超时。
 
     行情接口偶发长时间无响应, 直接调用会把推进线程永久卡死 (表现为模拟盘不动)。
-    这里放到子线程并限时等待, 超时就用库内已有的实时价/最新收盘价继续推进。
+    这里放到子线程并限时等待; 超时则本轮**不撮合** (宁可跳过, 也不用旧价成交),
+    否则会用几十秒前的价格判定网格/调仓阈值, 造成"该成交却没成交"。
+
+    节流按**标的**记录刷新时间: 同一标的在 min_interval 内刷新过就不重复请求;
+    不同账户持仓不同, 各自的标的都能及时拿到新快照。
     """
-    global _RT_TS, _RT_THREAD
-    if not _RT_LOCK.acquire(blocking=False):
-        return
+    global _RT_TS, _RT_THREAD, _RT_CODES
+    if not _RT_LOCK.acquire(timeout=wait):
+        return False          # 别的线程正在刷新, 等不到就让本轮跳过
     try:
-        if time.time() - _RT_TS < min_interval:
-            return
+        now = time.time()
+        # 节流: 本批标的若都已在本窗口内刷新过, 直接沿用库内快照
+        if codes and all(now - _RT_CODES.get(c, 0.0) < min_interval for c in codes):
+            return False
         if _RT_THREAD is not None and _RT_THREAD.is_alive():
-            return                      # 上一次请求还没返回, 不叠加挂起线程
-        _RT_TS = time.time()
+            return False          # 上一次请求还没返回, 不叠加挂起线程
+        _RT_TS = now
         import data_manager
+
+        ok = {"v": False}
 
         def _work():
             try:
                 data_manager.ensure_realtime(list(codes))
+                ok["v"] = True
             except Exception as exc:
                 print(f"[paper] 实时行情刷新失败: {exc}", file=sys.stderr)
 
         _RT_THREAD = threading.Thread(target=_work, name="paper-rt", daemon=True)
         _RT_THREAD.start()
         _RT_THREAD.join(wait)
+        if _RT_THREAD.is_alive():
+            return False          # 超时: 快照未落地, 本轮跳过撮合
+        if ok["v"]:
+            for c in codes:
+                _RT_CODES[c] = now
+        return bool(ok["v"])
     except Exception:
-        pass
+        return False
     finally:
         _RT_LOCK.release()
 
@@ -464,16 +527,63 @@ def _sell(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
 
 
 def _account_equity(conn, aid, prices: dict) -> float:
+    """账户总资产 = 现金 + 持仓市值
+
+    prices 缺失的标的 (盘中快照过期被剔除) 退回最新收盘价估值, 避免总资产失真
+    进而算错目标市值; 估值用收盘价无妨, 但**下单**仍只认新鲜实时价。
+    """
     cash = float(conn.execute(
         "SELECT cash FROM paper_account WHERE id=?", (aid,)).fetchone()[0])
+    rows = conn.execute(
+        "SELECT code,qty,cost FROM paper_position WHERE account_id=?", (aid,)).fetchall()
     total = cash
-    for code, qty, cost in conn.execute(
-            "SELECT code,qty,cost FROM paper_position WHERE account_id=?", (aid,)).fetchall():
-        total += prices.get(code, float(cost or 0)) * int(qty)
+    missing = [r[0] for r in rows if r[0] not in prices]
+    closes: dict = {}
+    if missing:
+        try:
+            closes = data_store.get_latest_closes(missing)
+        except Exception:
+            closes = {}
+    for code, qty, cost in rows:
+        px = prices.get(code)
+        if px is None:
+            _d, close_px = closes.get(code, (None, None))
+            px = float(close_px or cost or 0)
+        total += px * int(qty)
     return float(total)
 
 
 # ==================== 策略推进 ====================
+
+# 触发去抖: 连续同向越阈达到该轮数才成交
+# 盘中报价瞬时穿刺阈值会造成假信号 (追高杀跌), 连续两轮同向才认定趋势成立;
+# 取 2 轮 —— 配合 15s 推进间隔, 最多延迟一个推进周期即可确认。
+SIGNAL_CONFIRM_ROUNDS = 2
+
+
+def _sig_state(conn, aid, code, direction: str) -> int:
+    """更新该标的的连续同向越阈次数, 返回更新后的次数
+
+    direction: 本轮越阈方向 (up/down/over/under); 空串表示未越阈, 计数清零。
+    连续同向才累加; 方向变化则重新从 1 开始。
+    """
+    row = conn.execute(
+        "SELECT sig_dir,sig_cnt FROM paper_position WHERE account_id=? AND code=?",
+        (aid, code)).fetchone()
+    cur_dir = str(row[0] or "") if row else ""
+    cnt = int(row[1] or 0) if row else 0
+    if not direction:
+        cur_dir, cnt = "", 0
+    elif direction == cur_dir:
+        cnt += 1
+    else:
+        cur_dir, cnt = direction, 1
+    if row:
+        conn.execute(
+            "UPDATE paper_position SET sig_dir=?, sig_cnt=? "
+            "WHERE account_id=? AND code=?",
+            (cur_dir, cnt, aid, code))
+    return cnt
 
 def _tick_grid(conn, acc, ts, intraday=None) -> None:
     """ETF 网格: 相对上次成交价涨/跌达 g 即买卖, 分母随连续同向段衰减"""
@@ -492,7 +602,8 @@ def _tick_grid(conn, acc, ts, intraday=None) -> None:
     held = {r["code"]: r for r in get_positions(aid, conn)}
     rank = _etf_rank("amount", min_history=int(p.get("min_history", 250)),
                      min_amount=float(p.get("min_amount", 0.01)))
-    prices = _price_map(list(held) + rank[:top_n], intraday=intraday)
+    prices = _price_map(list(held) + rank[:top_n], intraday=intraday,
+                        max_age_sec=MAX_SNAPSHOT_AGE_SEC if intraday else 0)
     total = _account_equity(conn, aid, prices)
 
     # 空仓: 按成交额排名建立底仓
@@ -529,6 +640,15 @@ def _tick_grid(conn, acc, ts, intraday=None) -> None:
         if not px or ref <= 0:
             continue
         change = px / ref - 1.0
+        # 去抖: 连续 SIGNAL_CONFIRM_ROUNDS 轮同向越阈才成交, 抑制瞬时穿刺假信号
+        if change >= g - 1e-12:
+            direction = "up"
+        elif change <= -g + 1e-12:
+            direction = "down"
+        else:
+            direction = ""
+        if _sig_state(conn, aid, code, direction) < SIGNAL_CONFIRM_ROUNDS:
+            continue
         if change >= g - 1e-12:
             diag = [r[0] for r in conn.execute(
                 "SELECT side FROM paper_trade WHERE account_id=? AND code=? ORDER BY id",
@@ -595,7 +715,8 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
         return
     if intraday is None:
         intraday = _in_trading_hours()
-    prices = _price_map(list(held) + rank[:top_n], intraday=intraday)
+    prices = _price_map(list(held) + rank[:top_n], intraday=intraday,
+                        max_age_sec=MAX_SNAPSHOT_AGE_SEC if intraday else 0)
     targets = list(rank[:top_n])
     for code in list(held):
         if code not in targets:
@@ -621,13 +742,19 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
             missing -= 1
 
     # 偏离度调仓: 单只市值相对目标偏离 ≥ 阈值 → 调回目标
+    # 去抖: 连续 SIGNAL_CONFIRM_ROUNDS 轮同向越阈才成交, 抑制瞬时波动误触发
     for pos in get_positions(aid, conn):
         code = pos["code"]
         px = prices.get(code)
         if not px:
             continue
         cur_mv = int(pos["qty"]) * px
-        if abs(cur_mv - target_mv) / total < th:
+        dev = (cur_mv - target_mv) / total
+        if abs(dev) < th:
+            _sig_state(conn, aid, code, "")
+            continue
+        direction = "over" if dev > 0 else "under"
+        if _sig_state(conn, aid, code, direction) < SIGNAL_CONFIRM_ROUNDS:
             continue
         _rebalance_to_target(conn, aid, code, _name_of(code, names), target_mv, px,
                              total, cm, "调仓买入", "调仓卖出")
@@ -769,6 +896,8 @@ def _tick_factor(conn, acc, latest_date, ts) -> bool:
     names = _etf_name_map()
     top_n = max(int(p.get("top_n", 1)), 1)
     weight = float(p.get("weight_fraction", 0.75))
+    # 日线信号策略: 触发依据是日线信号而非盘中阈值, 价格用最新可得值即可,
+    # 不做快照过期过滤 (否则 MA30 止损这类清仓会被过期快照卡住)
     prices = _price_map([r["code"] for r in get_positions(aid, conn)] + ranked[:top_n],
                         intraday=True)
 
@@ -932,7 +1061,12 @@ def _tick_locked(aid: int, acc: dict) -> dict:
                     (_today(), aid))
         if ok:
             n = conn_count(aid, conn) - before
-            msg = f"已成交 {n} 笔" if n else "无触发（价格/偏离未达阈值）"
+            if n:
+                msg = f"已成交 {n} 笔"
+            elif _price_note():
+                msg = f"未成交：{_price_note()}"
+            else:
+                msg = "无触发（价格/偏离未达阈值）"
             conn.execute(
                 "UPDATE paper_account SET last_tick=?, last_tick_msg=? WHERE id=?",
                 (_now(), msg, aid))

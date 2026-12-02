@@ -20,7 +20,7 @@
                               │  update_worker.py (后台常驻)                                  │
                               │    ├── 启动自举 / 启动补全                                     │
                               │    ├── 交易日 15:35 盘后补全 + 因子缓存预热                    │
-                              │    ├── 交易时段 60s 实时快照                                   │
+                              │    ├── 交易时段 10s 实时快照                                   │
                               │    ├── 新闻每 120 分钟                                         │
                               │    ├── 财务每周五                                              │
                               │    ├── 全球市场 5s/300s 轮询                                   │
@@ -178,6 +178,30 @@ update_worker 主循环
 - 全球指数卡片、持仓浮盈、K 线迷你图均走该链路。
 - K 线面板（主面板 `cv` + 地图弹窗 `mcv`）支持**滚轮横向缩放**：以光标所在 K 线为锚点缩放可视区间（最少 20 根，缩到底恢复全量），切标的/切周期重置；**悬停十字光标 + OHLC 信息框**（日期/开收/高低/涨跌幅/量）；plotly 图表统一 `config={"scrollZoom": True}` 开启原生光标中心缩放。
 - 后端 `realtime_quote` 表只服务模拟撮合与历史回看，不参与页面刷新。
+
+### 4.5 模拟交易撮合链路（盘中实时价）
+
+```
+update_worker._paper_loop (每 PAPER_INTERVAL_SEC=15s)
+  └─ paper_trading.tick_all() → tick_account(aid)
+       └─ _claim_tick (租约 15s, DB 时间戳跨进程互斥) → _tick_locked
+            ├─ _tick_grid / _tick_rebalance   ← 盘中实时价 (严格模式)
+            │    ├─ _refresh_realtime(codes)  ← 同步等待 ≤20s, 失败则本轮不撮合
+            │    ├─ _price_map(max_age_sec=90) ← 快照过期/缺失 → 不退回收盘价, 不参与判定
+            │    └─ 去抖: 连续两轮同向越阈 (SIGNAL_CONFIRM_ROUNDS=2) 才成交
+            └─ _tick_factor / _tick_custom    ← 日线信号 (不设过期过滤)
+```
+
+要点（2026-12-02 提速修复）：
+
+| 环节 | 旧行为 | 新行为 |
+|---|---|---|
+| 快照入库 | 容器 `RT_INTERVAL_SEC=60`（代码默认 5 被覆盖） | `10` |
+| 模拟推进 | `PAPER_INTERVAL_SEC` 未设 → 60s | `15` |
+| 取价 | 异步刷新线程 join 超时/被节流 → 直接用库内旧快照成交 | 同步等待 ≤20s；拿不到新快照就**跳过本轮撮合**并记录原因 |
+| 快照年龄 | 不过滤 | 盘中只接受 `MAX_SNAPSHOT_AGE_SEC=90` 秒内的快照；估值场景不受限 |
+| 阈值触发 | 瞬时穿刺即成交 | 连续两轮同向越阈才成交（`paper_position.sig_dir/sig_cnt`） |
+
 
 ---
 

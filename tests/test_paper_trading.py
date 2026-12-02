@@ -107,6 +107,34 @@ class PaperTradingTest(unittest.TestCase):
         self.assertEqual(px["sh513100"], 1.932)   # 当日快照: 盘后也采用
         self.assertEqual(px["sz159915"], 2.50)    # 隔日旧快照: 退回日线收盘价
 
+    def test_price_map_strict_mode_drops_stale_snapshot(self):
+        """盘中严格模式: 快照过期 (>90s) 的标的不参与撮合, 且不退回日线收盘价。
+
+        回归: 曾用几十秒前的旧价 (或昨日收盘价) 判定网格/调仓阈值,
+        表现为"该成交却没成交"。
+        """
+        from datetime import datetime, timedelta
+        now = datetime.now()
+        old_ts = (now - timedelta(seconds=300)).strftime("%Y-%m-%d %H:%M:%S")
+        fresh_ts = (now - timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S")
+        data_store.save_realtime([
+            {"symbol": "sh510300", "ts": old_ts, "price": 3.100},
+            {"symbol": "sh510500", "ts": fresh_ts, "price": 5.000},
+        ])
+        px = pt._price_map(["sh510300", "sh510500"], intraday=False,
+                           max_age_sec=pt.MAX_SNAPSHOT_AGE_SEC)
+        self.assertNotIn("sh510300", px)         # 过期: 不参与撮合
+        self.assertIn("sh510500", px)
+        self.assertIn("行情快照不可用", pt._price_note())
+
+    def test_snapshot_age_sec_parses_ts(self):
+        from datetime import datetime, timedelta
+        ts = (datetime.now() - timedelta(seconds=42)).strftime("%Y-%m-%d %H:%M:%S")
+        age = pt._snapshot_age_sec(ts)
+        self.assertIsNotNone(age)
+        self.assertTrue(40 <= age <= 60)
+        self.assertIsNone(pt._snapshot_age_sec("坏时间"))
+
     # ---------- 网格 ----------
     def _run_grid(self, prices: dict, fee=None):
         aid = pt.create_account("网格", "ETF网格策略", 1_000_000, GRID_PARAMS,
@@ -114,10 +142,19 @@ class PaperTradingTest(unittest.TestCase):
         with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
                 mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map", side_effect=lambda codes,
-                                  intraday=False: {c: prices[c] for c in codes
-                                                   if c in prices}):
+                                  intraday=False, **kw: {c: prices[c] for c in codes
+                                                          if c in prices}):
             pt.tick_account(aid)
         return aid
+
+    def _grid_tick(self, aid: int, price: float):
+        """按给定价格推进一轮网格"""
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False, **kw:
+                                  {"sh513100": price}):
+            pt.tick_account(aid)
 
     def test_grid_entry_then_sell_at_grid(self):
         aid = self._run_grid({"sh513100": 1.0})
@@ -127,12 +164,10 @@ class PaperTradingTest(unittest.TestCase):
         self.assertEqual(pos[0]["ref_price"], 1.0)
         self.assertAlmostEqual(float(pt.get_account(aid)["cash"]), 500000.0, places=2)
 
-        # 涨 5% 触发网格卖出
-        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
-                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
-                mock.patch.object(pt, "_price_map",
-                                  side_effect=lambda codes, intraday=False: {"sh513100": 1.05}):
-            pt.tick_account(aid)
+        # 涨 5% 触发网格卖出 (去抖: 需连续两轮同向越阈才成交)
+        self._grid_tick(aid, 1.05)
+        self.assertEqual(len([t for t in pt.get_trades(aid) if t["side"] == "sell"]), 0)
+        self._grid_tick(aid, 1.05)
         trades = pt.get_trades(aid)
         sells = [t for t in trades if t["side"] == "sell"]
         self.assertEqual(len(sells), 1)
@@ -142,14 +177,21 @@ class PaperTradingTest(unittest.TestCase):
 
     def test_grid_buy_after_drop_and_cash_never_negative(self):
         aid = self._run_grid({"sh513100": 1.0})
-        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
-                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
-                mock.patch.object(pt, "_price_map",
-                                  side_effect=lambda codes, intraday=False: {"sh513100": 0.90}):
-            pt.tick_account(aid)
+        self._grid_tick(aid, 0.90)     # 去抖: 第一轮只记信号
+        self._grid_tick(aid, 0.90)
         buys = [t for t in pt.get_trades(aid) if t["side"] == "buy"]
         self.assertEqual(len(buys), 2)               # 建仓 + 跌 10% 补仓
         self.assertGreaterEqual(float(pt.get_account(aid)["cash"]), 0.0)
+
+    def test_grid_signal_resets_when_back_inside_threshold(self):
+        """越阈后回落, 去抖计数清零 —— 下一次越阈需重新累计两轮"""
+        aid = self._run_grid({"sh513100": 1.0})
+        self._grid_tick(aid, 1.05)     # 第 1 轮越阈
+        self._grid_tick(aid, 1.01)     # 回到阈值内 → 计数清零
+        self._grid_tick(aid, 1.05)     # 重新越阈 → 计数又从 1 开始
+        self.assertEqual(len([t for t in pt.get_trades(aid) if t["side"] == "sell"]), 0)
+        self._grid_tick(aid, 1.05)
+        self.assertEqual(len([t for t in pt.get_trades(aid) if t["side"] == "sell"]), 1)
 
     def test_fee_inherited_on_fills(self):
         fee = {"commission_rate": 0.001, "commission_min": 5.0,
@@ -170,16 +212,20 @@ class PaperTradingTest(unittest.TestCase):
         with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
                 mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map",
-                                  side_effect=lambda codes, intraday=False: {"sh513100": 1.0}):
+                                  side_effect=lambda codes, intraday=False, **kw:
+                                  {"sh513100": 1.0}):
             pt.tick_account(aid)
         self.assertEqual(pt.get_positions(aid)[0]["qty"], 900000)
 
         # 价格翻倍以上才会让 90% 仓位的偏离度超过 5% (现金占比封顶)
-        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
-                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
-                mock.patch.object(pt, "_price_map",
-                                  side_effect=lambda codes, intraday=False: {"sh513100": 2.5}):
-            pt.tick_account(aid)
+        # 去抖: 需连续两轮同向越阈才成交
+        for _ in range(2):
+            with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                    mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                    mock.patch.object(pt, "_price_map",
+                                      side_effect=lambda codes, intraday=False, **kw:
+                                      {"sh513100": 2.5}):
+                pt.tick_account(aid)
         sells = [t for t in pt.get_trades(aid) if t["side"] == "sell"]
         self.assertTrue(sells)
         self.assertEqual(sells[0]["reason"], "调仓卖出")
@@ -208,7 +254,8 @@ class PaperTradingTest(unittest.TestCase):
         with mock.patch.object(pt, "_in_trading_hours", return_value=False), \
                 mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
                 mock.patch.object(pt, "_price_map",
-                                  side_effect=lambda codes, intraday=False: {"sh513100": 1.20}):
+                                  side_effect=lambda codes, intraday=False, **kw:
+                                  {"sh513100": 1.20}):
             r = pt.tick_account(aid)
         self.assertEqual(r["trades"], 0)
         self.assertIn("非交易时段", r["reason"])

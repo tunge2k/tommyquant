@@ -1,7 +1,10 @@
-首页地图弹窗K线补悬停十字光标与OHLC信息框
+模拟盘成交迟钝修复: 快照落库60s→10s, 推进间隔60s→15s, 盘中只接受90s内新鲜快照且过期不撮合, 网格/调仓加连续两轮同向去抖
 
-- 选股页 K线(cv)原本就有悬停信息框, 首页地图弹窗K线(mcv)此前只在底部显示末根OHLC,
-  补上与选股页一致的悬停交互: mousemove 按可视窗口换算K线索引, 悬停时画十字虚线
-  并弹出信息框(日期/开收/高低/涨跌幅/成交量), 鼠标移出即隐藏
-- 换标的/切周期重置悬停索引; 滚轮缩放时把悬停索引钳制在可视窗口内
-- mcv 固定1480px画布被CSS拉伸, 客户端坐标按比例换算
+- Dockerfile/compose: RT_INTERVAL_SEC 60→10, 新增 PAPER_INTERVAL_SEC=15
+- paper_trading: _refresh_realtime 改为同步等待(≤20s)并返回是否刷新成功, 拿不到新快照则本轮跳过撮合并记录原因
+- paper_trading: _price_map 新增严格模式(MAX_SNAPSHOT_AGE_SEC=90), 过期/缺失标的不退回收盘价参与阈值判定
+- paper_trading: 网格/调仓加触发去抖(SIGNAL_CONFIRM_ROUNDS=2), paper_position 新增 sig_dir/sig_cnt
+- paper_trading: 估值场景缺价退回最新收盘价, 避免总资产失真
+- data_store: paper_position 新增 sig_dir/sig_cnt 两列及 ALTER 迁移
+- docs: 02 架构补模拟撮合链路, 04 策略登记快照新鲜度与去抖口径, 05 运维更新环境变量
+- tests: 新增快照过期过滤、快照年龄解析、去抖重置等用例
