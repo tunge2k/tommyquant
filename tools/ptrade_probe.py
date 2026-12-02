@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """PTrade 行情推送可行性验证脚本 (只读, 不下单)
 
-目的
+用途
 ----
 一次性回答三个问题:
   1. PTrade 主推延迟到底多少? (官方文档称 "一般大于3秒", 需实测)
@@ -10,13 +10,26 @@
 
 运行前提
 --------
-  1. PTrade 客户端已启动并**已登录柜台** (官方: "使用PTQuant的程序前需要先启动PTrade客户端")
+  1. PTrade 客户端已启动并**已登录柜台**, 且在跑脚本期间**保持运行**
+     (官方: "使用PTQuant的程序前需要先启动PTrade客户端";
+      PTQuant 靠进程内授权通信, 客户端退出则引擎立刻失联)
   2. 用 PTrade 自带解释器运行 (Python 3.7, 与 PTradeQuantCore.cp37 匹配):
 
      "d:\\gjzq\\ptrade_UAT\\Libs\\Python\\Libs\\Python\\python3\\python.exe" ^
-         tools\\ptrade_probe.py --codes 600000.XSHG,000001.XSHE
+         tools\\ptrade_probe.py --codes 600000.XSHG,000001.XSHE --compare
 
   3. 不要用系统 Python 3.13: PTradeQuantCore 是 cp37-win_amd64 原生扩展, 加载不了。
+     也不要直接跑 Libs\\Python\\python3.exe (那是外层启动器, 会挂起)。
+
+实测结论 (2026-12-02, 详见 docs/05-operations.md 第 5 节)
+----------------------------------------------------------
+  - 引擎与柜台通道本身是通的: T2 柜台 180.169.107.19:8907 TCP 可达,
+    日志有「连接到柜台成功」, ZeroMQ 有应答 (function_id=4001)。
+  - 但客户端**登录未完成时会自行退出**, 表现为 get_engine() 阻塞;
+    本脚本用子线程限时等待, 超时即退出码 2, 不会挂死。
+  - 客户端未就绪时柜台侧返回「请求数据为空」, 是登录态问题而非网络问题。
+  - 因此本脚本的定位是**一次性探针**: 客户端登录成功后跑一遍拿到结论即可,
+    不是常驻服务。真要接入需另写常驻订阅进程 (Windows 侧) + 转发到 NAS。
 
 安全边界
 --------
@@ -29,7 +42,7 @@ PTQuant 走进程内授权通信, 鉴权由已登录的 PTrade 客户端负责�
   0 = 验证通过 (有主推数据且字段可用)
   1 = 参数/环境错误
   2 = PTrade 客户端未启动或未登录 (引擎连不上)
-  3 = 已连接但 60s 内没有收到主推快照
+  3 = 已连接但超时内没有收到主推快照
 """
 from __future__ import print_function
 
@@ -56,16 +69,18 @@ def log(msg):
     sys.stdout.flush()
 
 
-def fetch_tencent(codes):
-    """腾讯行情 (对价用)。codes 为 PTrade 格式 600000.XSHG -> sh600000"""
-    import urllib.request
-    tx_codes = []
-    for c in codes:
-        num, mkt = c.split(".")
-        tx_codes.append(("sh" if mkt.upper() in ("XSHG", "SH") else "sz") + num)
-    url = TENCENT_URL + ",".join(tx_codes)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    raw = urllib.request.urlopen(req, timeout=8).read().decode("gbk", errors="replace")
+def ptrade_to_tx(code):
+    """PTrade 代码格式 -> 腾讯代码格式 (600000.XSHG -> sh600000)"""
+    num, mkt = code.split(".")
+    return ("sh" if mkt.upper() in ("XSHG", "SH") else "sz") + num
+
+
+def parse_tencent(raw):
+    """解析腾讯行情报文 (纯函数, 便于单测)
+
+    报文形如: v_sh600000="1~浦发银行~600000~10.32~10.33~...~";
+    字段按 ~ 分隔, 索引含义见 rt_feed.py 的实测布局。
+    """
     out = {}
     for line in raw.strip().split("\n"):
         if '="' not in line:
@@ -88,6 +103,15 @@ def fetch_tencent(codes):
         except (ValueError, IndexError):
             continue
     return out
+
+
+def fetch_tencent(codes):
+    """腾讯行情 (对价用)。codes 为 PTrade 格式 600000.XSHG -> sh600000"""
+    import urllib.request
+    url = TENCENT_URL + ",".join(ptrade_to_tx(c) for c in codes)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    raw = urllib.request.urlopen(req, timeout=8).read().decode("gbk", errors="replace")
+    return parse_tencent(raw)
 
 
 def check_engine(timeout=20):
@@ -320,8 +344,7 @@ def main():
             if not isinstance(d, dict) or not d.get("last_px"):
                 log("  %s: PTrade 无数据" % c)
                 continue
-            num, mkt = c.split(".")
-            key = ("sh" if mkt.upper() in ("XSHG", "SH") else "sz") + num
+            key = ptrade_to_tx(c)
             t = tx.get(key)
             if not t:
                 log("  %s: 腾讯源无数据" % c)

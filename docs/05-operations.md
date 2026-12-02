@@ -111,6 +111,7 @@ py -3.13 deploy_update.py --check
 | A 股/ETF 日线 | akshare → 新浪财经（前复权） | 不使用 |
 | 实时行情（页面） | 浏览器直连东财 `push2` | 不使用 |
 | 实时快照（入库） | rt_feed 多源：腾讯 `qt.gtimg.cn` 主源 → 新浪 `hq.sinajs.cn` 备源 | 不使用 |
+| 券商行情（备选，未接入） | 迅投 xtquant（QMT 国金定制版/光大标准版）/ PTrade PTQuant —— 需券商开通权限，见 5.1 | 不使用 |
 | 财务季报 | akshare 财务接口 | 不使用 |
 | 分红历史 | `stock_fhps_em` | 不使用 |
 | 全球指数/商品/汇率 | akshare 多接口候选回退 | 不使用 |
@@ -132,6 +133,69 @@ py -3.13 deploy_update.py --check
 - 快照表保留期：`realtime_quote` 按 `ts` 累积，快频采集下每天可增十万行（15 只标的 × 3s ≈ 4.3 万行/交易日），盘后由 `data_store.cleanup_realtime(keep_days=2)` 只保留近两日。
 - 调度位置：实时快照由 `update_worker` 的独立 `_rt_loop` 线程计时（**不放主循环**，否则节拍会被 `CHECK_INTERVAL=5s` 量化，3s 目标达不到）。
 - 兼容性：`paper_trading.MAX_SNAPSHOT_AGE_SEC = 90` 不变（快照年龄比原先更短，更不容易被判过期）。
+
+### 5.1 券商行情源调研结论（2026-12-02）
+
+结论先行：**免费多源方案已足够，券商推送源暂不接入**，但保留探针脚本以便后续随时验证。
+
+**为什么免费源够用**
+
+本项目策略是「日线信号 + 4% 价格触发」，对秒级延迟不敏感。免费源实测 100 只 260ms、3 秒刷新，最坏延迟 < 200ms；而券商推送源按官方文档「订阅后延迟一般大于 3 秒」，**相对免费源并无延迟优势**。券商源真正的价值只在十档深度、加权均价等免费源拿不到的字段，以及不占外网请求。**除非要做 tick 级策略，否则不值得为此维护 Windows↔NAS 跨机桥接。**
+
+**免费通道没有可用的 WebSocket 推送**（实测穷举，5 类源多个端点全部失败）：
+
+| 源 | 端点 | 结果 |
+|---|---|---|
+| 雪球 | `xq-quote-ws.xueqiu.com` | DoH 复核返回 NXDOMAIN，域名已下线 |
+| 网易 | `api.money.126.net/data/feed/...` | DNS 无此域名，直连 IP 返回 403，接口已废弃 |
+| 东财 | `wss://push2.eastmoney.com/api/qt/stock/get` 等 4 个 | InvalidMessage / 404 / 域名无法解析 |
+| 腾讯 | `wss://proxy.finance.qq.com/.../wsgtimg/quote` | HTTP 200 普通页面，非 WS 握手 |
+| 新浪 | `wss://hq.sinajs.cn/wskt` | HTTP 403，需付费 L2 token |
+
+**券商源现状**
+
+本机存在**两套** QMT 与一套 PTrade，均已实测：
+
+| 项 | PTrade（国金 UAT） | QMT-国金定制版 `D:\国金QMT交易端模拟` | QMT-光大标准版 `D:\光大证券金阳光QMT实盘` |
+|---|---|---|---|
+| SDK | `PTradeQuantCore.pyd`（cp37） | `xtquant` | `xtquant`（同一套） |
+| 客户端连接 | ZeroMQ 进程内通信 | 本地服务端口 | 本地服务端口 |
+| 通道连通性 | ✅ T2 柜台 `180.169.107.19:8907` TCP 可达，日志「连接到柜台成功」 | ✅ 客户端已连券商行情服务器（`43.242.96.162`/`81.69.152.51`/`180.169.107.19`） | 目录内 `config/xtquoterconfig.xml` 已含券商服务器配置 |
+| 极简组件 | — | `bin.x64` 下有 `XtMiniQmt.exe`/`miniquote.exe`/`minibroker.exe` | 同左，组件齐全 |
+| 行情服务端口 | — | ❌ 国金 `config/xtdata.ini` 写 `58670`，标准模式登录后不监听；`58610`/`64000` 同样不监听 | ❌ `userdata_mini` 尚未生成，`config/xtdata.ini` 不存在 |
+| 唯一监听端口 | — | `51314` = `server_tradecom_ai`（交易通道），协议与 xtquant 不匹配 | 无（客户端未启动） |
+| 实测结果 | 客户端未完成登录时 `get_engine()` 阻塞；柜台返回「请求数据为空」 | `XtQuantTrader(userdata_mini, session).connect()` → **rc = -1** | 同 rc = -1 |
+| 阻塞原因 | 客户端登录未完成会自行退出，需人工在 GUI 登录 | 登录框疑似裁掉【极简模式】入口：`LoginDialog.dll` 中「极简」中文串搜不到，但 `CLoginDialog::slot_startMini`/`setMiniLoginFuc` 代码与 `m_nMiniPython` 权限位仍在 | 同上（整个安装目录搜不到「极简」中文字符）；**需登录一次后看 `userdata_mini` 是否生成**才能最终判定 |
+| 结论 | 需人工登录后用探针再测 | 需**券商开通极简模式/MiniQMT 权限**（本地无法绕过） | 同左，待登录验证 |
+
+**xtquant 独立 datacenter 的可行性（不依赖 QMT 客户端）**
+
+`xtquant.xtdatacenter` 自带本地服务能力（默认端口 58610），理论上可脱开客户端取数。实测：
+
+- `xtdatacenter.init(start_local_service=True)` → 抛 `ConnectionError`，状态为 **「登录失败, server only support xt user mode.」**
+- 逐台服务器（`115.231.218.73`、`119.147.202.41`、`43.242.96.162` 等）全部拒绝
+- 即：迅投行情服务器只接受 **xt 账号体系（xt user mode）** 鉴权，券商定制客户端的登录态无法复用。**除非注册 xt 账号，否则这条免费通道也不通。**
+
+**替代方案**：QMT 客户端内置「模型研究」可在客户端内跑策略（`bin.x64\mpython\`，内置 Python 3.6），行情由 QMT 内供，零延迟也不用跨机桥接。代价是策略要用 QMT 内置运行时重写，不能用现有 pandas/vectorbt 栈。
+
+**探针脚本**（`tools/`，Windows 侧工具，**不属于 NAS 容器运行时文件**，未加入 `deploy_update.py` 的 FILES 列表）：
+
+| 脚本 | 用途 | 运行方式 |
+|---|---|---|
+| `tools/ptrade_probe.py` | PTrade 主推延迟 / UAT 行情真实性 / 十档字段 | `"d:\gjzq\ptrade_UAT\Libs\Python\Libs\Python\python3\python.exe" tools\ptrade_probe.py --compare` |
+| `tools/qmt_probe.py` | 同上，走 xtquant 路线；自动遍历两套 QMT 的 `userdata_mini`/`userdata` 依次试连 | `py -3.13 tools\qmt_probe.py --compare` |
+
+两者都是**一次性探针**（客户端登录成功后跑一遍拿结论），不是常驻服务；全程只调行情接口，不碰 `order`/`async_order`/`cancel_order`，也不需要账号密码（鉴权由已登录客户端负责）。
+
+踩过的坑（都已在脚本里处理）：
+
+- **PTradeQuantCore 是 cp37 原生扩展**，必须用 PTrade 自带解释器；系统 Python 3.13 加载不了。
+- **`Libs\Python\python3.exe` 是外层启动器**，连 `-c "print('hello')"` 都会挂起；真正能跑的是 `Libs\Python\Libs\Python\python3\python.exe`（3.7.6）。
+- **自带 `python37._pth` 里的 `..\api` 解析成 `...\python3\Api`**（Windows 大小写不敏感命中不到真实目录），必须显式 `sys.path.insert(0, r"d:\gjzq\ptrade_UAT\Libs\Python\api")`。
+- **`get_engine()`/`stocks_subscribe()`/`get_snapshot()` 在柜台未就绪时无限阻塞**（内置 90 秒重试循环），必须放子线程限时等待，否则脚本挂死。
+- **xtquant 官方支持 3.6~3.12，但当前安装的 250807 已带 cp313 原生扩展**（`xtpythonclient.cp313-win_amd64.pyd`），Python 3.13 可正常导入并返回 rc=-1（此前「3.13 报模块缺失」的结论不成立，已修正）。
+- **xtquant 找服务靠 `~/.xtquant/*/xtdata.cfg` 扫描 + 58610 默认端口**，不是靠 `userdata_mini` 里的配置；所以「端口不监听」= 极简服务没起 = 客户端没以极简模式登录。
+- **`XtMiniQmt.exe` 不能独立运行**：`bin.x64` 下有该 exe，但单独启动后不写 `userdata_mini/log`、不监听任何端口，秒退（依赖主程序下发登录态与配置）。
 
 **华泰柏瑞 ETF 数据源**（2026-11 接入，作为增强数据源，不替换行情主链路）：
 - 凭据：`secrets/credentials.json`（宿主机，`0600`）→ 只读挂载到容器 `/root/.htbr`；不进 git、不进镜像。
@@ -267,6 +331,8 @@ docker start tommyquant
 | `database is locked` | 并发写、WAL 文件 | 避免页面写库；重启释放 |
 | 磁盘增长过快 | 检查 `realtime_quote`、`news`、矩阵缓存 | 清理历史快照/新闻；删矩阵缓存 |
 | 内存占用高 | 因子缓存、矩阵 mmap | 重启容器；确认指纹稳定 |
+| 实时快照不更新 | Worker 日志有无 `rt_feed` 报错、是否交易时段 | 腾讯主源连续失败 3 次会自动切新浪；两源皆失败则降级旧链路并降频，看 5.1 与 `rt_feed.py` |
+| 探针脚本挂死 | 是否用了正确的解释器 | PTrade 探针必须用自带 3.7 解释器（`Libs\Python\Libs\Python\python3\python.exe`），用外层 `python3.exe` 会挂起；QMT 探针用 Python 3.6~3.13（当前 250807 版已支持 cp313） |
 
 手动一次性补全：
 

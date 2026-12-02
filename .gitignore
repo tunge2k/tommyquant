@@ -8,10 +8,16 @@ secrets/
 # ===== 数据与缓存 (体积大、可再生) =====
 data/*.db
 data/*.db-journal
+data/*.db.bak*
 data/*.pkl
+data/*.pkl.meta
 cache/
 *.log
 logs/
+
+# ===== 工具生成物 (本地索引, 不入库) =====
+.qoder/
+.trae/documents/
 
 # ===== 部署依赖包 (本地安装, 可重装) =====
 deploy_libs/
