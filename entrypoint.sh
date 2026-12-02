@@ -3,7 +3,7 @@ set -e
 
 echo "========================================"
 echo " 托米量化 · TommyQuant 启动"
-echo " 盘后补全: 交易日 ${CLOSE_HOUR:-15}:${CLOSE_MINUTE:-35} | 实时采样: ${RT_INTERVAL_SEC:-60}s"
+echo " 盘后补全: 交易日 ${CLOSE_HOUR:-15}:${CLOSE_MINUTE:-35} | 实时采样: 快频 ${RT_FAST_INTERVAL_SEC:-3}s (降级 ${RT_INTERVAL_SEC:-10}s)"
 echo "========================================"
 
 # 1. 后台启动每日更新 worker

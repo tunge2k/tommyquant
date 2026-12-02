@@ -2527,6 +2527,21 @@ def save_realtime(items: list[dict]) -> int:
     return len(items)
 
 
+def cleanup_realtime(keep_days: int = 2) -> int:
+    """清理过期的实时快照 (只保留最近 keep_days 天)
+
+    快照表按 ts 累积, 快频采集下每天可增百万行; 只保留近两日即可满足
+    "估值用当日快照" 的需求, 过期数据没有留存价值。
+    """
+    conn = get_conn()
+    cutoff = (datetime.now() - timedelta(days=keep_days)).strftime("%Y-%m-%d %H:%M:%S")
+    cur = conn.execute("DELETE FROM realtime_quote WHERE ts < ?", (cutoff,))
+    n = cur.rowcount
+    conn.commit()
+    conn.close()
+    return n
+
+
 def load_realtime_latest(symbols: list[str] = None) -> dict:
     """每只标的的最新一条快照"""
     conn = get_conn()

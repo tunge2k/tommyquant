@@ -196,7 +196,7 @@ update_worker._paper_loop (每 PAPER_INTERVAL_SEC=15s)
 
 | 环节 | 旧行为 | 新行为 |
 |---|---|---|
-| 快照入库 | 容器 `RT_INTERVAL_SEC=60`（代码默认 5 被覆盖） | `10` |
+| 快照入库 | 容器 `RT_INTERVAL_SEC=60`（代码默认 5 被覆盖） | 快频 `RT_FAST_INTERVAL_SEC=3`（rt_feed 多源）；降级档 `10` |
 | 模拟推进 | `PAPER_INTERVAL_SEC` 未设 → 60s | `15` |
 | 取价 | 异步刷新线程 join 超时/被节流 → 直接用库内旧快照成交 | 同步等待 ≤20s；拿不到新快照就**跳过本轮撮合**并记录原因 |
 | 快照年龄 | 不过滤 | 盘中只接受 `MAX_SNAPSHOT_AGE_SEC=90` 秒内的快照；估值场景不受限 |

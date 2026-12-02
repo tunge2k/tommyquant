@@ -9,6 +9,7 @@
   5. 实时订阅落库         —— 交易时段轮询快照, 支撑模拟交易
   6. 策略声明数据需求     —— 策略需要什么数据, 由策略自己声明, 系统按需补全
 """
+import logging
 import os
 import sys
 import threading
@@ -18,6 +19,11 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 import data_store
+
+logger = logging.getLogger("data_manager")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(name)s] %(levelname)s %(message)s")
 
 _CAL = None   # 交易日历缓存
 _CAL_TIMEOUT = 30   # 日历接口限时(秒)
@@ -1294,6 +1300,39 @@ def ensure_realtime(symbols: list[str] = None) -> int:
             "amount": it["amount"], "turnover": it["turnover"],
         })
     return data_store.save_realtime(items)
+
+
+def ensure_realtime_fast(symbols: list[str]) -> int:
+    """快频实时快照落库 (rt_feed 多源: 腾讯主源 + 新浪备源).
+
+    与 :func:`ensure_realtime` 的差别:
+    - 走 rt_feed 的熔断降级链, 单源故障自动切换;
+    - 时间戳用**本地到达时间** (上游时间语义不一致: 腾讯为快照时间,
+      新浪为最后成交时间且午休停更), 新鲜度判定以本地时间为准;
+    - 全源失败时退回 :func:`ensure_realtime` (新浪直连 → 全市场快照), 保证不断流。
+
+    返回落库条数。
+    """
+    if not symbols:
+        return 0
+    try:
+        import rt_feed
+    except Exception as e:
+        logger.warning(f"rt_feed 模块加载失败, 回退旧链路: {e}")
+        return ensure_realtime(symbols)
+
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        rows = rt_feed.fetch(list(symbols))
+    except Exception as e:
+        logger.warning(f"rt_feed 取数异常, 回退旧链路: {e}")
+        rows = []
+    if rows:
+        items = [dict(r, ts=ts) for r in rows]
+        return data_store.save_realtime(items)
+
+    # 多源全失败: 退回旧链路 (新浪直连 / 全市场快照)
+    return ensure_realtime(symbols)
 
 
 # ==================== 全球主要市场指数 (首页展示) ====================

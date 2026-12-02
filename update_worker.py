@@ -35,7 +35,8 @@ import news_fetcher
 
 CLOSE_HOUR = int(os.environ.get("CLOSE_HOUR", "15"))       # 盘后补全开始时间
 CLOSE_MINUTE = int(os.environ.get("CLOSE_MINUTE", "35"))
-RT_INTERVAL_SEC = int(os.environ.get("RT_INTERVAL_SEC", "5"))        # 实时快照间隔
+RT_INTERVAL_SEC = int(os.environ.get("RT_INTERVAL_SEC", "5"))        # 实时快照间隔(降级档)
+RT_FAST_INTERVAL_SEC = int(os.environ.get("RT_FAST_INTERVAL_SEC", "3"))  # 快频实时快照间隔(秒)
 GM_INTERVAL_SEC = int(os.environ.get("GM_INTERVAL_SEC", "5"))        # 全球市场刷新间隔(交易时段)
 GM_INTERVAL_IDLE = int(os.environ.get("GM_INTERVAL_IDLE", "300"))    # 全球市场刷新间隔(非交易时段)
 NEWS_INTERVAL_MIN = int(os.environ.get("NEWS_INTERVAL_MIN", "120"))  # 新闻间隔
@@ -229,6 +230,13 @@ def after_close(fundamentals: bool = False):
         warm_web_backtests(feat)
 
     _run_step("因子缓存预热", _warm, 1800)
+    # 实时快照表按 ts 累积, 快频采集下每天可增百万行; 只保留近两日
+    try:
+        n = data_store.cleanup_realtime(keep_days=2)
+        if n:
+            logger.info(f"清理过期实时快照 {n} 行")
+    except Exception as e:
+        logger.error(f"清理实时快照失败: {e}")
     logger.info("=== 盘后补全结束 ===")
 
 
@@ -359,6 +367,7 @@ def main():
     last_rt_time = None
     last_fund_week = None
     last_global_mkt_time = None
+    rt_fail_streak = 0               # 快频链路连续失败次数 (达阈值降级到旧链路)
     rt_busy = threading.Event()      # 实时快照是否仍在进行 (防止接口慢时线程堆积)
     gm_busy = threading.Event()      # 全球行情是否仍在进行
     close_busy = threading.Event()   # 盘后补全是否仍在进行
@@ -445,12 +454,23 @@ def main():
         finally:
             gm_busy.clear()
 
-    # 实时快照线程体: 只抓当前模拟持仓(最新一次选股)的标的, 走新浪直连避免东财限流
-    def _bg_realtime(syms):
+    # 实时快照线程体: 只抓当前模拟持仓(最新一次选股)的标的
+    # 正常走 rt_feed 快频多源 (腾讯主 + 新浪备); 快频链路连续失败时降级到旧链路
+    def _bg_realtime(syms, fast: bool):
+        nonlocal rt_fail_streak
         try:
-            n = data_manager.ensure_realtime(syms)
-            logger.info(f"实时快照入库 {n} 条 (标的 {len(syms)} 只)")
+            if fast:
+                n = data_manager.ensure_realtime_fast(syms)
+            else:
+                n = data_manager.ensure_realtime(syms)
+            if n > 0:
+                rt_fail_streak = 0
+            else:
+                rt_fail_streak += 1
+            logger.info(f"实时快照入库 {n} 条 (标的 {len(syms)} 只, "
+                        f"{'快频' if fast else '降级'})")
         except Exception as e:
+            rt_fail_streak += 1
             logger.error(f"实时快照异常: {e}")
         finally:
             rt_busy.clear()
@@ -481,8 +501,11 @@ def main():
 
             # 1. 交易时段: 实时快照落库 (模拟交易数据源)
             #    放到后台线程, 接口慢/卡住不会阻塞主循环; 上一轮未返回则跳过本轮
+            #    正常走快频多源 (rt_feed); 连续失败达阈值降级到旧链路 + 降频
             if data_manager.is_trading_time(now):
-                if last_rt_time is None or (now - last_rt_time).total_seconds() >= RT_INTERVAL_SEC:
+                degraded = rt_fail_streak >= 3
+                _iv = RT_INTERVAL_SEC if degraded else RT_FAST_INTERVAL_SEC
+                if last_rt_time is None or (now - last_rt_time).total_seconds() >= _iv:
                     last_rt_time = now
                     if rt_busy.is_set():
                         pass                      # 上一轮实时快照尚未返回
@@ -495,7 +518,7 @@ def main():
                                 picks[picks["pick_date"] == _latest]["symbol"].tolist()))
                         if syms:
                             rt_busy.set()
-                            threading.Thread(target=_bg_realtime, args=(syms,),
+                            threading.Thread(target=_bg_realtime, args=(syms, not degraded),
                                              name="realtime", daemon=True).start()
                         else:
                             logger.info("实时快照跳过: 暂无选股持仓")

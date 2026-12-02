@@ -39,7 +39,8 @@ services:
       - AUTO_DOWNLOAD_COUNT=0          # 0=全量自举(全部A股+ETF)
       - CLOSE_HOUR=15                  # 盘后补全开始时间
       - CLOSE_MINUTE=35
-      - RT_INTERVAL_SEC=10             # 交易时段实时快照间隔(秒)
+      - RT_FAST_INTERVAL_SEC=3          # 交易时段快频实时快照间隔(秒, rt_feed 多源)
+      - RT_INTERVAL_SEC=10             # 快频链路失败降级后的实时快照间隔(秒)
       - PAPER_INTERVAL_SEC=15          # 模拟交易推进间隔(秒)
       - NEWS_INTERVAL_MIN=120          # 新闻抓取间隔(分钟)
       - CHECK_INTERVAL=5               # 主循环间隔(秒)

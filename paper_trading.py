@@ -328,7 +328,7 @@ def _refresh_realtime(codes: list[str], min_interval: float = 5.0,
 
         def _work():
             try:
-                data_manager.ensure_realtime(list(codes))
+                data_manager.ensure_realtime_fast(list(codes))
                 ok["v"] = True
             except Exception as exc:
                 print(f"[paper] 实时行情刷新失败: {exc}", file=sys.stderr)

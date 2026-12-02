@@ -157,7 +157,8 @@ py -3.13 deploy_update.py --check  # 只验证
 |---|---|---|
 | `AUTO_DOWNLOAD_COUNT` | `0` | 0 = 全量自举 |
 | `CLOSE_HOUR` / `CLOSE_MINUTE` | `15` / `35` | 盘后补全时刻 |
-| `RT_INTERVAL_SEC` | `5`（compose 设 60） | 实时快照入库间隔 |
+| `RT_FAST_INTERVAL_SEC` | `3` | 快频实时快照入库间隔（rt_feed 多源） |
+| `RT_INTERVAL_SEC` | `5`（compose 设 10） | 快频链路降级后的实时快照入库间隔 |
 | `NEWS_INTERVAL_MIN` | `120` | 新闻抓取间隔 |
 | `CHECK_INTERVAL` | `5` | Worker 主循环间隔 |
 | `FUNDAMENTAL_WEEKDAY` | `4` | 财务刷新日（4 = 周五） |
