@@ -364,7 +364,6 @@ def main():
 
     last_close_date = None
     last_news_time = None
-    last_rt_time = None
     last_fund_week = None
     last_global_mkt_time = None
     rt_fail_streak = 0               # 快频链路连续失败次数 (达阈值降级到旧链路)
@@ -372,7 +371,8 @@ def main():
     gm_busy = threading.Event()      # 全球行情是否仍在进行
     close_busy = threading.Event()   # 盘后补全是否仍在进行
     logger.info(f"Worker 启动 | 盘后 {CLOSE_HOUR}:{CLOSE_MINUTE:02d} 补全 | "
-                f"实时 {RT_INTERVAL_SEC}s | 新闻 {NEWS_INTERVAL_MIN}min")
+                f"实时 快频 {RT_FAST_INTERVAL_SEC}s (降级 {RT_INTERVAL_SEC}s) | "
+                f"新闻 {NEWS_INTERVAL_MIN}min")
 
     # 模拟交易推进: 独立线程, 与补全/实时/行情互不阻塞
     def _paper_loop():
@@ -475,6 +475,42 @@ def main():
         finally:
             rt_busy.clear()
 
+    # 实时快照独立线程: 自行按 RT_FAST_INTERVAL_SEC 计时
+    # 放在主循环里会被 CHECK_INTERVAL(=5s) 量化, 拿不到秒级节拍
+    def _rt_loop():
+        while True:
+            try:
+                now = datetime.now()
+                if data_manager.is_trading_time(now):
+                    degraded = rt_fail_streak >= 3
+                    _iv = RT_INTERVAL_SEC if degraded else RT_FAST_INTERVAL_SEC
+                    if not rt_busy.is_set():
+                        picks = data_store.get_recent_picks(limit=200)
+                        syms = []
+                        if not picks.empty:
+                            _latest = picks["pick_date"].iloc[0]
+                            syms = sorted(set(
+                                picks[picks["pick_date"] == _latest]["symbol"].tolist()))
+                        if syms:
+                            rt_busy.set()
+                            threading.Thread(target=_bg_realtime, args=(syms, not degraded),
+                                             name="realtime", daemon=True).start()
+                        else:
+                            logger.info("实时快照跳过: 暂无选股持仓")
+                    time.sleep(_iv)
+                else:
+                    time.sleep(CHECK_INTERVAL)
+            except Exception as e:
+                logger.error(f"实时快照线程异常: {e}")
+                time.sleep(CHECK_INTERVAL)
+
+    try:
+        threading.Thread(target=_rt_loop, name="rt-loop", daemon=True).start()
+        logger.info(f"实时快照线程已启动 (快频 {RT_FAST_INTERVAL_SEC}s / "
+                    f"降级 {RT_INTERVAL_SEC}s)")
+    except Exception as e:
+        logger.error(f"实时快照线程启动失败: {e}")
+
     # 盘后补全线程体: 多步外部同步, 每步限时 (见 after_close)
     def _bg_after_close(fundamentals: bool = False):
         try:
@@ -499,29 +535,8 @@ def main():
             today = now.date()
             today_str = now.strftime("%Y-%m-%d")
 
-            # 1. 交易时段: 实时快照落库 (模拟交易数据源)
-            #    放到后台线程, 接口慢/卡住不会阻塞主循环; 上一轮未返回则跳过本轮
-            #    正常走快频多源 (rt_feed); 连续失败达阈值降级到旧链路 + 降频
-            if data_manager.is_trading_time(now):
-                degraded = rt_fail_streak >= 3
-                _iv = RT_INTERVAL_SEC if degraded else RT_FAST_INTERVAL_SEC
-                if last_rt_time is None or (now - last_rt_time).total_seconds() >= _iv:
-                    last_rt_time = now
-                    if rt_busy.is_set():
-                        pass                      # 上一轮实时快照尚未返回
-                    else:
-                        picks = data_store.get_recent_picks(limit=200)
-                        syms = []
-                        if not picks.empty:
-                            _latest = picks["pick_date"].iloc[0]
-                            syms = sorted(set(
-                                picks[picks["pick_date"] == _latest]["symbol"].tolist()))
-                        if syms:
-                            rt_busy.set()
-                            threading.Thread(target=_bg_realtime, args=(syms, not degraded),
-                                             name="realtime", daemon=True).start()
-                        else:
-                            logger.info("实时快照跳过: 暂无选股持仓")
+            # 1. 实时快照落库由独立的 _rt_loop 线程负责 (见上),
+            #    主循环不参与, 避免节拍被 CHECK_INTERVAL 量化、也避免重复拉取
 
             # 2. 盘后: 当日K线补全 (后台线程执行, 多步限时合计可能数十分钟,
             #    不能阻塞主循环; 上一轮未结束则不重复触发)
