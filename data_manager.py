@@ -58,9 +58,18 @@ def _timed_call(fn, timeout: float, tag: str):
 
 
 def _ak_calendar() -> list[str]:
-    """主源: 新浪全历史交易日历 (akshare)"""
+    """主源: 新浪全历史交易日历 (akshare)
+
+    接口在 akshare 1.20.45 更名: tool_trade_date_hist_sina -> calendar_trade_date_hist_sina。
+    容器锁 1.20.63 (新名), 本地开发环境可能是旧版 (旧名), 故按新旧顺序探测。
+    """
     import akshare as ak
-    df = ak.tool_trade_date_hist_sina()
+    fn = getattr(ak, "calendar_trade_date_hist_sina", None) or \
+        getattr(ak, "tool_trade_date_hist_sina", None)
+    if fn is None:
+        raise AttributeError("akshare 未提供交易日历接口 "
+                             "(calendar_trade_date_hist_sina / tool_trade_date_hist_sina)")
+    df = fn()
     return pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
 
 
