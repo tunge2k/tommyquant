@@ -51,6 +51,12 @@ services:
       - ZZSHARE_TOKEN=${ZZSHARE_TOKEN:-}
       # ---- TickPlus 按日全市场日线快补 (值取宿主 .env, 未配置时跳过) ----
       - TICKPLUS_TOKEN=${TICKPLUS_TOKEN:-}
+      # ---- 掘金量化 gRPC 数据源 (值取宿主 .env, 未配置时整层跳过) ----
+      - GM_TOKEN=${GM_TOKEN:-}
+      - GM_ENABLED=${GM_ENABLED:-1}
+      - GM_HOSTS=${GM_HOSTS:-47.106.123.34:7521,112.74.194.96:7071}
+      - GM_CONCURRENCY=${GM_CONCURRENCY:-16}
+      - GM_TIMEOUT=${GM_TIMEOUT:-30}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3).status==200 else 1)"]
       interval: 30s

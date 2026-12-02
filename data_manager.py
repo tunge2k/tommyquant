@@ -283,6 +283,72 @@ def _trading_days_between(gs: str, ge: str) -> list[str]:
             for d in pd.date_range(_norm_day(gs), _norm_day(ge)) if d.weekday() < 5]
 
 
+def _split_kind(syms: list[str]) -> tuple[list[str], list[str]]:
+    """按代码前缀分流 ETF / 个股 (掘金复权口径不同: 个股前复权, ETF 不复权)"""
+    etf, stock = [], []
+    for s in syms:
+        code = s[2:] if s.startswith(("sh", "sz", "bj")) else s
+        (etf if code.startswith(("51", "56", "58", "15")) else stock).append(s)
+    return etf, stock
+
+
+def _gm_fill_gaps(plan: dict) -> tuple[int, dict]:
+    """掘金梯队: 按精确区间补缺口, 返回 (写入行数, 仍缺失的 plan)
+
+    掘金支持 start_time/end_time 精确区间, 无需拉全历史再裁剪, 因此不受
+    「缺口 ≤12 个交易日」限制。未补上的缺口交回给后续梯队 (TickPlus → 通达信
+    → 逐只 akshare), 实现自动降级。
+    """
+    gm = None
+    try:
+        import gm_source
+        gm = gm_source
+    except Exception:
+        return 0, plan
+    if not gm.available():
+        return 0, plan
+    rows = 0
+    remain: dict = {}
+    for (gs, ge), syms in plan.items():
+        etf, stock = _split_kind(syms)
+        done = set()
+        for kind, group in (("etf", etf), ("stock", stock)):
+            if not group:
+                continue
+            got = data_store.gm_update_bars(group, kind, gs, ge)
+            rows += sum(got.values())
+            done.update(got.keys())
+        left = [s for s in syms if s not in done]
+        if left:
+            remain[(gs, ge)] = left
+    return rows, remain
+
+
+def _gm_fill_holes(kind: str, days: list[str]) -> int:
+    """修补库内「中间空洞」→ 返回写入行数
+
+    覆盖率索引只能表达首尾区间, 表达不了「中间缺某几天」; 库内这类洞有近
+    3000 个 (新浪 ETF 当天未出等), 会让均线/动量算错。掘金按精确区间取数,
+    正好能补这类洞 (gm_update_bars 内部只写库内缺失的日期, 已有行不动)。
+
+    只修补**最近窗口**内的洞 (D2 决策「历史不动」), 避免一次性回补全历史。
+    """
+    if not days:
+        return 0
+    holes = data_store.find_bar_holes(kind, days)
+    if not holes:
+        return 0
+    rows = 0
+    # 按「缺失日期集合」分组: 同一组缺失同样的日子 → 共用一次区间请求
+    groups: dict[tuple, list[str]] = {}
+    for s, miss in holes.items():
+        groups.setdefault(tuple(miss), []).append(s)
+    for miss, syms in groups.items():
+        got = data_store.gm_update_bars(syms, kind, miss[0], miss[-1])
+        rows += sum(got.values())
+    return rows
+
+
 def _tickplus_fill_small_gaps(symbols: list[str], plan: dict) -> int:
     """缺口区间 ≤12 个交易日时, 用 TickPlus 按日全市场每日期一次调用快补
 
@@ -317,14 +383,21 @@ def ensure_bars(symbols: list[str], start: str, end: str,
     """
     p = plan_bars(symbols, start, end)
     plan = p["plan"]
-    # 小缺口先走 TickPlus 按日全市场快补 (每日期 1 次调用), 补齐后重新规划;
-    # 剩余缺口 (新上市/历史缺失) 仍走原逐只路径
+    # 梯队 1: 掘金 (精确区间, 主源); 梯队 2: TickPlus 按日全市场快补
+    # (每日期 1 次调用); 梯队 3: 通达信; 剩余仍走原逐只路径
     bulk_rows = 0
     if plan:
-        bulk_rows = _tickplus_fill_small_gaps(symbols, plan)
-        if bulk_rows:
+        gm_rows, plan = _gm_fill_gaps(plan)
+        bulk_rows += gm_rows
+        if gm_rows:
             p = plan_bars(symbols, start, end)   # coverage 已前移
             plan = p["plan"]
+        if plan:
+            tp_rows = _tickplus_fill_small_gaps(symbols, plan)
+            bulk_rows += tp_rows
+            if tp_rows:
+                p = plan_bars(symbols, start, end)
+                plan = p["plan"]
     if not plan:
         return {"downloaded": 0, "rows": bulk_rows, "skipped": p["skipped"]}
 
@@ -1895,4 +1968,54 @@ def after_close_sync(progress_cb=None, fundamentals: bool = False) -> dict:
     out = {"bars": r, "trade_date": end}
     if fundamentals:
         out["fundamental"] = ensure_fundamentals(quarters=1)
+    out.update(gm_extras_sync())
+    out["holes"] = gm_fill_holes_recent()
+    return out
+
+
+def gm_fill_holes_recent(window: int = 30) -> dict:
+    """修补最近窗口内的库内「中间空洞」
+
+    覆盖率索引只表达首尾区间, 库内实际存在「中间缺某几天」的洞 (新浪 ETF
+    当天未出等), 会让均线/动量算错。掘金按精确区间取数可补这类洞。
+
+    只修最近 window 个交易日 (D2 决策「历史不动」), 不回补全历史。
+    """
+    out = {"etf": 0, "stock": 0}
+    try:
+        import gm_source
+        if not gm_source.available():
+            return out
+    except Exception:
+        return out
+    cal = trading_days()
+    if not cal:
+        return out
+    days = cal[-window:]
+    for kind in ("etf", "stock"):
+        try:
+            out[kind] = _gm_fill_holes(kind, days)
+        except Exception as e:
+            print(f"[data_manager] 掘金空洞修补({kind})失败: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+    return out
+
+
+def gm_extras_sync() -> dict:
+    """掘金附加数据同步: ETF 分红 + 复权因子 (失败只记日志, 不影响行情同步)
+
+    - 分红: 掘金给单次每股分红, 按日期升序累加成库内的「累计分红」口径
+    - 复权因子: 标的级快照, 一天一次足够; 用途是为 ETF 份额折算提供权威校验
+    """
+    out = {"gm_dividends": 0, "gm_adj_factors": 0}
+    try:
+        etfs = [s for s, _ in data_store.get_etf_codes()]
+        if etfs:
+            out["gm_dividends"] = data_store.gm_update_dividends(etfs)
+    except Exception as e:
+        print(f"[data_manager] 掘金分红同步失败: {type(e).__name__}: {e}", file=sys.stderr)
+    try:
+        out["gm_adj_factors"] = data_store.gm_update_adj_factors()
+    except Exception as e:
+        print(f"[data_manager] 掘金复权因子同步失败: {type(e).__name__}: {e}", file=sys.stderr)
     return out

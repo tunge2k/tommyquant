@@ -29,6 +29,8 @@ FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
          "macro_source.py", "rt_feed.py",
          "custom_strategy.py",
          "world_map_countries.py",
+         "gm_source.py",
+         "gm_proto/__init__.py", "gm_proto/descriptors.py",
          "entrypoint.sh",
          "Dockerfile", "docker-compose.yml", "requirements.txt",
          "vectorbt_etf_backtest.py", "docs/vectorbt_etf_strategy.md",
@@ -117,10 +119,10 @@ _local_env = {}
 if os.path.exists(_env_local):
     with open(_env_local, encoding="utf-8") as _fh:
         for _line in _fh:
-            for _k in ("THS_API_KEY", "ZZSHARE_TOKEN", "TICKPLUS_TOKEN"):
+            for _k in ("THS_API_KEY", "ZZSHARE_TOKEN", "TICKPLUS_TOKEN", "GM_TOKEN"):
                 if _line.strip().startswith(_k + "="):
                     _local_env[_k] = _line.split("=", 1)[1].strip().strip('"').strip("'")
-for _k in ("THS_API_KEY", "ZZSHARE_TOKEN", "TICKPLUS_TOKEN"):
+for _k in ("THS_API_KEY", "ZZSHARE_TOKEN", "TICKPLUS_TOKEN", "GM_TOKEN"):
     _v = _local_env.get(_k, "")
     if _v:
         if run(f"grep -q '^{_k}=' {REMOTE_DIR}/.env 2>/dev/null && echo yes || echo no") == "yes":

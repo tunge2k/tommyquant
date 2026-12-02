@@ -42,6 +42,8 @@ COPY rt_feed.py .
 COPY custom_strategy.py .
 COPY world_map_countries.py .
 COPY vectorbt_etf_backtest.py .
+COPY gm_source.py .
+COPY gm_proto ./gm_proto
 COPY docs/vectorbt_etf_strategy.md ./docs/vectorbt_etf_strategy.md
 COPY vendor ./vendor
 COPY entrypoint.sh .

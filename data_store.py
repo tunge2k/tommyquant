@@ -378,6 +378,16 @@ def init_db():
         updated_at  TEXT
     );
 
+    -- ===== 掘金复权因子 (标的级快照, 非时序) =====
+    -- 掘金 GetInstruments 返回的 adj_factor 是当前值, 一天一次即可;
+    -- 用途: 为 ETF 份额折算提供权威校验 (替代 _adjust_fund_splits 的启发式推断)
+    CREATE TABLE IF NOT EXISTS gm_adj_factor (
+        symbol      TEXT PRIMARY KEY,   -- 项目符号: sh600519
+        adj_factor  REAL,               -- 掘金权威复权因子
+        sec_type    INTEGER,            -- 1=股票 2=ETF 3=指数 7=可转债 8=其它
+        updated_at  TEXT
+    );
+
     -- ETF 名称 (选品池按名称识别「跨境/港股」)
     CREATE TABLE IF NOT EXISTS etf_name (
         symbol      TEXT PRIMARY KEY,
@@ -1638,6 +1648,257 @@ def tickplus_update_daily(trade_date: str, kind: str = "etf",
                        {sym: (trade_date, trade_date, len(recs))
                         for sym, recs in buckets.items()})
     return n
+
+
+# ==================== 掘金量化数据源 (直连云端 gRPC) ====================
+
+def _gm_source():
+    """延迟导入 gm_source (避免无 grpcio 环境导入即失败)"""
+    try:
+        import gm_source
+        return gm_source
+    except Exception:
+        return None
+
+
+def gm_update_bars(symbols: list[str], kind: str, start: str, end: str) -> dict[str, int]:
+    """掘金按**精确区间**补全日线, 返回 {symbol: 写入行数}
+
+    掘金 GetHistoryBars 支持 start_time/end_time, 无需拉全历史再裁剪 —— 这是
+    相对 akshare 逐只路径的核心优势。
+
+    口径: 个股前复权 (adjust=1, 与库内 akshare qfq 一致); ETF 不复权
+    (adjust=0, 与库内新浪原值一致)。不可用/失败返回空字典, 由调用方降级。
+    """
+    gm = _gm_source()
+    if gm is None or not gm.available():
+        return {}
+    syms = [s for s in dict.fromkeys(symbols) if s]
+    if not syms:
+        return {}
+    start, end = _norm_day(start), _norm_day(end)
+    try:
+        rows = gm.fetch_daily_bars_bulk(syms, kind, start, end)
+    except Exception:
+        return {}
+    if not rows:
+        return {}
+    buckets: dict[str, list] = {}
+    for r in rows:
+        if not r.get("date") or not r.get("close"):
+            continue
+        buckets.setdefault(r["symbol"], []).append(r)
+    if not buckets:
+        return {}
+    # 只写库内缺失的交易日: 已有历史行不动 (D2 决策「历史不动」)
+    # → 既有回测结论逐日不变; gm 只负责补缺口与日常增量
+    buckets = _filter_missing_bars(buckets)
+    if not buckets:
+        return {}
+    upsert_bars_batch(buckets, asset_type=kind)
+    coverage_set_batch("daily_bar",
+                       {sym: (min(x["date"] for x in recs),
+                              max(x["date"] for x in recs), len(recs))
+                        for sym, recs in buckets.items()})
+    return {sym: len(recs) for sym, recs in buckets.items()}
+
+
+def _filter_missing_bars(buckets: dict) -> dict:
+    """剔除库内已存在的 (symbol, date), 只保留缺口行"""
+    syms = list(buckets.keys())
+    if not syms:
+        return {}
+    marks = ",".join("?" * len(syms))
+    conn = get_conn()
+    try:
+        existing = set()
+        for sym, recs in buckets.items():
+            dates = [r["date"] for r in recs]
+            if not dates:
+                continue
+            dmarks = ",".join("?" * len(dates))
+            rows = conn.execute(
+                f"SELECT date FROM daily_bar WHERE symbol=? AND date IN ({dmarks})",
+                [sym] + dates).fetchall()
+            existing.update(r[0] for r in rows)
+    finally:
+        conn.close()
+    out = {}
+    for sym, recs in buckets.items():
+        left = [r for r in recs if r["date"] not in existing]
+        if left:
+            out[sym] = left
+    return out
+
+
+def gm_update_daily(date: str, kind: str = "etf",
+                    only: set | None = None) -> int:
+    """掘金补某一日的日线, 返回写入行数
+
+    与 tickplus_update_daily 同签名语义 (kind/only 过滤)。盘后当日增量用。
+    """
+    date = _norm_day(date)
+    symbols = _gm_target_symbols(kind, only)
+    if not symbols:
+        return 0
+    return sum(gm_update_bars(symbols, kind, date, date).values())
+
+
+def _gm_target_symbols(kind: str, only: set | None) -> list[str]:
+    """掘金补数目标标的清单
+
+    only 非空时只取交集; 否则取库内该 kind 的全部标的。
+    """
+    conn = get_conn()
+    try:
+        if only:
+            syms = [s for s in only if s]
+            if not syms:
+                return []
+            marks = ",".join("?" * len(syms))
+            rows = conn.execute(
+                f"SELECT DISTINCT symbol FROM daily_bar WHERE symbol IN ({marks})",
+                syms).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT symbol FROM daily_bar WHERE asset_type=?",
+                (kind,)).fetchall()
+    finally:
+        conn.close()
+    return sorted(r[0] for r in rows if r and r[0])
+
+
+def gm_update_dividends(symbols: list[str]) -> int:
+    """掘金分红同步到 etf_dividend (除息日 + 累计分红口径), 返回写入行数
+
+    掘金给「单次每股分红」(cash_div), 库内 etf_dividend 是「自成立以来累计分红」
+    (cum_div) → 按日期升序累加换算。个股 dividend 表是报告期口径, 不写入。
+    """
+    gm = _gm_source()
+    if gm is None or not gm.available():
+        return 0
+    syms = [s for s in dict.fromkeys(symbols) if s]
+    if not syms:
+        return 0
+    ts = datetime.now().isoformat(timespec="seconds")
+    rows: list[tuple] = []
+    synced: list[tuple] = []
+    for sym in syms:
+        try:
+            events = gm.fetch_dividends(sym)
+        except Exception:
+            continue
+        if not events:
+            # 无分红也要留痕, 否则每天重复请求
+            synced.append((sym, 0, ts))
+            continue
+        cum = 0.0
+        n = 0
+        for ev in events:
+            cash = ev.get("cash_div")
+            if cash is None:
+                continue
+            cum += float(cash)
+            rows.append((sym, ev["date"], round(cum, 6), ts))
+            n += 1
+        synced.append((sym, n, ts))
+    if not rows and not synced:
+        return 0
+    conn = get_conn()
+    try:
+        if rows:
+            conn.executemany(
+                "INSERT OR REPLACE INTO etf_dividend (symbol, date, cum_div, updated_at) "
+                "VALUES (?,?,?,?)", rows)
+        conn.executemany(
+            "INSERT OR REPLACE INTO etf_dividend_sync (symbol, events, updated_at) "
+            "VALUES (?,?,?)", synced)
+        conn.commit()
+    finally:
+        conn.close()
+    invalidate_stats()
+    return len(rows)
+
+
+def gm_update_adj_factors() -> int:
+    """掘金复权因子同步到 gm_adj_factor, 返回写入条数
+
+    标的级快照 (当前值), 一天一次即可。用途: 为 ETF 份额折算提供权威校验,
+    替代 _adjust_fund_splits 的启发式推断 (本期只做校验告警, 不改推断逻辑)。
+    """
+    gm = _gm_source()
+    if gm is None or not gm.available():
+        return 0
+    try:
+        items = gm.fetch_instruments()
+    except Exception:
+        return 0
+    if not items:
+        return 0
+    ts = datetime.now().isoformat(timespec="seconds")
+    rows = [(it["symbol"], it.get("adj_factor"), it.get("sec_type"), ts)
+            for it in items if it.get("symbol") and it.get("adj_factor")]
+    if not rows:
+        return 0
+    conn = get_conn()
+    try:
+        conn.executemany(
+            "INSERT OR REPLACE INTO gm_adj_factor (symbol, adj_factor, sec_type, updated_at) "
+            "VALUES (?,?,?,?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return len(rows)
+
+
+def gm_adj_factor_map() -> dict[str, float]:
+    """{sh600519: adj_factor} — 掘金权威复权因子, 无记录返回空字典"""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT symbol, adj_factor FROM gm_adj_factor "
+            "WHERE adj_factor IS NOT NULL").fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    conn.close()
+    return {r[0]: float(r[1]) for r in rows}
+
+
+def find_bar_holes(kind: str, trading_days: list[str]) -> dict[str, list[str]]:
+    """检测库内日线的「中间空洞」→ {symbol: [缺失交易日, ...]}
+
+    覆盖率索引 (data_coverage) 只记录首尾区间, 无法表达「中间缺某几天」。
+    实际库内存在大量这种洞 (新浪 ETF 当天未出等), 会让均线/动量算错。
+
+    只统计**已有历史的标的**: 上市前/退市后的空白不算空洞。
+    """
+    if not trading_days:
+        return {}
+    conn = get_conn()
+    try:
+        spans = {r[0]: (r[1], r[2]) for r in conn.execute(
+            "SELECT symbol, MIN(date), MAX(date) FROM daily_bar "
+            "WHERE asset_type=? GROUP BY symbol", (kind,)).fetchall()}
+        if not spans:
+            return {}
+        d0, d1 = trading_days[0], trading_days[-1]
+        have: dict[str, set] = {}
+        for r in conn.execute(
+                "SELECT symbol, date FROM daily_bar WHERE asset_type=? AND date>=? AND date<=?",
+                (kind, d0, d1)):
+            have.setdefault(r[0], set()).add(r[1])
+    finally:
+        conn.close()
+    holes = {}
+    for s, (first, last) in spans.items():
+        d = have.get(s)
+        if d is None:
+            continue
+        # 只认「中间洞」: 上市前 (早于首根) 与退市后 (晚于末根) 不算
+        miss = [x for x in trading_days if x not in d and first < x < last]
+        if miss:
+            holes[s] = miss
+    return holes
 
 
 # ==================== 通达信官网盘后包 (TickPlus 备胎) ====================

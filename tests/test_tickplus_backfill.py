@@ -171,6 +171,7 @@ class TestEnsureBarsBulk(unittest.TestCase):
         p1 = {"plan": {("2026-11-28", "2026-12-01"): ["sh510500"]}, "skipped": 5, "total": 6}
         p2 = {"plan": {}, "skipped": 6, "total": 6}
         with mock.patch.object(dm, "plan_bars", side_effect=[p1, p2]), \
+                mock.patch.object(dm, "_gm_fill_gaps", return_value=(0, p1["plan"])), \
                 mock.patch.object(dm, "_tickplus_fill_small_gaps",
                                   return_value=42) as m_bulk, \
                 mock.patch.object(ds, "download_etf_one") as m_dl, \
@@ -185,6 +186,7 @@ class TestEnsureBarsBulk(unittest.TestCase):
         """bulk 为 0 (无 token 等) → 原逐只路径照常"""
         p1 = {"plan": {("2026-11-28", "2026-12-01"): ["sh510500"]}, "skipped": 5, "total": 6}
         with mock.patch.object(dm, "plan_bars", return_value=p1), \
+                mock.patch.object(dm, "_gm_fill_gaps", return_value=(0, p1["plan"])), \
                 mock.patch.object(dm, "_tickplus_fill_small_gaps", return_value=0), \
                 mock.patch.object(ds, "download_etf_one",
                                   return_value=("sh510500", 7)) as m_dl, \
