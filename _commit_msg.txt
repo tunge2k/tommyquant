@@ -1,10 +1,1 @@
-模拟盘成交迟钝修复: 快照落库60s→10s, 推进间隔60s→15s, 盘中只接受90s内新鲜快照且过期不撮合, 网格/调仓加连续两轮同向去抖
-
-- Dockerfile/compose: RT_INTERVAL_SEC 60→10, 新增 PAPER_INTERVAL_SEC=15
-- paper_trading: _refresh_realtime 改为同步等待(≤20s)并返回是否刷新成功, 拿不到新快照则本轮跳过撮合并记录原因
-- paper_trading: _price_map 新增严格模式(MAX_SNAPSHOT_AGE_SEC=90), 过期/缺失标的不退回收盘价参与阈值判定
-- paper_trading: 网格/调仓加触发去抖(SIGNAL_CONFIRM_ROUNDS=2), paper_position 新增 sig_dir/sig_cnt
-- paper_trading: 估值场景缺价退回最新收盘价, 避免总资产失真
-- data_store: paper_position 新增 sig_dir/sig_cnt 两列及 ALTER 迁移
-- docs: 02 架构补模拟撮合链路, 04 策略登记快照新鲜度与去抖口径, 05 运维更新环境变量
-- tests: 新增快照过期过滤、快照年龄解析、去抖重置等用例
+文档同步: 补充实时快照独立线程调度与快照表增长口径
