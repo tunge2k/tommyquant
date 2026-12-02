@@ -18,6 +18,7 @@ logs/
 # ===== 工具生成物 (本地索引, 不入库) =====
 .qoder/
 .trae/documents/
+_commit_msg.txt
 
 # ===== 部署依赖包 (本地安装, 可重装) =====
 deploy_libs/
