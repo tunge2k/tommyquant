@@ -1,7 +1,7 @@
 # DESIGN_掘金数据源接入
 
 > 6A 阶段 2（Architect）· 输入：`ALIGNMENT_掘金数据源接入.md` + `CONSENSUS_掘金数据源接入.md`
-> 生成时间：2026-12-02 · 状态：待阶段 3 拆分
+> 生成时间：2026-12-02 · 状态：**已实施**（阶段 5 回写见 §9「实施结果对照」）
 
 ## 0. 用户已拍板的口径（设计必须遵守）
 
@@ -73,66 +73,126 @@ gm_source.py
 ├── 对外接口
 │   ├── available() -> bool                     凭据是否存在
 │   ├── fetch_daily_bars(symbol, kind, start, end) -> list[dict]
-│   ├── fetch_daily_bars_bulk(symbols, kind, start, end) -> list[dict]  # 并发
-│   ├── fetch_dividends(symbol, start, end) -> list[dict]
-│   ├── fetch_adj_factors() -> dict[str, float]   # 全市场一次
+│   ├── fetch_daily_bars_bulk(symbols, kind, start, end, workers=None) -> list[dict]  # 并发
+│   ├── fetch_dividends(symbol, start="", end="") -> list[dict]
+│   ├── fetch_adj_factors(exchanges=None) -> dict[str, float]   # 全市场一次
+│   ├── fetch_instruments(exchanges=None) -> list[dict]
 │   └── fetch_trading_dates(exchange, start, end) -> list[str]
 └── 异常
     └── SourceError（复用项目既有异常语义，与 htbr_source 一致）
 ```
 
-### 1.3 协议层生成：`gm_proto/`
+### 1.3 协议层生成：`gm_proto/`（**实施中方案变更，见下方「方案变更记录」**）
 
-**不安装 gm 包**，用 `grpcio-tools` 从 gm 官方 `.proto` 重新生成，避免 `protobuf<4` 与 streamlit `protobuf>=5.26.1` 的冲突。
+**不安装 gm 包**，也**不安装 grpcio-tools**，改为「内嵌描述符字节 + 运行时动态构建消息类」，
+避免 `protobuf<4` 与 streamlit `protobuf>=5.26.1` 的冲突，且跨 protobuf 版本通用。
 
-需要的三组 proto（来源：gm SDK 的 `gm/pb/*.proto`）：
+#### 1.3.1 原始方案（已被推翻）
+
+用 `grpcio-tools` 从 gm 官方 `.proto` 重新生成 `_pb2.py`。**推翻原因**（实施中实测）：
+
+- gm 的 wheel 包内**不含 `.proto` 源文件**，只有旧式预生成的 `_pb2.py`
+  （`_descriptor.FileDescriptor(...)` 构造式），与 protobuf 4+ 的
+  `AddSerializedFile` 机制不兼容 → 无法直接复用。
+- 官方 `.proto` 源需另行获取，版本与 wheel 内实现可能不一致。
+- `grpcio-tools` 会把 protobuf 钉到 4.x/5.x 区间，与容器内 streamlit 要求的
+  `protobuf>=5.26.1,<8` 存在二次冲突风险。
+
+#### 1.3.2 最终方案（已实施并验证）
+
+```
+gm_proto/
+├── __init__.py      # DescriptorPool 动态构建 + 消息类导出
+└── descriptors.py   # base64 内嵌 5 个 proto 的 FileDescriptorProto.serialized_pb
+```
+
+流程：
+
+1. **一次性抽取**（生成期，本地执行，不入库依赖）：
+   以 `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` 从 gm wheel 的 `_pb2.py` 中
+   逐个取出 `DESCRIPTOR.serialized_pb` 字节 → base64 内嵌进 `descriptors.py`。
+   （纯 python 实现可绕过 protobuf 版本对 `_descriptor` 构造式的限制。）
+2. **运行时构建**：
+   `descriptor_pool.DescriptorPool()` → 注入 `timestamp.proto`（`timestamp_pb2.DESCRIPTOR`）
+   + 5 个内嵌 proto（按依赖顺序：tradetime → common → history → data → fundamental）
+   → `message_factory.GetMessageClass(pool.FindMessageTypeByName(full_name))`。
+   protobuf 3.x 走 `MessageFactory(pool).GetPrototype(desc)` 兜底。
+3. **gRPC 调用**：不走 `*_pb2_grpc` 桩，用 `channel.unary_unary("/包.服务/方法")` 通用调用，
+   `request_serializer=lambda m: m.SerializeToString()`（**必须是包装函数**，
+   否则 protobuf 3.20.3 的绑定方法会被 grpc 当作 unbound 再塞一个 message → 参数数量错误）。
+
+**需要的 5 组 proto**：
 
 | proto | 用途 | 关键 message |
 |---|---|---|
+| `tradetime.proto` | 交易时间结构 | `TradingTime`（被 common 依赖） |
+| `common.proto` | 公共结构 | `InstrumentInfo` 等 |
 | `history.proto` | 日线 | `GetHistoryBarsReq` |
-| `data.proto` | 日线/分红/合约响应 | `Bars`、`Dividends`、`Instruments` |
-| `fundamental.proto` | 分红/合约/日历 | `GetDividendsReq`、`GetInstrumentsReq`、`GetTradingDatesReq` |
+| `data.proto` | 日线/分红/合约响应 | `Bars`、`Dividend`、`Dividends`、`Instrument`、`Instruments` |
+| `fundamental.proto` | 分红/合约/日历 | `GetDividendsReq`、`GetInstrumentsReq`、`GetTradingDatesReq`/`Rsp` |
 
-**生成流程**（一次性，产物入库）：
-```bash
-pip install grpcio-tools
-python -m grpc_tools.protoc -I <gm_proto_src> --python_out=gm_proto --grpc_python_out=gm_proto \
-    history.proto data.proto fundamental.proto
-```
-生成后 `gm_proto/__init__.py` 统一导出所需符号，避免 `import gm_proto.history_pb2` 的相对导入问题。
+**依赖**：`grpcio`（必需，已锁 `1.76.0`）+ `protobuf>=5.26.1,<8`。
+**不引入** `gm`、`grpcio-tools`。
 
-**依赖**：`grpcio`（必需）、`grpcio-tools`（仅生成期需要，**不进 requirements.txt**，生成后即可卸载）。
+### 1.4 与现有代码的接入点（实际实施版）
 
-### 1.4 与现有代码的接入点（精确到函数）
-
-| 文件 | 函数 | 改动 |
+| 文件 | 函数 | 实际改动 |
 |---|---|---|
-| `data_store.py` | 新增 `gm_update_daily(date, kind, only=None)` | 与 `tickplus_update_daily` 同签名语义；返回落库行数 |
-| `data_store.py` | 新增 `gm_update_dividends(symbols)` | 写 `etf_dividend` / `dividend` |
-| `data_store.py` | 新增 `gm_update_adj_factors()` | 写新表 `gm_adj_factor` |
+| `data_store.py` | 新增 `gm_update_bars(symbols, kind, start, end)` | **精确区间**按标的取数 → 只写库内缺失行 → `upsert_bars_batch` + `coverage_set_batch`；返回 `{symbol: 写入行数}` |
+| `data_store.py` | 新增 `gm_update_daily(date, kind, only=None)` | 单日补数（与 `tickplus_update_daily` 同签名语义） |
+| `data_store.py` | 新增 `gm_update_dividends(symbols)` | 写 `etf_dividend`（单次→累计换算）+ `etf_dividend_sync` 留痕 |
+| `data_store.py` | 新增 `gm_update_adj_factors()` / `gm_adj_factor_map()` | 写新表 `gm_adj_factor` |
+| `data_store.py` | 新增 `find_bar_holes(kind, trading_days)` | 检测库内「**中间空洞**」（覆盖率索引表达不了的缺日） |
 | `data_store.py` | `init_db()` | 新增 `gm_adj_factor` 建表 |
-| `data_manager.py` | `_tickplus_fill_small_gaps()` | 改为 `_fill_small_gaps()`：先试 gm，失败转 tickplus→tdx（原函数体保留） |
-| `data_manager.py` | `ensure_bars()` | 调用点改名 + 新增 gm 优先的日线快补分支 |
-| `data_manager.py` | `after_close_sync()` | 新增「掘金日线快补」步骤 + 分红/复权因子同步步骤 |
+| `data_manager.py` | 新增 `_gm_fill_gaps(plan)` | **独立 gm 梯队**，不塞进 `_tickplus_fill_small_gaps` 内部（见下方变更记录 CH-2） |
+| `data_manager.py` | 新增 `_gm_fill_holes(kind, days)` / `gm_fill_holes_recent(window=30)` | 中间空洞修补（只修最近 30 个交易日） |
+| `data_manager.py` | `ensure_bars()` | 梯队顺序：gm → 重规划 → `_tickplus_fill_small_gaps` → 重规划 → 原逐只路径 |
+| `data_manager.py` | `after_close_sync()` | 新增 `gm_extras_sync()`（分红 + 复权因子）与 `gm_fill_holes_recent()` 两步 |
+| `data_manager.py` | `_tickplus_fill_small_gaps()` | **函数名与签名完全不变**（红线） |
 
-**关键约束**：`_tickplus_fill_small_gaps()` 改名会牵动调用方。设计上**保留原函数名不动**，在其**内部最前面**插入 gm 梯队——这样 diff 最小、回归风险最低。
+**关键约束**：`_tickplus_fill_small_gaps()` 函数名与签名不动 → 现有调用方零改动。
 
-### 1.5 数据流：日线增量
+### 1.5 数据流：日线增量（实际实施版）
 
 ```
-ensure_bars(plan)
+ensure_bars(symbols, start, end)
   │
-  ├─ [新] gm_daily_backfill(plan)
-  │     对 plan 中每个 (symbol, 缺口区间):
-  │       并发 fetch_daily_bars_bulk(16 workers)
-  │       → 归一化 → upsert_bars_batch()
-  │       → 成功数/失败数 记录
-  │       → 若失败率 > 30% 或 gm 不可用 → 标记 gm 不可用，本次不重试
+  ├─ plan_bars() 算缺口
   │
-  └─ 现有链路继续（tickplus→tdx→akshare），只补 gm 没补上的缺口
+  ├─ [新] _gm_fill_gaps(plan)          ← 梯队 1：掘金主源（精确区间）
+  │     按 kind 分组（个股 adjust=1 / ETF adjust=0）→ 16 并发单标的请求
+  │     → 只写库内缺失的 (symbol, date) → upsert_bars_batch + coverage_set_batch
+  │     → 未补上的缺口原样交回 plan（自动降级）
+  │
+  ├─ 重规划（coverage 已前移）
+  │
+  ├─ _tickplus_fill_small_gaps()       ← 梯队 2/3：TickPlus → 通达信（函数名与签名不变）
+  │
+  ├─ 重规划
+  │
+  └─ 原逐只 akshare 路径                ← 最终兜底
 ```
 
-`plan_bars()` 已有 `end` 语义（缺口区间），掘金支持精确区间 → **无需拉全历史再裁剪**，这是相对 akshare 的核心优势。
+**降级顺序**：掘金 → TickPlus → 通达信 → akshare 逐只。
+gm 支持**精确区间**（`start_time`/`end_time`），无需拉全历史再裁剪，
+因此不受「缺口 ≤12 个交易日」限制 —— 这是相对 akshare 逐只路径的核心优势。
+
+### 1.5.1 中间空洞修补（实施中新增能力，CH-3）
+
+覆盖率索引 `data_coverage` 只表达**首尾区间**，表达不了「中间缺某几天」。
+实测库内 ETF 有 **2984 个空洞格子（1649 只标的）**——多为新浪 ETF 当天未出，
+会让均线/动量算错。
+
+```
+after_close_sync()
+  └─ gm_fill_holes_recent(window=30)
+       └─ find_bar_holes(kind, 最近30个交易日)
+            → 按 MIN/MAX(date) 界定 span, 只认 first < x < last 的缺失日
+              (上市前/退市后不算洞)
+            → 按「缺失日期集合」分组 → gm 精确区间取数 → 只写缺口
+```
+
+只修最近 30 个交易日（D2「历史不动」），不回补全历史。
 
 ### 1.6 数据流：分红与复权因子
 
@@ -181,8 +241,10 @@ def fetch_daily_bars_bulk(
     失败标的直接跳过（不抛异常），由调用方按"缺失"判断是否降级。
     """
 
-def fetch_dividends(symbol: str, start: str, end: str) -> list[dict]:
-    """返回 [{date, cash_div}, ...]，按日期升序；无分红返回 []"""
+def fetch_dividends(symbol: str, start: str = "", end: str = "") -> list[dict]:
+    """返回 [{date, cash_div}, ...]，按日期升序；无分红返回 []
+    注: 服务端不带 start_date/end_date 时返回空, 故内部给默认区间 1990~2099
+    """
 
 def fetch_adj_factors() -> dict[str, float]:
     """返回 {项目符号: adj_factor}，全市场一次"""
@@ -201,9 +263,9 @@ def fetch_trading_dates(exchange: str, start: str, end: str) -> list[str]:
 | symbol 出 | `SHSE.600519` → `sh600519`（小写交易所前缀） |
 | adjust | `stock` → `1`；`etf` → `0` |
 | date | `datetime.utcfromtimestamp(epoch + 8*3600).strftime("%Y-%m-%d")` |
-| volume | 掘金已是「股/份」，**直接用，不乘 100** |
-| amount | 掘金已是「元」，直接用 |
-| close 等 | 浮点直取，不做四舍五入（库内同为 float） |
+| volume | 掘金已是「股/份」，**直接用，不乘 100**；取整消除 float32 噪声 |
+| amount | 掘金已是「元」，直接用；取 2 位小数 |
+| close 等 | 掘金用 float32 存储（1446.43994140625），**取 3 位小数**消除噪声 → 与库内（股票 2 位 / ETF 3 位）逐位一致 |
 
 **时间戳实现注意**：`utcfromtimestamp` 在 Python 3.13 有 DeprecationWarning，应改用：
 ```python
@@ -271,15 +333,15 @@ CREATE TABLE IF NOT EXISTS gm_adj_factor (
 
 | 文件 | 变更 |
 |---|---|
-| `requirements.txt` | 新增 `grpcio>=1.60`（**不新增 gm，不新增 grpcio-tools**） |
+| `requirements.txt` | 新增 `grpcio==1.76.0`、`protobuf>=5.26.1,<8`（**不新增 gm，不新增 grpcio-tools**） |
 | `Dockerfile` | 新增 `COPY gm_source.py .`、`COPY gm_proto ./gm_proto` |
-| `deploy_update.py` | `FILES` 清单新增 `gm_source.py`、`gm_proto/__init__.py`、`gm_proto/history_pb2.py`、`gm_proto/data_pb2.py`、`gm_proto/fundamental_pb2.py`、`gm_proto/history_pb2_grpc.py` 等 |
-| `docker-compose.yml` | `environment` 新增 `GM_TOKEN: ${GM_TOKEN:-}` |
-| `.env`（本地，不入库） | 新增 `GM_TOKEN=fd70...b53` |
+| `deploy_update.py` | `FILES` 清单新增 `gm_source.py`、`gm_proto/__init__.py`、`gm_proto/descriptors.py`；`ENV_KEYS` 新增 `GM_TOKEN` |
+| `docker-compose.yml` | `environment` 新增 `GM_TOKEN`/`GM_ENABLED`/`GM_HOSTS`/`GM_CONCURRENCY`/`GM_TIMEOUT` |
+| `.env`（本地，不入库） | 新增 `GM_TOKEN=fd70...b53`（已用 `git check-ignore -v .env` 确认被忽略） |
 
-**protobuf 版本**：只装 `grpcio` 不装 `gm` → protobuf 仍为 7.x → 与 streamlit 兼容。生成的 pb 代码需用与运行时兼容的 protoc 版本（`grpcio-tools` 自带），生成后产物入库。
-
-**依赖版本锁定**：`requirements.txt` 中 `grpcio` 需锁定具体版本（当前环境实测 1.76.0）。
+**protobuf 版本**：容器内实测 protobuf = **7.36.2**，本地 = **3.20.3**。
+内嵌描述符字节 + `DescriptorPool` 动态构建的方案在两个版本下均验证通过。
+`pip check` → "No broken requirements found."。
 
 ### 4.2 容器内验证顺序
 
@@ -309,7 +371,7 @@ CREATE TABLE IF NOT EXISTS gm_adj_factor (
 
 | # | 决策 | 理由 | 放弃的替代方案 |
 |---|---|---|---|
-| DD1 | 自己生成 pb，不用 gm 包 | gm 依赖 `protobuf<4`，与 streamlit `>=5.26.1` 硬冲突；装 gm 会毁容器 | `pip install gm --no-deps`（纯 Python protobuf 性能差 + 部分接口报 `label` 属性错） |
+| DD1 | 内嵌描述符字节 + 动态构建消息类，不用 gm 包也不用 grpcio-tools | gm 依赖 `protobuf<4`，与 streamlit `>=5.26.1` 硬冲突；且 gm wheel 无 `.proto` 源文件、旧式 `_pb2` 与 protobuf 4+ 不兼容 | `pip install gm --no-deps`（纯 Python protobuf 性能差 + 部分接口报 `label` 属性错）；`grpcio-tools` 重新生成（需另取 `.proto` 源，版本易漂移） |
 | DD2 | 独立 `gm_update_daily()` 函数，不改 `download_one` | 现有逐只路径拉全历史再裁剪，不适合增量；掘金支持精确区间 | 把掘金塞进 `download_one`（要改 ak 源语义，回归面大） |
 | DD3 | 在 `_tickplus_fill_small_gaps` 内部插梯队，不改函数名 | diff 最小、回归风险最低 | 重命名函数（牵动多调用方） |
 | DD4 | 并发 16 而非 32/64 | 实测 64 稳定，但 NAS 资源留给 streamlit；16 已达 12.5 只/秒 | 64 并发（收益边际、风险上升） |
@@ -319,15 +381,17 @@ CREATE TABLE IF NOT EXISTS gm_adj_factor (
 | DD8 | `adj_factor` 本期只做校验告警，不改 `_adjust_fund_splits` | 改了会影响既有回测结果，违反 D2「历史不动、结论一致」 | 直接替换推断逻辑（有回测回归风险） |
 | DD9 | 只做日常增量，不回补历史 | 用户 D2 决策；保证既有回测结论逐日一致 | 一次性回补 2020 起点（样本变长→结论变） |
 
-## 7. 测试设计
+## 7. 测试设计（实际实施版）
 
-| 测试文件 | 覆盖 |
-|---|---|
-| `tests/test_gm_source.py` | 符号映射、adjust 选择、时间戳换算、字段归一、错误映射、空结果视为失败、重试策略、host 切换、token 脱敏 |
-| `tests/test_gm_integration.py` | 打真实云端（可用 `GM_LIVE=1` 开关，默认跳过）：单标的取数与库内比对、adj_factor 全市场取数 |
-| `tests/test_data_store_gm.py` | `gm_update_daily` 落库、`gm_adj_factor` 建表与写入、分红「单次→累计」换算 |
+| 测试文件 | 覆盖 | 用例数 |
+|---|---|---|
+| `tests/test_gm_source.py` | 符号映射、复权口径、时间戳、归一化、脱敏、`available()`、metadata 格式、重试与 host 切换、`fetch_daily_bars`/`bulk`/`dividends`/`adj_factors`/`trading_dates` | 34 |
+| `tests/test_gm_store.py` | 建表、`gm_update_bars` 写入/异常/覆盖索引、**只写缺口（D2 红线）**、`gm_update_dividends` 累加口径、`gm_update_adj_factors` 幂等、`find_bar_holes`（中间洞/无洞/上市前不算/kind 隔离）、`_gm_fill_holes` 分组、`_split_kind`、`_gm_fill_gaps` 剩余缺口 | 15 |
+| `tests/test_tickplus_backfill.py`（修改） | 既有测试补 `mock.patch.object(dm, "_gm_fill_gaps", ...)`，避免新梯队在单测中真实联网 | 既有 |
 
-**mock 边界**：`gm_source` 内部 `_call_host()` 是唯一网络出口，单测 mock 它即可覆盖全部业务逻辑。
+全量：`py -3.13 -X utf8 -m unittest discover -s tests` → **Ran 402 tests, OK**。
+
+**mock 边界**：`gm_source._call_with_retry()` 是唯一网络出口，单测 mock 它即可覆盖全部业务逻辑。
 
 ## 8. 与既有约束的一致性检查
 
@@ -346,14 +410,25 @@ CREATE TABLE IF NOT EXISTS gm_adj_factor (
 | 改代码同步改文档 | ✅ 本阶段产出 DESIGN/TASK/ACCEPTANCE/FINAL/TODO |
 | 改 rules 需同步两处 | ✅ 本次不涉及 rules 改动 |
 
-## 9. 阶段 3 待拆分的任务骨架
+## 9. 实施结果对照（阶段 5 回写）
 
-1. 生成 `gm_proto`（装 grpcio-tools → 从 gm proto 生成 → 校验可导入）
-2. 实现 `gm_source.py` 核心（通道/鉴权/映射/归一化/异常）
-3. 实现 `gm_source.py` 对外接口（bars/dividends/adj_factors/calendar）
-4. `data_store.py`：`gm_adj_factor` 建表 + `gm_update_daily` + `gm_update_dividends` + `gm_update_adj_factors`
-5. `data_manager.py`：接入 gm 梯队 + `after_close_sync` 新增步骤
-6. 依赖与部署清单（requirements/Dockerfile/compose/deploy_update/.env）
-7. 单元测试（3 个测试文件）
-8. 全量回归 + 容器内实测 + NAS 部署
-9. GitHub 推送
+| 原设计 | 实际实施 | 状态 |
+|---|---|---|
+| `grpcio-tools` 生成 `_pb2.py` | 内嵌描述符字节 + `DescriptorPool` 动态构建 | **变更**（见 §1.3.2，CH-1） |
+| gm 梯队插入 `_tickplus_fill_small_gaps` 内部 | 独立 `_gm_fill_gaps` 梯队，插在 `ensure_bars` 中 `_tickplus_fill_small_gaps` **之前** | **变更**（CH-2） |
+| 无「中间空洞」概念 | 新增 `find_bar_holes` + `gm_fill_holes_recent` | **新增**（CH-3） |
+| `gm_update_daily` 为唯一入口 | 拆为 `gm_update_bars`（区间）+ `gm_update_daily`（单日薄封装） | 调整（CH-4） |
+| 分红只写 `etf_dividend` | 写 `etf_dividend` + `etf_dividend_sync`（无分红也留痕） | 扩展（CH-5） |
+| `fetch_dividends(symbol, start, end)` 必传区间 | 内部给默认值 `1990-01-01`~`2099-12-31` | 兼容（服务端不带区间返回空） |
+| `fetch_adj_factors()` 全市场一次 | 支持 `exchanges` 参数，默认沪深北三所 | 扩展 |
+| `adj_factor` 只做校验告警 | 同左（**不改** `_adjust_fund_splits`），另过滤 `adj_factor=0` | 一致 + 修正 |
+
+### 变更记录
+
+| # | 变更 | 原因 | 影响 |
+|---|---|---|---|
+| CH-1 | 协议层改为内嵌描述符字节 + 动态构建 | gm wheel 无 `.proto` 源文件，旧式 `_pb2` 与 protobuf 4+ 不兼容 | 不引入 grpcio-tools；跨 protobuf 3.20/7.36 通用 |
+| CH-2 | gm 梯队独立于 `_tickplus_fill_small_gaps` | gm 是**主源**而非「小缺口补丁」，逻辑层级不同；gm 不受 ≤12 交易日限制 | `_tickplus_fill_small_gaps` 名与签名不变（红线达成） |
+| CH-3 | 新增中间空洞检测与修补 | 覆盖率索引表达不了「中间缺几天」，库内实测 2984 格 | 提升均线/动量计算正确性 |
+| CH-4 | `gm_update_bars` 为主、`gm_update_daily` 为薄封装 | 区间取数是 gm 的核心优势，单日只是特例 | 无 |
+| CH-5 | 分红同步留痕表 | 无分红 ETF 每天重复请求 | 减少无效调用 |

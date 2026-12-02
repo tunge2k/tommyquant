@@ -63,6 +63,7 @@
 | 采集层 | `exchange_source.py` | 交易所官方 ETF 份额（沪市，可回溯历史）+ 东财单位净值，无 Key 无配额 | 只覆盖沪市份额；深市仍走华泰柏瑞 |
 | 采集层 | `danjuan_source.py` | 蛋卷指数估值：指数清单 / 详情 / PE-PB 周频历史，免费无 Key | 只提供「跟踪指数」口径，非 ETF 净值 |
 | 采集层 | TickPlus（`data_store.tickplus_update_daily`） | 按日全市场日线一次拉取（前复权、量纲已对齐），小缺口（≤12 交易日）bulk 快补，替代逐只新浪串行 | 不做历史大缺口（仍走逐只路径）；token 走 `.env`→compose 注入 |
+| 采集层 | 掘金量化（`gm_source.py` + `gm_proto/`） | **日线主数据源**（梯队 1）：直连掘金云端 h2c gRPC（`47.106.123.34:7521`，备 `112.74.194.96:7071`），支持精确区间取数，16 并发；另提供 ETF 分红（除息日→累计换算）与复权因子（`gm_adj_factor` 表） | 不依赖 Windows 终端；非官方通道，地址/并发/超时全部外置配置，失效自动降级；只写库内缺失行，历史不动 |
 | 采集层 | 通达信官网盘后包（`data_store.tdx_update_daily`） | TickPlus 整日写不进时的**备胎**：某交易日沪深全市场 zip（约 2.7MB，含成交额），同为按日全市场 | 价格不复权：写入前用包内昨收与库内前收比对（容差 0.5%），除权标的跳过交逐只前复权路径；包未发布（收盘后数小时）返回 0 |
 | 采集层 | `macro_source.py` | 宏观序列三源：**AKShare 主源**（GDP/CPI/PPI/M2/中美国债利差）+ **中债官方备份**（国债收益率曲线 10Y）+ **whatsid 第三参**（10Y/全市场PE/红利股息率/融资余额），落 `macro_series` 多源并存供互验 | 仅落库+页面展示，**不接入策略触发**；单源失败不影响其他源；whatsid 为个人站自算口径，只作交叉参考 |
 | 应用层 | `custom_strategy.py` | 策略实验室后端：自定义策略 CRUD（`custom_strategy` 表）、`exec`+线程超时加载、函数式/类式契约校验、`DATA_NEEDS` 缺口检查与排队、保存即推送 NAS | 仅本地自用口径（允许 import，不做 AST 白名单）；策略只出信号，撮合/成本/风控全在平台层；回测只跑 `on_bar`，`on_tick` 仅模拟盘中 |
@@ -116,16 +117,19 @@ streamlit_app ──▶ backtest_engine ──▶ (pandas/numpy)
   └─ update_worker.bootstrap()
        ├─ data_store.get_main_board_codes()  → 全部主板股票
        ├─ data_store.get_etf_codes()         → 全部 ETF
-       └─ data_manager.ensure_bars(...)      → 小缺口先 TickPlus 按日全市场 bulk 快补
+       └─ data_manager.ensure_bars(...)      → 梯队1: 掘金主源 (精确区间, 16并发, 只写缺口)
+                                               梯队2: TickPlus 按日全市场 bulk 快补
                                                （≤12 交易日, 每日期 1 次调用, 单事务写入;
                                                TickPlus 整日写不进时降级通达信官网盘后包）
-                                               → 剩余缺口并发下载 → upsert_bars（幂等）→ 写 data_coverage
+                                               → 梯队3: 剩余缺口并发下载 → upsert_bars（幂等）→ 写 data_coverage
 
 交易日 15:35
   └─ after_close()
-       ├─ data_manager.after_close_sync()    → 只补当日缺口（同样优先 TickPlus bulk）
+       ├─ data_manager.after_close_sync()    → 只补当日缺口（优先掘金 → TickPlus bulk）
        ├─ macro_source.sync_macro()          → 宏观三源（akshare/中债/whatsid）→ macro_series
        ├─ news_fetcher.fetch_all_news()
+       ├─ data_manager.gm_extras_sync()      → 掘金 ETF 分红(除息日→累计) + 复权因子快照
+       ├─ data_manager.gm_fill_holes_recent() → 修补库内「中间空洞」(最近 30 交易日)
        └─ data_store.load_feat_cached()      → 预热因子缓存
 ```
 
@@ -235,6 +239,7 @@ SQLite 单库 `data/stock.db`，WAL 模式。共 22 张业务表 + SQLite 内部
 | `etf_name` | `symbol` | ETF 名称，用于「跨境/港股/境内」分类 | name |
 | `etf_index_map` | `symbol` | ETF→蛋卷跟踪指数映射（可人工覆盖） | index_code/index_name/source/updated_at |
 | `etf_index_val` | `(symbol, date)` | 跟踪指数 PE/PB 周频历史（蛋卷） | pe/pb/index_code |
+| `gm_adj_factor` | `symbol` | 掘金权威复权因子（标的级快照，非时序） | adj_factor/sec_type/updated_at |
 | `sqlite_sequence` | — | SQLite 自增序列 | — |
 
 ### 5.1 一致性约束

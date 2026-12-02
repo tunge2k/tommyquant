@@ -34,7 +34,9 @@ FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
          "entrypoint.sh",
          "Dockerfile", "docker-compose.yml", "requirements.txt",
          "vectorbt_etf_backtest.py", "docs/vectorbt_etf_strategy.md",
-         "docs/04-strategy-spec.md", "docs/05-strategy-api.md", "docs/ths-api-integration.md"]
+         "docs/02-architecture.md", "docs/04-strategy-spec.md",
+         "docs/05-strategy-api.md", "docs/05-operations.md",
+         "docs/ths-api-integration.md"]
 
 ssh = paramiko.SSHClient()
 ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())

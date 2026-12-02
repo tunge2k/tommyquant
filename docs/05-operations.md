@@ -120,6 +120,8 @@ py -3.13 deploy_update.py --check
 | ETF 资金流/规模份额/两融/溢价 | 华泰柏瑞 ESA（`htbr_source.py` + `vendor/htbr`） | 不使用（内网可达） |
 | 沪市 ETF 份额 + 单位净值 | 上交所/东财公开接口（`exchange_source.py`） | 不使用 |
 | ETF 跟踪指数 PE/PB 历史 | 蛋卷基金公开接口（`danjuan_source.py`） | 不使用 |
+| A 股/ETF 日线（主源） | 掘金量化云端 gRPC（`gm_source.py`） | 不使用 |
+| ETF 分红 / 复权因子 | 掘金量化云端 gRPC（`gm_source.py`） | 不使用 |
 
 **实时行情快频源**（2026-12 接入，`rt_feed.py`，替换原「新浪直连」单源方案）：
 
@@ -133,6 +135,29 @@ py -3.13 deploy_update.py --check
 - 快照表保留期：`realtime_quote` 按 `ts` 累积，快频采集下每天可增十万行（15 只标的 × 3s ≈ 4.3 万行/交易日），盘后由 `data_store.cleanup_realtime(keep_days=2)` 只保留近两日。
 - 调度位置：实时快照由 `update_worker` 的独立 `_rt_loop` 线程计时（**不放主循环**，否则节拍会被 `CHECK_INTERVAL=5s` 量化，3s 目标达不到）。
 - 兼容性：`paper_trading.MAX_SNAPSHOT_AGE_SEC = 90` 不变（快照年龄比原先更短，更不容易被判过期）。
+
+### 5.0 掘金量化数据源（2026-12 接入，作为**日线主数据源**）
+
+**为什么能在容器里跑**：掘金官方 SDK 要求与 Windows 终端通信，但实测终端日志
+`~/.goldminer3/logs/<ts>/ds-proxy.log` 显示「服务 ds-history-rpc 解析地址为 47.106.123.34:7521」
+—— **历史数据服务在云端，终端只是转发器**。因此容器内直接以 h2c gRPC 调用云端即可，
+**不依赖 Windows 终端或任何其他设备**。
+
+- 凭据：`GM_TOKEN`，存 `.env`（本地，不入库）→ compose `environment` 注入容器；远端 NAS `.env` 权限 `0600`。
+- 地址：`GM_HOSTS`（默认 `47.106.123.34:7521,112.74.194.96:7071`），主备自动切换。
+- 其它配置：`GM_ENABLED`（0 = 一键关闭）、`GM_CONCURRENCY`（默认 16）、`GM_TIMEOUT`（默认 30 秒）。
+- 鉴权头必须严格为 `authorization: bearer <token>`（**header 名与 `bearer` 前缀都小写**）；
+  大写 `Bearer` / 无前缀 / 大写 `Authorization` 都会被拒（`Bad authorization string`）。
+- 复权口径：**个股 `adjust=1`（前复权）、ETF `adjust=0`（不复权）** —— 对 ETF 用前复权会破坏既有回测口径。
+- 时间戳：掘金 epoch 对应北京时间 00:00 → `epoch + 8h` 转日期。
+- 降级链：掘金 → TickPlus → 通达信官网盘后包 → akshare 逐只。掘金不可用时数据不中断，只是变慢。
+- 安全：token 只走环境变量；日志经 `_mask()` 脱敏（服务端鉴权失败会回显 token）；不进 git、不进镜像。
+
+**故障处置**：若掘金云端地址或协议变更 → 改 `.env` 里的 `GM_HOSTS`（必要时同步到 NAS `.env`）并重启容器即可，
+无需改代码；若 token 失效 → 换 `GM_TOKEN`。两者任一失效都不影响系统运行（自动降级）。
+
+**已知边界**：非官方内部通道，无 SLA 与配额承诺；批量 `symbols` 请求服务端会丢标的，
+故采用「单标的 + 16 并发」；`gm_adj_factor` 目前只做数据留存，尚未参与 ETF 份额折算的推断校验。
 
 ### 5.1 券商行情源调研结论（2026-12-02）
 
