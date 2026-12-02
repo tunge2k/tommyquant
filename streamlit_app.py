@@ -6000,12 +6000,34 @@ elif page == "lab":
         st.markdown("**📚 我的策略**")
         if _names:
             _pick = st.selectbox("选择已有策略", ["—"] + _names, key="lab_pick")
-            if st.button("✏️ 载入编辑", use_container_width=True, key="lab_load"):
-                if _pick != "—":
+            _can = _pick != "—"
+            # 对已有策略的操作组合: 编辑 / 复制 / 删除
+            _b_edit, _b_copy, _b_del = st.columns(3)
+            with _b_edit:
+                if st.button("✏️ 编辑", use_container_width=True, disabled=not _can,
+                             key="lab_load"):
                     _row = custom_strategy.get_strategy(_pick)
                     st.session_state["lab_code"] = _row["code"]
                     st.session_state["lab_name"] = _pick
                     st.rerun()
+            with _b_copy:
+                if st.button("📄 复制", use_container_width=True, disabled=not _can,
+                             key="lab_copy"):
+                    _row = custom_strategy.get_strategy(_pick)
+                    st.session_state["lab_code"] = _row["code"]
+                    st.session_state["lab_name"] = _pick + " 副本"
+                    st.rerun()
+            with _b_del:
+                if st.button("🗑️ 删除", use_container_width=True, disabled=not _can,
+                             key="lab_delete"):
+                    _r = custom_strategy.delete_strategy(_pick)
+                    if _r["ok"]:
+                        st.success(f"已删除 {_pick}")
+                        if st.session_state.get("lab_name") == _pick:
+                            st.session_state["lab_name"] = ""
+                        st.rerun()
+                    else:
+                        st.error(_r["error"])
         else:
             st.caption("暂无已保存策略")
         st.divider()
@@ -6016,18 +6038,6 @@ elif page == "lab":
             st.session_state["lab_code"] = _code
             st.session_state["lab_name"] = ""
             st.rerun()
-        st.divider()
-        if _names:
-            _del = st.selectbox("删除策略", _names, key="lab_del")
-            if st.button("🗑️ 删除", use_container_width=True, key="lab_delete"):
-                _r = custom_strategy.delete_strategy(_del)
-                if _r["ok"]:
-                    st.success(f"已删除 {_del}")
-                    if st.session_state.get("lab_name") == _del:
-                        st.session_state["lab_name"] = ""
-                    st.rerun()
-                else:
-                    st.error(_r["error"])
 
     with col_edit:
         st.markdown("**📝 策略代码**")
