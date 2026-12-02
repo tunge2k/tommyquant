@@ -170,6 +170,7 @@ FLAT_NAV = [
     ("home",       "🏠 量化大师",   "🏠 Home",        False),
     ("backtest",   "🔬 策略回测",   "🔬 Backtest",    False),
     ("picks",      "🎯 今日选股",   "🎯 Daily Picks", False),
+    ("lab",        "🧩 策略实验室",   "🧩 Strategy Lab",  False),
     ("portfolio",  "💼 模拟交易",   "💼 Sim Trade",   True),   # 空一行, 策略区结束
     ("news",       "📰 财经资讯",   "📰 News",        True),   # 空一行
     ("data",       "💾 数据管理",   "💾 Data Center", False),
@@ -5816,11 +5817,19 @@ elif page == "portfolio":
     _fee = pt.get_current_fee()
 
     with st.expander("➕ 新建模拟交易", expanded=not _accounts):
+        import custom_strategy as _cs
+        # 策略下拉 = 内置四类 + 自定义策略 (custom:<name>)
+        _opts = [(s, s) for s in VISIBLE_STRATEGIES]
+        _opts += [(f"🧩 {s['name']} (自定义)", f"custom:{s['name']}")
+                  for s in _cs.list_strategies()]
+        _labels = [d for d, _ in _opts]
         _c1, _c2, _c3 = st.columns([2, 2, 2])
         with _c1:
-            _p_strategy = st.selectbox("策略", VISIBLE_STRATEGIES, key="paper_strategy")
+            _p_disp = st.selectbox("策略", _labels, key="paper_strategy_disp")
+            _p_strategy = dict(_opts)[_p_disp]
         with _c2:
-            _p_name = st.text_input("账户名称", value=f"{_p_strategy}模拟", key="paper_name")
+            _p_name = st.text_input("账户名称", value=_p_disp.replace(" (自定义)", "") + "模拟",
+                                    key="paper_name")
         with _c3:
             _p_cap = st.number_input("初始资金 (元)", min_value=10000,
                                      max_value=500_000_000, value=int(initial_capital),
@@ -5831,16 +5840,51 @@ elif page == "portfolio":
             f"ETF 佣金 {_fee['etf_commission_rate'] * 10000:.3f}‱ (最低 {_fee['etf_commission_min']:.1f} 元) · "
             f"印花税 {_fee['stamp_tax_rate'] * 100:.3f}% (仅卖出) · "
             f"过户费 {_fee['transfer_fee_rate'] * 100:.4f}% · 滑点 {_fee['slippage_rate'] * 100:.2f}%")
-        if _p_strategy in ("ETF网格策略", "ETF调仓策略"):
+
+        _params = {}
+        if _p_strategy.startswith("custom:"):
+            _cname = _p_strategy.split("custom:", 1)[1]
+            _crow = _cs.get_strategy(_cname) or {}
+            _decl = _crow.get("params", {}) or {}
+            st.caption("⏱️ 自定义策略：日线 `on_bar` 每日一次；若实现 `on_tick`，"
+                       "交易时段按实时快照节拍推进（盘中止损等）。")
+            if _decl:
+                _gc = st.columns(min(len(_decl), 4) or 1)
+                for _i, (_pk, _pv) in enumerate(_decl.items()):
+                    with _gc[_i % len(_gc)]:
+                        if isinstance(_pv, bool):
+                            _params[_pk] = st.checkbox(_pk, value=_pv, key=f"cp_{_pk}")
+                        elif isinstance(_pv, int):
+                            _params[_pk] = st.number_input(_pk, value=int(_pv),
+                                                           min_value=0, step=1,
+                                                           key=f"cp_{_pk}")
+                        elif isinstance(_pv, float):
+                            _params[_pk] = st.number_input(_pk, value=float(_pv),
+                                                           step=0.01, format="%.4f",
+                                                           key=f"cp_{_pk}")
+                        else:
+                            _params[_pk] = st.text_input(_pk, value=str(_pv),
+                                                          key=f"cp_{_pk}")
+            else:
+                st.caption("（该策略未声明 params，参数写死在代码中）")
+            # 缺口检查 (不阻塞创建)
+            _gap = _cs.check_data_needs(_crow.get("data_needs"))
+            if not _gap["ok"]:
+                st.info("📥 " + _gap["message"])
+        elif _p_strategy in ("ETF网格策略", "ETF调仓策略"):
             st.caption("⏱️ 该策略只由价格触发：交易时段按实时价逐笔判断买卖。")
         else:
             st.caption("⏱️ 交易时段按实时价成交；选品信号取最近一个已完成日线（盘中即昨日收盘），"
                        "不会用当日尚未产生的收盘价决策。")
+
         if st.button("🚀 创建模拟账户", type="primary", use_container_width=True):
-            _params = _bt_params(_p_strategy, _p_cap, hold_days, top_n, limit_up_pct,
-                                 backtest_start, backtest_end)
-            for _k in ("cost", "logic_v", "start", "end"):
-                _params.pop(_k, None)
+            if _p_strategy.startswith("custom:"):
+                _params.setdefault("weight_fraction", 0.75)
+            else:
+                _params = _bt_params(_p_strategy, _p_cap, hold_days, top_n, limit_up_pct,
+                                     backtest_start, backtest_end)
+                for _k in ("cost", "logic_v", "start", "end"):
+                    _params.pop(_k, None)
             _aid = pt.create_account(_p_name, _p_strategy, _p_cap, _params)
             if _p_strategy in ("ETF网格策略", "ETF调仓策略"):
                 try:
@@ -5853,7 +5897,7 @@ elif page == "portfolio":
                     st.warning(f"✅ 已创建「{_p_name}」：{_r0.get('reason', '')}，"
                                "到交易时段后自动建仓")
             else:
-                # 选股类策略首次选品要加载全市场因子, 放后台, 不阻塞页面
+                # 选股类/自定义策略首次选品要加载全市场因子, 放后台, 不阻塞页面
                 threading.Thread(target=lambda: pt.tick_account(_aid), daemon=True).start()
                 st.success(f"✅ 已创建「{_p_name}」，正在后台按最近日线信号建仓")
             st.rerun()
@@ -5873,7 +5917,9 @@ elif page == "portfolio":
         _pct = float(_summary.get("return_pct", 0) or 0)
         # 中文语境绿=亏损, 运行状态不用绿点: ▶️ 运行 / ⏸️ 暂停;
         # 策略名不加反引号 (代码芯片被全局 CSS 染绿, 同样违反中文红涨绿跌习惯)
-        _label = (f"{'▶️' if _active else '⏸️'} {_acc['name']} · {_acc['strategy']} · "
+        _strat_disp = ("🧩 " + _acc["strategy"].split("custom:", 1)[1]) \
+            if _acc["strategy"].startswith("custom:") else _acc["strategy"]
+        _label = (f"{'▶️' if _active else '⏸️'} {_acc['name']} · {_strat_disp} · "
                   f"总资产 {float(_summary.get('total', 0) or 0):,.2f} · "
                   f"累计收益 {_pnl:+,.2f}（{_pct:+.2f}%）")
         with st.expander(_label, expanded=len(_accounts) == 1):
@@ -5936,71 +5982,161 @@ elif page == "portfolio":
                 st.caption("暂无成交记录")
 
 
-# --- ✍️ 编写策略 (策略编辑器) ---
-elif page == "author":
-    _render_top_nav("author",
-                    subtitle="自定义选股函数 · 基于因子数据编写策略 · 一键回测验证")
+# --- 🧩 策略实验室 (自定义策略: 编辑 / 回测 / 接入模拟交易) ---
+elif page == "lab":
+    _render_top_nav("lab",
+                    subtitle="自定义策略 · 函数式/类式 · 一键回测 · 可建模拟账户 · 按需补数")
+    import custom_strategy
 
-    st.info("💡 在下方编辑器中编写选股函数 `select(df)`，返回布尔 Series 表示是否选中。"
-            "完成后点击「验证并回测」运行。")
+    # 编辑器缓冲: 按钮改写 session_state, 组件按 key 绑定 (避免 value 与 key 冲突)
+    st.session_state.setdefault("lab_code", custom_strategy.TEMPLATE_FUNC)
+    st.session_state.setdefault("lab_name", "")
 
-    _tpl = (
-        "import pandas as pd\n\n"
-        "def select(df: pd.DataFrame) -> pd.Series:\n"
-        "    # df 包含: code,close,ret_5,ret_20,turnover_pct,cap_yi,\n"
-        "    #         above_ma20,vol_expand,pe_ttm,profit_yoy,roe 等列\n"
-        "    cond = (\n"
-        "        (df['ret_20'] > 5) &          # 20日涨幅 > 5%\n"
-        "        (df['above_ma20'] == 1) &     # 站上 MA20\n"
-        "        (df['cap_yi'] < 200) &        # 市值 < 200亿\n"
-        "        (df['turnover_pct'].between(1, 15))  # 换手 1-15%\n"
-        "    )\n"
-        "    return cond\n"
-    )
+    _names = [s["name"] for s in custom_strategy.list_strategies()]
+    _tpl_labels = [n for n, _, _ in custom_strategy.TEMPLATES]
 
-    code = st.text_area("策略代码", value=_tpl, height=320,
-                        placeholder="def select(df) -> pd.Series: ...",
-                        key="author_code")
+    col_list, col_edit = st.columns([1, 2.2])
+    with col_list:
+        st.markdown("**📚 我的策略**")
+        if _names:
+            _pick = st.selectbox("选择已有策略", ["—"] + _names, key="lab_pick")
+            if st.button("✏️ 载入编辑", use_container_width=True, key="lab_load"):
+                if _pick != "—":
+                    _row = custom_strategy.get_strategy(_pick)
+                    st.session_state["lab_code"] = _row["code"]
+                    st.session_state["lab_name"] = _pick
+                    st.rerun()
+        else:
+            st.caption("暂无已保存策略")
+        st.divider()
+        st.markdown("**🧪 模板**")
+        _tpl = st.selectbox("内置模板", _tpl_labels, key="lab_tpl")
+        if st.button("载入模板", use_container_width=True, key="lab_loadtpl"):
+            _code = dict((n, c) for n, k, c in custom_strategy.TEMPLATES)[_tpl]
+            st.session_state["lab_code"] = _code
+            st.session_state["lab_name"] = ""
+            st.rerun()
+        st.divider()
+        if _names:
+            _del = st.selectbox("删除策略", _names, key="lab_del")
+            if st.button("🗑️ 删除", use_container_width=True, key="lab_delete"):
+                _r = custom_strategy.delete_strategy(_del)
+                if _r["ok"]:
+                    st.success(f"已删除 {_del}")
+                    if st.session_state.get("lab_name") == _del:
+                        st.session_state["lab_name"] = ""
+                    st.rerun()
+                else:
+                    st.error(_r["error"])
 
-    col_a, col_b = st.columns([1, 4])
-    with col_a:
-        run_it = st.button("▶️ 验证并回测", type="primary", use_container_width=True)
-    with col_b:
-        st.caption("策略会被加入临时策略库并运行回测；如有语法/运行错误会在下方显示。")
-
-    if run_it:
+    with col_edit:
+        st.markdown("**📝 策略代码**")
         try:
-            ns: dict = {}
-            exec(code, ns)  # noqa: S102 — 用户自定义策略研究环境
-            sel = ns.get("select")
-            if not callable(sel):
-                st.error("❌ 代码中未定义可调用的 `select(df)` 函数")
+            from streamlit_ace import st_ace
+            _code = st_ace(value=st.session_state["lab_code"], language="python",
+                           theme="tomorrow", height=420, key="lab_ace",
+                           show_gutter=True, wrap=True)
+        except Exception:
+            _code = st.text_area("策略代码", value=st.session_state["lab_code"],
+                                 height=420, key="lab_ta")
+        st.session_state["lab_code"] = _code
+
+        _nm = st.text_input("策略名", value=st.session_state.get("lab_name", ""),
+                            placeholder="用于账户下拉显示", key="lab_name_in")
+        st.session_state["lab_name"] = _nm
+
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            save_it = st.button("💾 保存", type="primary", use_container_width=True,
+                                key="lab_save")
+        with b2:
+            bt_it = st.button("▶️ 验证并回测", use_container_width=True, key="lab_bt")
+        with b3:
+            st.caption("保存=校验+入库+推送NAS；回测用编辑器当前代码")
+
+        if save_it:
+            if not _nm.strip():
+                st.error("❌ 请先填写策略名")
             else:
-                # 注册为临时策略并运行回测
-                from backtest_engine import STRATEGIES as _S
-                _S["__custom__"] = sel
-                feat_data = require_data()
-                with st.spinner("🔄 运行自定义策略回测..."):
-                    res = run_backtest(feat_data, sel,
-                                       initial_capital=initial_capital,
-                                       hold_days=hold_days, top_n=top_n,
-                                       limit_up_pct=limit_up_pct,
-                                       start_date=backtest_start,
-                                       end_date=backtest_end)
-                st.success("✅ 回测完成")
-                _m = res.get("performance", {})
-                mc1, mc2, mc3, mc4 = st.columns(4)
-                mc1.metric("总收益", f"{_m.get('total_return', 0):.2f}%")
-                mc2.metric("年化收益", f"{_m.get('cagr', 0):.2f}%")
-                mc3.metric("最大回撤", f"{_m.get('max_drawdown', 0):.2f}%")
-                mc4.metric("夏普比率", f"{_m.get('sharpe', 0):.2f}")
-                # 资金曲线
-                curve = res.get("curve")
-                if curve is not None and not curve.empty:
-                    st.line_chart(curve.set_index("date")["value"], height=300)
-        except Exception as e:
-            st.error(f"❌ 策略运行失败: {e}")
-            st.exception(e)
+                with st.spinner("校验并保存..."):
+                    _r = custom_strategy.save_strategy(_nm, _code)
+                if _r["ok"]:
+                    st.success(f"✅ 已保存「{_nm}」v{_r['version']}（{_r['kind']}）")
+                    _sync = _r.get("sync", {})
+                    if _sync.get("ok"):
+                        st.caption("☁️ " + _sync.get("msg", ""))
+                    else:
+                        st.warning("⚠️ " + _sync.get("msg", "NAS 同步失败"))
+                    _gap = custom_strategy.check_data_needs(_r.get("data_needs"))
+                    if not _gap["ok"]:
+                        st.info("📥 " + _gap["message"])
+                        if st.button("排队补数", key="lab_gapfill"):
+                            _n = custom_strategy.report_to_tasks(_gap["gaps"])
+                            st.success(f"已提交 {_n} 条补数任务，由后台 Worker 执行")
+                else:
+                    st.error("❌ " + _r["error"])
+
+        if bt_it:
+            _v = custom_strategy.validate(_code)
+            if not _v["ok"]:
+                st.error("❌ " + _v["error"])
+            else:
+                _gap = custom_strategy.check_data_needs(_v["data_needs"])
+                if not _gap["ok"]:
+                    st.warning("📥 " + _gap["message"] + "（可先保存后点「排队补数」）")
+                _p = dict(_v["params"])
+                _p.setdefault("top_n", top_n)
+                _p.setdefault("weight_fraction", 0.75)
+                try:
+                    _feat = require_data()
+                    _entry, _kind = custom_strategy.entry_from_code(_code)
+                    with st.spinner("🔄 运行回测..."):
+                        if _kind == "class":
+                            _inst = _entry(**_p)
+                            _res = run_backtest(
+                                _feat, _inst, strategy_params={},
+                                initial_capital=initial_capital,
+                                top_n=int(_p.get("top_n", top_n)),
+                                hold_days=hold_days, limit_up_pct=limit_up_pct,
+                                start_date=backtest_start, end_date=backtest_end,
+                                cost_params=get_cost_params(),
+                                use_strategy_class=True, limit_rules=get_limit_rules())
+                        else:
+                            _res = run_backtest_auto(
+                                _feat, _entry, strategy_params=_p,
+                                initial_capital=initial_capital, hold_days=hold_days,
+                                top_n=int(_p.get("top_n", top_n)),
+                                limit_up_pct=limit_up_pct,
+                                start_date=backtest_start, end_date=backtest_end,
+                                cost_params=get_cost_params(),
+                                limit_rules=get_limit_rules())
+                    st.success("✅ 回测完成")
+                    _m = _res.get("performance", {})
+                    mc1, mc2, mc3, mc4 = st.columns(4)
+                    mc1.metric("总收益", f"{_m.get('total_return', 0):.2f}%")
+                    mc2.metric("年化收益", f"{_m.get('cagr', 0):.2f}%")
+                    mc3.metric("最大回撤", f"{_m.get('max_drawdown', 0):.2f}%")
+                    mc4.metric("夏普比率", f"{_m.get('sharpe', 0):.2f}")
+                    _curve = _res.get("curve")
+                    if _curve is not None and len(_curve):
+                        st.line_chart(pd.DataFrame(_curve).set_index("date")["value"],
+                                      height=300)
+                except Exception as _e:
+                    st.error(f"❌ 回测失败: {_e}")
+                    st.exception(_e)
+
+    st.divider()
+    with st.expander("📖 策略编写指南（接口 / 可用因子 / 示例）"):
+        st.markdown(
+            "两套契约：**函数式** `select(snap, **params) -> list[code]`；"
+            "**类式** 继承 `BaseStrategy` 实现 `on_bar(event) -> SignalEvent`"
+            "（可选 `on_tick(event)` 做盘中止损，仅模拟实盘推进时调用）。\n\n"
+            "`snap` 每行可用因子：`close/open/high/low/volume/amount/pct`、"
+            "`ma5/ma10/ma20/ma60`、`above_ma20/above_ma60/ma60_slope`、"
+            "`ret_5/ret_20/ret_60/ret_120/ret_250`、`cap_yi/turnover_pct/amount_ma20`、"
+            "`limit_up/vol_expand/max_dd_250`，财务 as-of 注入 `_f/_fmed/_sel_date`。\n\n"
+            "类式持仓读 `self.portfolio.positions`（`.code/.qty/.cost`），历史读 `self.feat`。\n\n"
+            "完整说明见仓库 `docs/05-strategy-api.md`。")
 
 
 # --- ⚙️ 参数设置 ---

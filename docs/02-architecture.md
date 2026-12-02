@@ -65,6 +65,7 @@
 | 采集层 | TickPlus（`data_store.tickplus_update_daily`） | 按日全市场日线一次拉取（前复权、量纲已对齐），小缺口（≤12 交易日）bulk 快补，替代逐只新浪串行 | 不做历史大缺口（仍走逐只路径）；token 走 `.env`→compose 注入 |
 | 采集层 | 通达信官网盘后包（`data_store.tdx_update_daily`） | TickPlus 整日写不进时的**备胎**：某交易日沪深全市场 zip（约 2.7MB，含成交额），同为按日全市场 | 价格不复权：写入前用包内昨收与库内前收比对（容差 0.5%），除权标的跳过交逐只前复权路径；包未发布（收盘后数小时）返回 0 |
 | 采集层 | `macro_source.py` | 宏观序列三源：**AKShare 主源**（GDP/CPI/PPI/M2/中美国债利差）+ **中债官方备份**（国债收益率曲线 10Y）+ **whatsid 第三参**（10Y/全市场PE/红利股息率/融资余额），落 `macro_series` 多源并存供互验 | 仅落库+页面展示，**不接入策略触发**；单源失败不影响其他源；whatsid 为个人站自算口径，只作交叉参考 |
+| 应用层 | `custom_strategy.py` | 策略实验室后端：自定义策略 CRUD（`custom_strategy` 表）、`exec`+线程超时加载、函数式/类式契约校验、`DATA_NEEDS` 缺口检查与排队、保存即推送 NAS | 仅本地自用口径（允许 import，不做 AST 白名单）；策略只出信号，撮合/成本/风控全在平台层；回测只跑 `on_bar`，`on_tick` 仅模拟盘中 |
 | 采集层 | `vendor/htbr/` | 技能运行时（`api_client.py`/`config.py`/`guardrails.py`），凭据经 `/root/.htbr` 只读挂载 | 不含凭据 |
 | 调度层 | `update_worker.py` | 定时任务、自举、任务消费、缓存预热 | 不提供 HTTP |
 | 基础设施 | `doh_patch.py` | DoH 兜底 | — |
@@ -92,6 +93,7 @@ streamlit_app ──▶ backtest_engine ──▶ (pandas/numpy)
 | 量化大师 | — | `home` | 全球行情（含世界地图区域筛选）、资讯摘要、5 宫格快捷入口、策略绩效对比 |
 | 量化策略 | 策略回测 | `backtest` | 策略与参数、资金曲线、逐笔交易、交易日历、持仓明细 |
 | 量化策略 | 今日选股 | `picks` | 最新交易日 Top N，自动写入 `pick_record` |
+| 量化策略 | 策略实验室 | `lab` | 自定义策略编辑（函数式/类式）、回测验证、按需补数、可建模拟账户；存 `custom_strategy` 表 |
 | 量化策略 | 投资组合 | `portfolio` | 以最新选股等权模拟建仓，浏览器直连算浮盈 |
 | 资讯 | — | `news` | 聚合资讯列表与详情跳转 |
 | 更多 | 参数设置 | `settings` | 语言、交易成本、回测区间、代理、新闻源开关 |
@@ -101,7 +103,7 @@ streamlit_app ──▶ backtest_engine ──▶ (pandas/numpy)
 额外事实：
 
 - 顶部快捷入口在除首页外的页面固定显示，当前页按钮 disabled 并由 CSS 高亮；首页不显示该行。
-- 路由中还存在 `page == "author"`（自定义策略编辑器，`exec` 用户代码），但**未注册到任何导航列表，当前不可达**。见 01 的 P1-3。
+- 原 `page == "author"`（半成品自定义策略页，契约与引擎不符且污染全局 `STRATEGIES`）已于 2026-12-02 重写为「🧩 策略实验室」`page == "lab"`，注册进 `FLAT_NAV`，详见 [05-strategy-api.md](./05-strategy-api.md)。
 
 ---
 
@@ -332,7 +334,7 @@ MarketBarEvent ──▶ Strategy.on_bar ──▶ SignalEvent ──▶ OrderEv
 | 问题 | 影响 | 对应计划 |
 |---|---|---|
 | `streamlit_app.py` 单文件约 3473 行，页面/样式/脚本混在一起 | 维护成本高、冲突概率大 | P1-1 |
-| `author` 页面已实现但不可达，且使用 `exec` 执行用户代码 | 死代码 + 安全面 | P1-3 |
+| ~~`author` 页面已实现但不可达~~ 已重写为「策略实验室」`lab`，`exec` 仍用于本地自用策略（线程超时+异常隔离） | 已交付（2026-12-02） | P1-3 |
 | `STRATEGY_REQUIREMENTS` 残留 3 个未注册策略 | 需求声明与实际策略不一致 | P0-2 |
 | 3 个部署脚本重复实现且硬编码凭据 | 安全风险、改一处要改三处 | P0-3 |
 | 无 `.gitignore` / 无版本控制 | 数据库与缓存可能被误提交 | P0-4 |

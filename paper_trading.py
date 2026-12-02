@@ -25,6 +25,7 @@ import data_store
 from backtest_engine import (
     CostModel, MarketCapStrategy, _filter_market_cap_universe,
     _etf_name_map, is_overseas_etf, market_cap_from_params,
+    SignalEvent, MarketBarEvent, BaseStrategy,
 )
 
 STRATEGY_ETF = "ETF策略"
@@ -87,7 +88,12 @@ def _name_of(code: str, names: dict | None = None) -> str:
 def create_account(name: str, strategy: str, initial_capital: float,
                    params: dict | None = None, fee: dict | None = None) -> int:
     """新建模拟交易账户; 费率缺省时从当前「参数设置」快照继承。"""
-    if strategy not in ALL_STRATEGIES:
+    # custom:<name> 自定义策略: 校验存在于 custom_strategy 表即放行
+    if strategy.startswith("custom:"):
+        import custom_strategy
+        if not custom_strategy.get_strategy(strategy.split("custom:", 1)[1]):
+            raise ValueError(f"未知自定义策略: {strategy}")
+    elif strategy not in ALL_STRATEGIES:
         raise ValueError(f"未知策略: {strategy}")
     capital = float(initial_capital)
     if capital <= 0:
@@ -627,6 +633,109 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
                              total, cm, "调仓买入", "调仓卖出")
 
 
+def _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, reason) -> None:
+    """把策略产出的 SignalEvent (buys/sells/sell_reasons) 映射到平台既有撮合函数。
+    与回测引擎口径一致: sells 整仓清出, buys 等权建仓到 weight_fraction。
+    策略只出信号; 成本/碎单/涨跌停/低买高卖全由 _buy/_sell/_rebalance_to_target 把关。"""
+    if sig is None:
+        return
+    p = acc["params"] or {}
+    total = _account_equity(conn, aid, prices)
+    if total <= 0:
+        return
+    held = {r["code"]: r for r in get_positions(aid, conn)}
+    buys = list(sig.buys or [])
+    sell_set = set(sig.sells or [])
+    # 持仓中不在新买入池的 → 换股清出 (与引擎 is_custom 每日重选一致)
+    for code in held:
+        if code not in buys:
+            sell_set.add(code)
+
+    for code in sell_set:
+        pos = held.get(code)
+        if not pos:
+            continue
+        px = prices.get(code)
+        if not px:
+            continue
+        rs = (sig.sell_reasons or {}).get(code, reason)
+        _sell(conn, aid, code, _name_of(code, names), int(pos["qty"]), px, rs, cm, ts)
+
+    if buys:
+        wf = float(p.get("weight_fraction", 0.75))
+        target_mv = total * wf / max(len(buys), 1)
+        for code in buys:
+            px = prices.get(code)
+            if not px:
+                continue
+            _rebalance_to_target(conn, aid, code, _name_of(code, names),
+                                 target_mv, px, total, cm,
+                                 reason + "买入", reason + "卖出")
+
+
+def _tick_custom(conn, acc, latest_date, ts) -> bool:
+    """自定义策略推进: 类式 on_bar 每日一次 + on_tick 盘中节拍; 函数式 select 每日一次。
+    信号统一经 _apply_signal 落到既有撮合。返回是否已推进 (数据未就绪 False)。"""
+    import custom_strategy
+    aid = acc["id"]
+    name = acc["strategy"].split("custom:", 1)[1]
+    try:
+        inst, fn, meta = custom_strategy.build_instance(name, acc["params"] or {})
+    except Exception as exc:      # noqa: BLE001
+        raise RuntimeError(f"自定义策略加载失败: {exc}") from exc
+
+    feat = data_store.load_feat_cached(allow_stale=True)
+    if not feat:
+        return False
+    latest = max((df["date"].iloc[-1] for df in feat.values() if len(df)), default=None)
+    if latest is None or str(latest)[:10] != str(latest_date)[:10]:
+        return False    # 因子缓存与日线库不同步, 等后台重算后再推进
+    snap = {code: df.iloc[-1].to_dict() for code, df in feat.items()
+            if len(df) and df["date"].iloc[-1] == latest}
+    if not snap:
+        return False
+
+    names = _etf_name_map()
+    cm = CostModel(**acc["fee"])
+    pos_rows = get_positions(aid, conn)
+    pos_objs = [custom_strategy._Pos(r["code"], r["name"], r["qty"], r["cost"])
+                for r in pos_rows]
+    codes = [r["code"] for r in pos_rows] + list(snap.keys())
+    prices = _price_map(codes, intraday=True)
+
+    # 注入与回测同构的上下文 (feat / portfolio.positions)
+    if inst is not None:
+        inst.feat = feat
+        inst.portfolio = custom_strategy._PortfolioView(pos_objs)
+
+    # ---- 日线 on_bar / 函数式 select: 每个日线日期只跑一次 ----
+    if acc.get("last_daily_date") != str(latest)[:10]:
+        if inst is not None:
+            ev = MarketBarEvent(date=latest, snapshot=snap, bars=None)
+            sig = custom_strategy._call_with_timeout(
+                inst.on_bar, (ev,), timeout=custom_strategy.TICK_TIMEOUT)
+            _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, "策略信号")
+        else:
+            picks = custom_strategy._call_with_timeout(
+                fn, (snap,), kwargs=dict(acc["params"] or {}),
+                timeout=custom_strategy.TICK_TIMEOUT) or []
+            picks = [c for c in picks if c in snap]
+            sig = SignalEvent(date=latest, buys=picks, sells=[],
+                              rebalance_orders={})
+            _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, "策略信号")
+
+    # ---- 盘中 on_tick: 仅类式且自定义了 on_tick 时, 交易时段每轮调用 ----
+    if inst is not None and _in_trading_hours():
+        has_tick = type(inst).on_tick is not BaseStrategy.on_tick
+        if has_tick:
+            tev = custom_strategy.TickEvent(date=_today(), snapshot=snap,
+                                            prices=prices, positions=pos_objs)
+            sig = custom_strategy._call_with_timeout(
+                inst.on_tick, (tev,), timeout=custom_strategy.TICK_TIMEOUT)
+            _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, "盘中信号")
+    return True
+
+
 def _tick_factor(conn, acc, latest_date, ts) -> bool:
     """ETF策略 / 市值策略: 用最近一个已完成日线的选股结果, 按当前实时价调仓
 
@@ -809,6 +918,12 @@ def _tick_locked(aid: int, acc: dict) -> dict:
             _tick_grid(conn, acc, _now(), intraday=True)
         elif strategy == STRATEGY_REBALANCE:
             _tick_rebalance(conn, acc, _now(), intraday=True)
+        elif strategy.startswith("custom:"):
+            ok = bool(_tick_custom(conn, acc, latest_date, _now()))
+            if ok:
+                conn.execute(
+                    "UPDATE paper_account SET last_daily_date=? WHERE id=?",
+                    (_today(), aid))
         else:
             ok = bool(_tick_factor(conn, acc, latest_date, _now()))
             if ok:

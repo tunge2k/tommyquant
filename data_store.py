@@ -236,6 +236,20 @@ def init_db():
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_macro_series ON macro_series(series, date)")
+    # ===== 自定义策略 (策略实验室: 函数式/类式, 存源码全文, 供回测与模拟推进加载) =====
+    # name 唯一; version 每次保存 +1 (账户引用记录 used_version 供溯源)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS custom_strategy (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            name       TEXT NOT NULL UNIQUE,
+            kind       TEXT NOT NULL,          -- 'func' 函数式 / 'class' 类式(BaseStrategy)
+            code       TEXT NOT NULL,          -- 源码全文
+            params     TEXT,                   -- JSON: 参数默认值 (表单来源)
+            data_needs TEXT,                   -- JSON: DATA_NEEDS 声明
+            version    INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT, updated_at TEXT
+        )
+    """)
     # 升级: 旧库补 link 列
     try:
         conn.execute("ALTER TABLE news ADD COLUMN link TEXT")
