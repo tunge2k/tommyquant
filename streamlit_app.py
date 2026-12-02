@@ -31,6 +31,7 @@ from backtest_engine import (
 import data_store
 import news_fetcher
 import perf_report
+import price_limits
 import robust_backtest as rb
 import bt_best_state as bbs
 from world_map_countries import COUNTRY_PATHS, TRACKED_COUNTRIES   # 国家轮廓 (equirectangular)
@@ -3222,6 +3223,9 @@ const ROWS = __ROWS__;
 const RT = {};
 const UP="#dc2626", DOWN="#16a34a", FLAT="#64748b";
 function money(v){ return v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}); }
+/* ETF 场内基金价格惯例保留 3 位小数 (如 1.928), 股票 2 位 */
+function isEtf(c){ var s=String(c||'').toLowerCase(); if(s.indexOf('sh')===0||s.indexOf('sz')===0||s.indexOf('bj')===0) s=s.slice(2); return /^(15|16|50|51|52|56|58)/.test(s); }
+function px(v, c){ return (v==null||!isFinite(v)) ? '-' : (isEtf(c) ? v.toFixed(3) : v.toFixed(2)); }
 function colorOf(v){ return v>0?UP:(v<0?DOWN:FLAT); }
 function build(){
   let cost=0, mv=0, rt=0;
@@ -3233,8 +3237,8 @@ function build(){
     const c = r.shares*r.buy, m = r.shares*p, pnl = m-c, pct = (p/r.buy-1)*100;
     cost += c; mv += m;
     const col = colorOf(pnl);
-    return '<tr><td>'+r.c+'</td><td>'+r.date+'</td><td>'+r.buy.toFixed(2)+'</td>'+
-           '<td style="font-weight:600;color:'+col+'">'+p.toFixed(2)+'</td>'+
+    return '<tr><td>'+r.c+'</td><td>'+r.date+'</td><td>'+px(r.buy, r.c)+'</td>'+
+           '<td style="font-weight:600;color:'+col+'">'+px(p, r.c)+'</td>'+
            '<td>'+r.shares+'</td><td>'+money(m)+'</td>'+
            '<td style="color:'+col+'">'+money(pnl)+'</td>'+
            '<td style="color:'+col+'">'+pct.toFixed(2)+'%</td></tr>';
@@ -3354,6 +3358,9 @@ let VIEW = null;
 const ZOOM_MIN = 20;   // 放大后至少保留的K线根数
 
 function money(v){ return (v==null||!isFinite(v)) ? '-' : v.toFixed(2); }
+/* ETF 价格惯例 3 位小数 (如 1.928), 股票 2 位 */
+function isEtf(c){ var s=String(c||'').toLowerCase(); if(s.indexOf('sh')===0||s.indexOf('sz')===0||s.indexOf('bj')===0) s=s.slice(2); return /^(15|16|50|51|52|56|58)/.test(s); }
+function px2(v, c){ return (v==null||!isFinite(v)) ? '-' : (isEtf(c) ? v.toFixed(3) : v.toFixed(2)); }
 function cls(v){ return v>0?'pos':(v<0?'neg':'flat'); }
 
 function build(){
@@ -3368,8 +3375,8 @@ function build(){
     const chg = q !== undefined && r.c0 ? (q/r.c0-1)*100 : null;
     const selCls = (SEL && SEL.q === r.q) ? ' class="sel"' : '';
     return '<tr data-q="'+r.q+'" data-c="'+r.c+'"'+selCls+'>'+
-      '<td>'+r.c+'</td><td>'+money(r.c0)+'</td>'+
-      '<td class="'+(chg===null?'flat':cls(chg))+'" style="font-weight:600">'+money(px)+'</td>'+
+      '<td>'+r.c+'</td><td>'+px2(r.c0, r.c)+'</td>'+
+      '<td class="'+(chg===null?'flat':cls(chg))+'" style="font-weight:600">'+px2(px, r.c)+'</td>'+
       '<td class="'+(chg===null?'flat':cls(chg))+'">'+(chg===null?'-':(chg>0?'+':'')+chg.toFixed(2)+'%')+'</td>'+
       '<td class="'+cls(r.r5)+'">'+(r.r5==null?'-':r.r5.toFixed(2)+'%')+'</td>'+
       '<td class="'+cls(r.r20)+'">'+(r.r20==null?'-':r.r20.toFixed(2)+'%')+'</td>'+
@@ -3502,6 +3509,9 @@ function draw(){
 
   const arr = CUR.arr, n = arr.length;
   const vr = visRange(n), i0 = vr[0], i1 = vr[1], vn = i1 - i0;
+  /* 当前标的为 ETF 时价格保留 3 位小数 (场内基金惯例) */
+  const isEtfSel = SEL ? isEtf(SEL.c) : false;
+  const fp = function(v){ return isEtfSel ? v.toFixed(3) : v.toFixed(2); };
   const PL = 6, PR = 52, PT = 22, PB = 18;
   const volH = Math.round((H - PT - PB) * 0.20);
   const priceH = H - PT - PB - volH - 10;
@@ -3522,7 +3532,7 @@ function draw(){
   for(let i=0;i<=4;i++){
     const y = PT + priceH*i/4;
     g.beginPath(); g.moveTo(PL,y); g.lineTo(PL+plotW,y); g.stroke();
-    g.fillText((hi - (hi-lo)*i/4).toFixed(2), PL+plotW+6, y);
+    g.fillText(fp(hi - (hi-lo)*i/4), PL+plotW+6, y);
   }
 
   /* 蜡烛 (红涨绿跌) */
@@ -3567,7 +3577,7 @@ function draw(){
   g.textAlign = 'left'; g.textBaseline = 'top';
   maData.forEach(function(item){
     const last = item.v[i1-1];
-    const txt = 'MA' + item.n + ' ' + (last==null ? '-' : last.toFixed(2));
+    const txt = 'MA' + item.n + ' ' + (last==null ? '-' : fp(last));
     g.fillStyle = item.col;
     g.fillText(txt, lx, 4);
     lx += g.measureText(txt).width + 12;
@@ -3589,7 +3599,7 @@ function draw(){
     g.fillStyle = lk.c >= lk.o ? '#ef4444' : '#16a34a';
     g.fillRect(PL+plotW+2, ly-8, PR-4, 16);
     g.fillStyle = '#fff'; g.textAlign = 'left'; g.textBaseline = 'middle';
-    g.fillText(lk.c.toFixed(2), PL+plotW+6, ly);
+    g.fillText(fp(lk.c), PL+plotW+6, ly);
   }
 
   /* 十字光标 + 信息框 */
@@ -3602,8 +3612,8 @@ function draw(){
     const pc = HOV > 0 ? arr[HOV-1].c : k.o;
     const pct = pc ? (k.c/pc - 1)*100 : 0;
     const lines = [k.d,
-      '开 ' + k.o.toFixed(2) + '   收 ' + k.c.toFixed(2),
-      '高 ' + k.h.toFixed(2) + '   低 ' + k.l.toFixed(2),
+      '开 ' + fp(k.o) + '   收 ' + fp(k.c),
+      '高 ' + fp(k.h) + '   低 ' + fp(k.l),
       '涨跌 ' + (pct>0?'+':'') + pct.toFixed(2) + '%   量 ' + (k.v/10000).toFixed(2) + '万手'];
     const boxW = 148, boxH = 4*15 + 8;
     let bx = x + 12;
@@ -3718,6 +3728,9 @@ _LIVE_HOLDINGS_HTML = r"""
 const ROWS = __ROWS__;
 const RT = {};
 function money(v){ return (v==null||!isFinite(v)) ? '-' : v.toFixed(2); }
+/* ETF 价格惯例 3 位小数 (如 1.928), 股票 2 位 */
+function isEtf(c){ var s=String(c||'').toLowerCase(); if(s.indexOf('sh')===0||s.indexOf('sz')===0||s.indexOf('bj')===0) s=s.slice(2); return /^(15|16|50|51|52|56|58)/.test(s); }
+function px2(v, c){ return (v==null||!isFinite(v)) ? '-' : (isEtf(c) ? v.toFixed(3) : v.toFixed(2)); }
 function cls(v){ return v>0?'pos':(v<0?'neg':'flat'); }
 function build(){
   const hdr='<thead><tr><th>代码</th><th>选股日</th><th>买入价</th><th>现价</th><th>涨跌%</th></tr></thead>';
@@ -3727,8 +3740,8 @@ function build(){
     if(q !== undefined) rt++;
     const px = q !== undefined ? q : r.buy;
     const chg = r.buy ? (px/r.buy-1)*100 : 0;
-    return '<tr><td>'+r.c+'</td><td>'+r.date+'</td><td>'+money(r.buy)+'</td>'+
-      '<td class="'+cls(chg)+'" style="font-weight:600">'+money(px)+'</td>'+
+    return '<tr><td>'+r.c+'</td><td>'+r.date+'</td><td>'+px2(r.buy, r.c)+'</td>'+
+      '<td class="'+cls(chg)+'" style="font-weight:600">'+px2(px, r.c)+'</td>'+
       '<td class="'+cls(chg)+'">'+(chg>0?'+':'')+chg.toFixed(2)+'%</td></tr>';
   }).join('');
   document.getElementById('tbl').innerHTML = hdr+'<tbody>'+body+'</tbody>';
@@ -3794,6 +3807,19 @@ def _em_secid(code) -> str:
     if c.startswith(("6", "9", "5")):        # 5xxxxx = 沪市 ETF/基金
         return "1." + c
     return "0." + c
+
+
+def _fmt_px(v, code) -> str:
+    """价格格式化: ETF 场内基金保留 3 位小数 (行业惯例, 如 1.928), 股票 2 位"""
+    if v is None or (isinstance(v, float) and (v != v)):
+        return "-"
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if price_limits.is_etf(str(code)):
+        return f"{fv:,.3f}"
+    return f"{fv:,.2f}"
 
 
 # ==================== 回测结果展示 (参考掘金量化: 左图右指标 + 双 Tab) ====================
@@ -5535,7 +5561,8 @@ elif page == "backtest":
                         lambda d: f"{'买入' if d=='buy' else '卖出'}")
                     fills_show["原因"] = fills_show["原因"].apply(
                         lambda r: FILL_REASON_LABELS.get(r, r or "-"))
-                    fills_show["价格"] = fills_show["价格"].apply(lambda v: f"{v:,.3f}")
+                    fills_show["价格"] = [_fmt_px(_v, _c) for _v, _c in
+                                        zip(fills_show["价格"], fills_show["代码"])]
                     fills_show["数量"] = fills_show["数量"].apply(lambda v: f"{v:,}")
                     fills_show["金额"] = fills_show["金额"].apply(lambda v: f"{v:,.2f}")
                     fills_show["成本"] = fills_show["成本"].apply(lambda v: f"{v:,.2f}")
@@ -5591,6 +5618,11 @@ elif page == "backtest":
                                   "市值", "浮盈", "总资产"]
                     holds_df = holds_df[[c for c in _show_cols
                                          if c in holds_df.columns]]
+                    # 成本价/收盘价: ETF 3 位小数, 股票 2 位 (行业惯例)
+                    for _pc in ("成本价", "收盘价"):
+                        if _pc in holds_df.columns:
+                            holds_df[_pc] = [_fmt_px(_v, _c) for _v, _c in
+                                            zip(holds_df[_pc], holds_df["代码"])]
                     st.dataframe(holds_df, use_container_width=True,
                                  hide_index=True,
                                  height=_auto_height(len(holds_df), max_h=500))
@@ -5976,6 +6008,9 @@ elif page == "portfolio":
                              "fee", "pnl", "reason"]]
                 _tdf.columns = ["成交时间", "代码", "名称", "方向", "价格", "数量",
                                 "成交额", "费用", "已实现盈亏", "原因"]
+                # 价格: ETF 3 位小数, 股票 2 位 (行业惯例)
+                _tdf["价格"] = [_fmt_px(_v, _c) for _v, _c in
+                                zip(_tdf["价格"], _tdf["代码"])]
                 st.dataframe(_tdf, use_container_width=True, hide_index=True,
                              height=_auto_height(len(_tdf), max_h=420))
             else:
