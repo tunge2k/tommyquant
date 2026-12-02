@@ -38,6 +38,7 @@ COPY htbr_source.py .
 COPY exchange_source.py .
 COPY ths_source.py .
 COPY macro_source.py .
+COPY rt_feed.py .
 COPY custom_strategy.py .
 COPY world_map_countries.py .
 COPY vectorbt_etf_backtest.py .
