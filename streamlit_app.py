@@ -5995,8 +5995,9 @@ elif page == "lab":
     _names = [s["name"] for s in custom_strategy.list_strategies()]
     _tpl_labels = [n for n, _, _ in custom_strategy.TEMPLATES]
 
-    col_list, col_edit = st.columns([1, 2.2])
-    with col_list:
+    c_new, c_mine = st.columns(2)
+    col_edit = st.container()
+    with c_new:
         # ---- 新建策略: 引用模板 / 全新编写 ----
         st.markdown("**🆕 新建策略**")
         _mode = st.radio("新建方式", ["引用模板", "全新编写"], horizontal=True,
@@ -6014,7 +6015,7 @@ elif page == "lab":
                 st.session_state["lab_code"] = custom_strategy.TEMPLATE_BLANK
                 st.session_state["lab_name"] = ""
                 st.rerun()
-        st.divider()
+    with c_mine:
         # ---- 我的策略: 编辑 / 复制 / 删除 ----
         st.markdown("**📚 我的策略**")
         if _names:
