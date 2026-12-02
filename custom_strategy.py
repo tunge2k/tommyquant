@@ -569,6 +569,21 @@ class StopLossStrategy(BaseStrategy):
         return SignalEvent(date=event.date, sells=sells, sell_reasons=reasons)
 '''
 
+TEMPLATE_BLANK = '''# 自定义策略 —— 在此编写
+# 函数式: 定义 select(snap, **params) -> list[code]
+# 类式:   继承 BaseStrategy 实现 on_bar(event) -> SignalEvent (可选 on_tick)
+# 可用因子与完整说明见 docs/05-strategy-api.md
+DATA_NEEDS = {"datasets": ["daily_bar"], "lookback_days": 260}
+
+
+def select(snap, top_n=3):
+    picks = []
+    for code, f in snap.items():
+        # TODO: 在此写选股条件, f 为该股当日因子字典
+        pass
+    return picks[:top_n]
+'''
+
 TEMPLATES = [
     ("函数式·动量选股", "func", TEMPLATE_FUNC),
     ("类式·建仓调仓", "class", TEMPLATE_CLASS),

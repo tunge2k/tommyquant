@@ -5997,11 +5997,29 @@ elif page == "lab":
 
     col_list, col_edit = st.columns([1, 2.2])
     with col_list:
+        # ---- 新建策略: 引用模板 / 全新编写 ----
+        st.markdown("**🆕 新建策略**")
+        _mode = st.radio("新建方式", ["引用模板", "全新编写"], horizontal=True,
+                         key="lab_newmode", label_visibility="collapsed")
+        if _mode == "引用模板":
+            _tpl = st.selectbox("选择模板", _tpl_labels, key="lab_tpl")
+            if st.button("📥 引用该模板", use_container_width=True, key="lab_loadtpl"):
+                _code = dict((n, c) for n, k, c in custom_strategy.TEMPLATES)[_tpl]
+                st.session_state["lab_code"] = _code
+                st.session_state["lab_name"] = ""
+                st.rerun()
+        else:
+            st.caption("从空白骨架开始编写")
+            if st.button("📝 全新编写", use_container_width=True, key="lab_blank"):
+                st.session_state["lab_code"] = custom_strategy.TEMPLATE_BLANK
+                st.session_state["lab_name"] = ""
+                st.rerun()
+        st.divider()
+        # ---- 我的策略: 编辑 / 复制 / 删除 ----
         st.markdown("**📚 我的策略**")
         if _names:
             _pick = st.selectbox("选择已有策略", ["—"] + _names, key="lab_pick")
             _can = _pick != "—"
-            # 对已有策略的操作组合: 编辑 / 复制 / 删除
             _b_edit, _b_copy, _b_del = st.columns(3)
             with _b_edit:
                 if st.button("✏️ 编辑", use_container_width=True, disabled=not _can,
@@ -6030,14 +6048,6 @@ elif page == "lab":
                         st.error(_r["error"])
         else:
             st.caption("暂无已保存策略")
-        st.divider()
-        st.markdown("**🧪 模板**")
-        _tpl = st.selectbox("内置模板", _tpl_labels, key="lab_tpl")
-        if st.button("载入模板", use_container_width=True, key="lab_loadtpl"):
-            _code = dict((n, c) for n, k, c in custom_strategy.TEMPLATES)[_tpl]
-            st.session_state["lab_code"] = _code
-            st.session_state["lab_name"] = ""
-            st.rerun()
 
     with col_edit:
         st.markdown("**📝 策略代码**")
