@@ -40,6 +40,16 @@ class TestSchema(_TempDB):
         conn.close()
         self.assertEqual(cols, ["symbol", "adj_factor", "sec_type", "updated_at"])
 
+    def test_gm_dividend_tables_exist(self):
+        conn = ds.get_conn()
+        ev_cols = [r[1] for r in conn.execute("PRAGMA table_info(gm_dividend_event)")]
+        sync_cols = [r[1] for r in conn.execute("PRAGMA table_info(gm_dividend_sync)")]
+        alert_cols = [r[1] for r in conn.execute("PRAGMA table_info(gm_split_alert)")]
+        conn.close()
+        self.assertEqual(ev_cols, ["symbol", "date", "cash_div", "share_ratio", "updated_at"])
+        self.assertEqual(sync_cols, ["symbol", "events", "updated_at"])
+        self.assertEqual(alert_cols, ["symbol", "date", "kind", "detail", "updated_at"])
+
     def test_adj_factor_map_empty(self):
         self.assertEqual(ds.gm_adj_factor_map(), {})
 
@@ -124,14 +134,18 @@ class TestGmUpdateBars(_TempDB):
 
 
 class TestGmUpdateDividends(_TempDB):
+    @staticmethod
+    def _ev(sym, date, cash=0.0, sdr=0.0):
+        return {"symbol": sym, "date": date, "cash_div": cash, "share_div_ratio": sdr}
+
     def test_cum_div_accumulation(self):
-        """掘金给单次每股分红 → 按日期升序累加成库内累计分红口径"""
-        events = [{"date": "2020-01-15", "cash_div": 0.033},
-                  {"date": "2020-07-15", "cash_div": 0.048},
-                  {"date": "2021-01-15", "cash_div": 0.035}]
+        """批量 snapshot 给单次每股分红 → 按日期升序累加成库内累计分红口径"""
+        events = [self._ev("sh510300", "2020-01-15", 0.033),
+                  self._ev("sh510300", "2020-07-15", 0.048),
+                  self._ev("sh510300", "2021-01-15", 0.035)]
         with mock.patch.object(ds, "_gm_source") as m:
             m.return_value.available.return_value = True
-            m.return_value.fetch_dividends.return_value = events
+            m.return_value.fetch_dividends_snapshot.return_value = events
             n = ds.gm_update_dividends(["sh510300"])
         self.assertEqual(n, 3)
         conn = ds.get_conn()
@@ -142,27 +156,140 @@ class TestGmUpdateDividends(_TempDB):
         self.assertEqual(rows, [("2020-01-15", 0.033), ("2020-07-15", 0.081),
                                 ("2021-01-15", 0.116)])
 
-    def test_sync_progress_written(self):
-        """无分红标的也要留痕, 否则每天重复请求"""
-        with mock.patch.object(ds, "_gm_source") as m:
-            m.return_value.available.return_value = True
-            m.return_value.fetch_dividends.return_value = []
-            ds.gm_update_dividends(["sh510300"])
+    def test_add_only_never_overwrites(self):
+        """只补不覆盖: 库内已有日期的 cum 原值不动, 只插缺失日期"""
         conn = ds.get_conn()
-        row = conn.execute(
-            "SELECT symbol FROM etf_dividend_sync WHERE symbol='sh510300'").fetchone()
+        conn.execute("INSERT INTO etf_dividend (symbol, date, cum_div, updated_at) "
+                     "VALUES ('sh510300','2020-01-15',0.033,'2026-01-01')")
+        conn.commit()
         conn.close()
-        self.assertIsNotNone(row)
-
-    def test_symbol_failure_skipped(self):
+        events = [self._ev("sh510300", "2020-01-15", 0.999),   # 同日不同金额 → 不得覆盖
+                  self._ev("sh510300", "2020-07-15", 0.048),
+                  self._ev("sh510300", "2026-12-02", 0.052)]
         with mock.patch.object(ds, "_gm_source") as m:
             m.return_value.available.return_value = True
+            m.return_value.fetch_dividends_snapshot.return_value = events
+            n = ds.gm_update_dividends(["sh510300"])
+        self.assertEqual(n, 2)                      # 只新增 2 行
+        conn = ds.get_conn()
+        rows = conn.execute(
+            "SELECT date, cum_div FROM etf_dividend WHERE symbol='sh510300' "
+            "ORDER BY date").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("2020-01-15", 0.033),    # 原值保留
+                                ("2020-07-15", 0.081),    # 0.033 + 0.048
+                                ("2026-12-02", 0.133)])   # 0.081 + 0.052
 
-            def boom(sym):
-                raise RuntimeError("boom")
+    def test_event_table_and_freshness(self):
+        """权威事件落 gm_dividend_event; 新鲜度写独立 gm_dividend_sync (不碰新浪表)"""
+        events = [self._ev("sh510300", "2020-01-15", 0.033, 2.0)]
+        with mock.patch.object(ds, "_gm_source") as m:
+            m.return_value.available.return_value = True
+            m.return_value.fetch_dividends_snapshot.return_value = events
+            # sh510500 无事件也要留新鲜度痕, 否则每天重复全量对账
+            ds.gm_update_dividends(["sh510300", "sh510500"])
+        conn = ds.get_conn()
+        ev = conn.execute("SELECT symbol, date, cash_div, share_ratio "
+                          "FROM gm_dividend_event").fetchall()
+        sync = dict(conn.execute("SELECT symbol, events FROM gm_dividend_sync").fetchall())
+        sina = conn.execute("SELECT COUNT(*) FROM etf_dividend_sync").fetchone()[0]
+        conn.close()
+        self.assertEqual(ev, [("sh510300", "2020-01-15", 0.033, 2.0)])
+        self.assertEqual(sync, {"sh510300": 1, "sh510500": 0})
+        self.assertEqual(sina, 0)   # 不得写新浪新鲜度表, 避免互斥「喂饱」
 
-            m.return_value.fetch_dividends.side_effect = boom
+    def test_snapshot_failure_returns_zero(self):
+        with mock.patch.object(ds, "_gm_source") as m:
+            m.return_value.available.return_value = True
+            m.return_value.fetch_dividends_snapshot.side_effect = RuntimeError("boom")
             self.assertEqual(ds.gm_update_dividends(["sh510300"]), 0)
+
+    def test_unavailable_returns_zero(self):
+        with mock.patch.object(ds, "_gm_source") as m:
+            m.return_value.available.return_value = False
+            self.assertEqual(ds.gm_update_dividends(["sh510300"]), 0)
+
+
+class TestMergeDivEvents(unittest.TestCase):
+    """_merge_div_events: 只补不覆盖 + 累计口径推进"""
+
+    def test_lib_rows_untouched(self):
+        lib = [("2020-01-15", 0.033)]
+        gm = [("2020-01-15", 0.999, 0.0), ("2020-07-15", 0.048, 0.0)]
+        self.assertEqual(ds._merge_div_events(lib, gm), [("2020-07-15", 0.081)])
+
+    def test_accumulates_from_zero_without_lib(self):
+        gm = [("2020-01-15", 0.033, 0.0), ("2020-07-15", 0.048, 0.0)]
+        self.assertEqual(ds._merge_div_events([], gm),
+                         [("2020-01-15", 0.033), ("2020-07-15", 0.081)])
+
+    def test_split_marker_keeps_cum(self):
+        """折算日无现金 → 记 cum 不变的 marker 行, 后续现金继续累加"""
+        lib = [("2020-01-15", 0.5)]
+        gm = [("2021-03-11", 0.0, 2.0), ("2022-01-15", 0.1, 0.0)]
+        self.assertEqual(ds._merge_div_events(lib, gm),
+                         [("2021-03-11", 0.5), ("2022-01-15", 0.6)])
+
+    def test_event_before_lib_first_date(self):
+        """库前历史事件先补, 走到库内首行时累计同步为库内权威值"""
+        lib = [("2015-04-15", 0.0)]
+        gm = [("2010-06-15", 0.12, 0.0)]
+        self.assertEqual(ds._merge_div_events(lib, gm), [("2010-06-15", 0.12)])
+
+
+class TestGmSplitCheck(_TempDB):
+    """份额折算校验: 启发式 vs 权威 share_ratio → gm_split_alert"""
+
+    def _bars(self, sym, pairs):
+        conn = ds.get_conn()
+        for d, c in pairs:
+            conn.execute(
+                "INSERT INTO daily_bar (symbol, date, open, high, low, close, "
+                "volume, amount, asset_type) VALUES (?,?,?,?,?,?,?,?,'etf')",
+                (sym, d, c, c, c, c, 1000.0, 10000.0))
+        conn.commit()
+        conn.close()
+
+    def _auth(self, sym, d, sr):
+        conn = ds.get_conn()
+        conn.execute("INSERT INTO gm_dividend_event (symbol, date, cash_div, "
+                     "share_ratio, updated_at) VALUES (?,?,0,?,?)",
+                     (sym, d, sr, "2026-12-03"))
+        conn.commit()
+        conn.close()
+
+    def test_missed_extra_mismatch(self):
+        # extra: 价格跳变但权威无折算事件
+        self._bars("sz159901", [("2026-01-05", 1.0), ("2026-01-06", 0.4)])
+        # missed: 权威大幅折算 (sr=2 → 期望 0.5) 但价格无跳变
+        self._bars("sz159902", [("2026-01-05", 1.0), ("2026-01-06", 1.0)])
+        self._auth("sz159902", "2026-01-06", 2.0)
+        # mismatch: 检出 0.7 vs 期望 0.5 (偏差 40% > 25%)
+        self._bars("sz159903", [("2026-01-05", 1.0), ("2026-01-06", 0.7)])
+        self._auth("sz159903", "2026-01-06", 2.0)
+        # 事件日无行情 (未覆盖) → 不算漏检
+        self._auth("sz159904", "2020-01-06", 2.0)
+        # 小幅折算 (sr=1.02 → 期望 0.98 在阈值带内) → 不算漏检
+        self._bars("sz159905", [("2026-01-05", 1.0), ("2026-01-06", 1.0)])
+        self._auth("sz159905", "2026-01-06", 1.02)
+
+        res = ds.gm_split_check()
+        self.assertEqual(res["missed"], 1)
+        self.assertEqual(res["extra"], 1)
+        self.assertEqual(res["mismatch"], 1)
+        self.assertEqual(res["events"], 4)
+
+        conn = ds.get_conn()
+        rows = conn.execute(
+            "SELECT symbol, date, kind FROM gm_split_alert ORDER BY symbol").fetchall()
+        conn.close()
+        self.assertEqual(rows, [
+            ("sz159901", "2026-01-06", "extra_by_heuristic"),
+            ("sz159902", "2026-01-06", "missed_by_heuristic"),
+            ("sz159903", "2026-01-06", "ratio_mismatch")])
+
+        # 重复执行: 全量重写, 结果稳定
+        self.assertEqual(ds.gm_split_check(), res)
 
 
 class TestGmUpdateAdjFactors(_TempDB):

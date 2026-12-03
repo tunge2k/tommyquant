@@ -2197,7 +2197,9 @@ def _cost_str() -> str:
             f"|limit:{int(lr['enforce'])}{int(lr['strict_open'])}{int(lr['use_st'])}")
 
 
-BACKTEST_LOGIC_VERSION = 22  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
+BACKTEST_LOGIC_VERSION = 23  # 回测/调仓逻辑有实质变更时 +1, 使旧缓存失效
+# v23: ETF 分红事件补入掘金权威数据 (GetDividendsSnapshot 批量同步, 只补不覆盖) →
+#      分红后复权因子口径变化; 份额折算校验告警落 gm_split_alert (只告警不改推断逻辑)
 # v19: 偏差基准默认回退为 center。v18 的 dynamic 在小阈值配置下会把偏离按总资产
 #      稀释(5% 阈值≈价格涨 31% 才触发), 实测用户参数 375.18% → 359.66%;
 #      仅 top_n=2/15%/年再平衡的大阈值配置下 dynamic 更优。default_params 同步回退。
@@ -6560,6 +6562,24 @@ elif page == "data":
               delta=f"已映射 {iv['mapped_symbols']} 只")
     h2.metric("指数估值记录", f"{iv['rows']:,}",
               delta=f"最新 {iv['last_date']}（跟踪指数口径）")
+
+    # ETF 份额折算校验告警 (启发式推断 vs 掘金权威 share_ratio, 只告警不改回测逻辑)
+    _alert_cn = {"missed_by_heuristic": "启发式漏检", "extra_by_heuristic": "启发式多检",
+                 "ratio_mismatch": "比例不符"}
+    _alerts = data_store.gm_split_alert_list()
+    with st.expander(f"⚠️ 份额折算校验告警（{len(_alerts)} 条）", expanded=bool(_alerts)):
+        if not _alerts:
+            st.caption("无告警：启发式折算推断与掘金权威 share_ratio 一致，或权威事件尚未同步")
+        else:
+            st.dataframe(
+                pd.DataFrame([{"标的": a["symbol"], "日期": a["date"],
+                               "类型": _alert_cn.get(a["kind"], a["kind"]),
+                               "明细": a["detail"], "更新时间": a["updated_at"]}
+                              for a in _alerts]),
+                use_container_width=True, hide_index=True)
+            st.caption("口径：启发式 = 单日涨跌幅超 ±25% 判为份额折算（_adjust_fund_splits）；"
+                       "权威 = 掘金 share_ratio。漏检只统计事件日已有行情的大幅折算；"
+                       "本表仅做校验告警，不改回测推断逻辑。")
 
     import data_manager
     req_lines = "\n".join(

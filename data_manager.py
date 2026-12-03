@@ -2002,18 +2002,26 @@ def gm_fill_holes_recent(window: int = 30) -> dict:
 
 
 def gm_extras_sync() -> dict:
-    """掘金附加数据同步: ETF 分红 + 复权因子 (失败只记日志, 不影响行情同步)
+    """掘金附加数据同步: ETF 分红 + 份额折算校验 + 复权因子 (失败只记日志, 不影响行情同步)
 
-    - 分红: 掘金给单次每股分红, 按日期升序累加成库内的「累计分红」口径
+    - 分红: 批量 GetDividendsSnapshot (全库约 0.3s), 只补不覆盖合并进 etf_dividend,
+      同时落 gm_dividend_event (含权威 share_ratio) 与独立新鲜度 gm_dividend_sync
+    - 份额折算校验: 启发式推断 vs 权威 share_ratio → 告警落 gm_split_alert (只告警不改逻辑)
     - 复权因子: 标的级快照, 一天一次足够; 用途是为 ETF 份额折算提供权威校验
     """
-    out = {"gm_dividends": 0, "gm_adj_factors": 0}
+    out = {"gm_dividends": 0, "gm_split_alerts": 0, "gm_adj_factors": 0}
     try:
         etfs = [s for s, _ in data_store.get_etf_codes()]
         if etfs:
             out["gm_dividends"] = data_store.gm_update_dividends(etfs)
     except Exception as e:
         print(f"[data_manager] 掘金分红同步失败: {type(e).__name__}: {e}", file=sys.stderr)
+    try:
+        chk = data_store.gm_split_check()
+        out["gm_split_alerts"] = (chk.get("missed", 0) + chk.get("extra", 0)
+                                  + chk.get("mismatch", 0))
+    except Exception as e:
+        print(f"[data_manager] 份额折算校验失败: {type(e).__name__}: {e}", file=sys.stderr)
     try:
         out["gm_adj_factors"] = data_store.gm_update_adj_factors()
     except Exception as e:

@@ -9,6 +9,7 @@ SQLite 数据层 —— 历史回测数据 + 实时策略数据 统一存储
   download_log  下载日志 (数据覆盖范围管理)
 """
 import os
+import sys
 import time
 import sqlite3
 import random
@@ -377,6 +378,40 @@ def init_db():
         events      INTEGER,
         updated_at  TEXT
     );
+
+    -- ===== 掘金权威分红/折算事件 (时序, 由 GetDividendsSnapshot 批量拉取) =====
+    -- 用途 1: 补齐 etf_dividend 缺失的现金分红 (新浪源只覆盖部分标的)
+    -- 用途 2: share_div_ratio 提供份额折算的权威比例, 用于校验 _adjust_fund_splits
+    --   的启发式推断 (只做校验告警, 不改回测推断逻辑)
+    CREATE TABLE IF NOT EXISTS gm_dividend_event (
+        symbol       TEXT NOT NULL,
+        date         TEXT NOT NULL,     -- 事件日 YYYY-MM-DD
+        cash_div     REAL,              -- 单次每股现金分红 (元/份)
+        share_ratio  REAL,              -- 份额折算比例 (0=无折算); 价格跳变 ≈ 1/share_ratio
+        updated_at   TEXT,
+        PRIMARY KEY (symbol, date)
+    );
+    CREATE INDEX IF NOT EXISTS idx_gm_div_event_date ON gm_dividend_event(date);
+
+    -- 掘金分红同步新鲜度 (独立于新浪的 etf_dividend_sync, 避免两边互相喂饱)
+    CREATE TABLE IF NOT EXISTS gm_dividend_sync (
+        symbol      TEXT PRIMARY KEY,
+        events      INTEGER,
+        updated_at  TEXT
+    );
+
+    -- 份额折算校验告警: 启发式推断 vs 掘金权威 share_ratio 的差异清单
+    -- kind: missed_by_heuristic(权威有折算但启发式漏检) / extra_by_heuristic(启发式误判)
+    --       / ratio_mismatch(双方都检出但比例不符)
+    CREATE TABLE IF NOT EXISTS gm_split_alert (
+        symbol      TEXT NOT NULL,
+        date        TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        detail      TEXT,               -- JSON 明细
+        updated_at  TEXT,
+        PRIMARY KEY (symbol, date, kind)
+    );
+    CREATE INDEX IF NOT EXISTS idx_gm_split_alert_kind ON gm_split_alert(kind);
 
     -- ===== 掘金复权因子 (标的级快照, 非时序) =====
     -- 掘金 GetInstruments 返回的 adj_factor 是当前值, 一天一次即可;
@@ -1768,11 +1803,42 @@ def _gm_target_symbols(kind: str, only: set | None) -> list[str]:
     return sorted(r[0] for r in rows if r and r[0])
 
 
-def gm_update_dividends(symbols: list[str]) -> int:
-    """掘金分红同步到 etf_dividend (除息日 + 累计分红口径), 返回写入行数
+def _merge_div_events(lib_rows, gm_events):
+    """只补不覆盖合并分红事件 → 返回应新增的 (date, cum_div) 行
 
-    掘金给「单次每股分红」(cash_div), 库内 etf_dividend 是「自成立以来累计分红」
-    (cum_div) → 按日期升序累加换算。个股 dividend 表是报告期口径, 不写入。
+    库内口径为准 (红线): lib_rows 已有的日期一律保留原值, 只插入缺失日期。
+    新增行的累计分红按时间轴推进:
+      - 走到库内已有日期 → 运行累计同步为库内 cum (库内权威, 原值不动)
+      - 新的现金分红日   → 运行累计 + 单次现金分红
+      - 新的折算日(无现金) → 记一条 cum 不变的 marker 行, 与库内折算起点行口径一致
+    lib_rows: [(date, cum_div), ...] 升序; gm_events: [(date, cash, share_ratio), ...]
+    返回 [(date, cum_div), ...] 升序, 仅含库内缺失的日期。
+    """
+    lib_map = dict(lib_rows)
+    gm_cash = {d: c for d, c, _ in gm_events if c > 0}
+    gm_split = {d for d, _, sr in gm_events if sr > 0}
+    dates = sorted(set(lib_map) | set(gm_cash) | gm_split)
+    out = []
+    cum = 0.0
+    for d in dates:
+        if d in lib_map:
+            cum = float(lib_map[d])                    # 库内日期: 同步累计, 原值不动
+        else:
+            cum = round(cum + gm_cash.get(d, 0.0), 6)
+            out.append((d, cum))
+    return out
+
+
+def gm_update_dividends(symbols: list[str]) -> int:
+    """掘金分红同步 (批量 GetDividendsSnapshot) → 落 gm_dividend_event
+    → 只补不覆盖合并进 etf_dividend, 返回新增分红行数
+
+    掘金给「单次每股现金分红」(cash_div), 库内 etf_dividend 是「累计分红」(cum_div),
+    合并规则见 _merge_div_events; share_div_ratio (份额折算比例) 存 gm_dividend_event,
+    供 gm_split_check 做权威校验 (只告警, 不改 _adjust_fund_splits 推断逻辑)。
+    新鲜度写独立的 gm_dividend_sync: 不能写 etf_dividend_sync, 否则会把新浪源的
+    30 天新鲜度过滤「喂饱」, 导致新浪分红同步被永久跳过。
+    批量接口全库单次请求约 0.3s (旧逐只要 60s+), 故每天全量拉取, 不做增量窗口。
     """
     gm = _gm_source()
     if gm is None or not gm.available():
@@ -1780,44 +1846,142 @@ def gm_update_dividends(symbols: list[str]) -> int:
     syms = [s for s in dict.fromkeys(symbols) if s]
     if not syms:
         return 0
-    ts = datetime.now().isoformat(timespec="seconds")
-    rows: list[tuple] = []
-    synced: list[tuple] = []
-    for sym in syms:
-        try:
-            events = gm.fetch_dividends(sym)
-        except Exception:
-            continue
-        if not events:
-            # 无分红也要留痕, 否则每天重复请求
-            synced.append((sym, 0, ts))
-            continue
-        cum = 0.0
-        n = 0
-        for ev in events:
-            cash = ev.get("cash_div")
-            if cash is None:
-                continue
-            cum += float(cash)
-            rows.append((sym, ev["date"], round(cum, 6), ts))
-            n += 1
-        synced.append((sym, n, ts))
-    if not rows and not synced:
-        return 0
-    conn = get_conn()
     try:
-        if rows:
+        events = gm.fetch_dividends_snapshot(syms)
+    except Exception as e:
+        print(f"[分红同步] 批量拉取失败: {e}", file=sys.stderr)
+        return 0
+    want = set(syms)
+    by_sym: dict[str, list] = {}
+    for ev in events or []:
+        s = ev.get("symbol")
+        if s in want:
+            by_sym.setdefault(s, []).append(
+                (ev["date"], float(ev.get("cash_div") or 0.0),
+                 float(ev.get("share_div_ratio") or 0.0)))
+    ts = datetime.now().isoformat(timespec="seconds")
+    ev_rows = [(s, d, c, sr, ts) for s, evs in by_sym.items()
+               for d, c, sr in evs]
+    # 拉取成功即刷新新鲜度 (无事件的标的也留痕, 否则每天重复全量对账)
+    synced = [(s, len(by_sym.get(s, [])), ts) for s in syms]
+    conn = get_conn()
+    added = 0
+    try:
+        if ev_rows:
             conn.executemany(
-                "INSERT OR REPLACE INTO etf_dividend (symbol, date, cum_div, updated_at) "
-                "VALUES (?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO gm_dividend_event "
+                "(symbol, date, cash_div, share_ratio, updated_at) VALUES (?,?,?,?,?)",
+                ev_rows)
         conn.executemany(
-            "INSERT OR REPLACE INTO etf_dividend_sync (symbol, events, updated_at) "
+            "INSERT OR REPLACE INTO gm_dividend_sync (symbol, events, updated_at) "
             "VALUES (?,?,?)", synced)
+        for s in sorted(by_sym):
+            have = conn.execute(
+                "SELECT date, cum_div FROM etf_dividend WHERE symbol=? ORDER BY date",
+                (s,)).fetchall()
+            new_rows = _merge_div_events(have, by_sym[s])
+            if new_rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO etf_dividend (symbol, date, cum_div, updated_at) "
+                    "VALUES (?,?,?,?)",
+                    [(s, d, c, ts) for d, c in new_rows])
+                added += len(new_rows)
         conn.commit()
     finally:
         conn.close()
-    invalidate_stats()
-    return len(rows)
+    if added:
+        invalidate_stats()      # n_div 变化 → 因子/回测缓存自动失效
+    return added
+
+
+def gm_split_check() -> dict:
+    """份额折算校验: 库内启发式 (_adjust_fund_splits) vs 掘金权威 share_ratio
+
+    只做校验告警 (DD8: 不改 _adjust_fund_splits 推断逻辑), 结果全量重写 gm_split_alert:
+      missed_by_heuristic  权威有大幅折算 (1/share_ratio 落在启发式阈值之外) 但启发式漏检
+      extra_by_heuristic   启发式检出价格跳变但权威无对应折算 (多半是现金除息缺口/数据缺口)
+      ratio_mismatch       双方都检出但价格比与 1/share_ratio 偏差 > 25%
+    事件日无行情 (库内未覆盖) 的不告警 —— 无法验证, 不算漏检。
+    返回 {"missed": n, "extra": n, "mismatch": n, "events": n}
+    """
+    conn = get_conn()
+    try:
+        # 权威事件: 标的须在启发式宇宙内 (纯代码前缀, 与 price_limits.is_etf 同口径)
+        auth = conn.execute(
+            "SELECT symbol, date, share_ratio FROM gm_dividend_event "
+            "WHERE share_ratio > 0 AND substr(symbol, 3, 2) IN "
+            "('15','16','50','51','52','56','58')").fetchall()
+        # 启发式检出: 与 _adjust_fund_splits 同阈值 (当日收盘/前收 >1.25 或 <0.80)
+        heu = conn.execute(
+            "SELECT symbol, date, close / prev_close FROM ("
+            "  SELECT symbol, date, close, "
+            "         LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS prev_close "
+            "  FROM daily_bar WHERE substr(symbol, 3, 2) IN "
+            "      ('15','16','50','51','52','56','58')"
+            ") WHERE prev_close > 0 AND close > 0 "
+            "  AND (close / prev_close > 1.25 OR close / prev_close < 0.80)").fetchall()
+        heu_by = {(s, d): float(r) for s, d, r in heu}
+        auth_by = {(s, d): float(sr) for s, d, sr in auth}
+        # 漏检候选: 权威大幅折算 (期望价格比 = 1/share_ratio 落在启发式阈值外)
+        cand = [(s, d, sr) for s, d, sr in auth
+                if (sr < 0.8 or sr > 1.25) and (s, d) not in heu_by]
+        # 事件日必须有行情才可验证 (未覆盖期不算漏检)
+        need: dict[str, set] = {}
+        for s, d, _ in cand:
+            need.setdefault(s, set()).add(d)
+        covered = set()
+        for s, ds in need.items():
+            q = ",".join("?" * len(ds))
+            for (dd,) in conn.execute(
+                    f"SELECT date FROM daily_bar WHERE symbol=? AND date IN ({q})",
+                    (s, *sorted(ds))):
+                covered.add((s, dd))
+        missed = [(s, d, sr) for s, d, sr in cand if (s, d) in covered]
+        extra = [(s, d, r) for (s, d), r in heu_by.items() if (s, d) not in auth_by]
+        mismatch = []
+        for (s, d), r in heu_by.items():
+            sr = auth_by.get((s, d))
+            if sr and sr > 0:
+                exp = 1.0 / sr
+                if abs(r - exp) / exp > 0.25:
+                    mismatch.append((s, d, r, exp, sr))
+        now = datetime.now().isoformat(timespec="seconds")
+        conn.execute("DELETE FROM gm_split_alert")
+        rows = ([(s, d, "missed_by_heuristic",
+                  json.dumps({"share_ratio": sr, "expected_ratio": round(1.0 / sr, 4),
+                              "note": "权威有大幅折算, 启发式未检出"}, ensure_ascii=False), now)
+                 for s, d, sr in missed]
+                + [(s, d, "extra_by_heuristic",
+                    json.dumps({"price_ratio": round(r, 4),
+                                "note": "启发式检出跳变, 权威无折算事件 (可能为除息缺口)"},
+                               ensure_ascii=False), now)
+                   for s, d, r in extra]
+                + [(s, d, "ratio_mismatch",
+                    json.dumps({"price_ratio": round(r, 4), "expected_ratio": round(exp, 4),
+                                "share_ratio": sr}, ensure_ascii=False), now)
+                   for s, d, r, exp, sr in mismatch])
+        if rows:
+            conn.executemany(
+                "INSERT OR REPLACE INTO gm_split_alert "
+                "(symbol, date, kind, detail, updated_at) VALUES (?,?,?,?,?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return {"missed": len(missed), "extra": len(extra),
+            "mismatch": len(mismatch), "events": len(auth)}
+
+
+def gm_split_alert_list(limit: int = 500) -> list[dict]:
+    """份额折算校验告警清单 (供数据管理页展示), 按类型、日期倒序"""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT symbol, date, kind, detail, updated_at FROM gm_split_alert "
+            "ORDER BY kind, date DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return [{"symbol": r[0], "date": r[1], "kind": r[2],
+             "detail": r[3] or "", "updated_at": r[4] or ""} for r in rows]
 
 
 def gm_update_adj_factors() -> int:

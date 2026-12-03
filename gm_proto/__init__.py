@@ -36,6 +36,7 @@ __all__ = [
     "Bar", "Bars",
     "Dividend", "Dividends",
     "GetDividendsReq",
+    "GetDividendsSnapshotReq",
     "GetInstrumentsReq", "Instrument", "Instruments",
     "GetTradingDatesReq", "GetTradingDatesRsp",
     "GetPreviousTradingDateReq", "GetPreviousTradingDateRsp",
@@ -100,7 +101,7 @@ def _export():
         # data.api
         "Bar", "Bars", "Dividend", "Dividends", "Instrument", "Instruments",
         # fundamental.api
-        "GetDividendsReq", "GetInstrumentsReq",
+        "GetDividendsReq", "GetDividendsSnapshotReq", "GetInstrumentsReq",
         "GetTradingDatesReq", "GetTradingDatesRsp",
         "GetPreviousTradingDateReq", "GetPreviousTradingDateRsp",
         "GetNextTradingDateReq", "GetNextTradingDateRsp",
@@ -121,6 +122,7 @@ _PKG_OF = {
     "Instrument": "data.api",
     "Instruments": "data.api",
     "GetDividendsReq": "fundamental.api",
+    "GetDividendsSnapshotReq": "fundamental.api",
     "GetInstrumentsReq": "fundamental.api",
     "GetTradingDatesReq": "fundamental.api",
     "GetTradingDatesRsp": "fundamental.api",

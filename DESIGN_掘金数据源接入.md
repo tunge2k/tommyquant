@@ -422,6 +422,9 @@ CREATE TABLE IF NOT EXISTS gm_adj_factor (
 | `fetch_dividends(symbol, start, end)` 必传区间 | 内部给默认值 `1990-01-01`~`2099-12-31` | 兼容（服务端不带区间返回空） |
 | `fetch_adj_factors()` 全市场一次 | 支持 `exchanges` 参数，默认沪深北三所 | 扩展 |
 | `adj_factor` 只做校验告警 | 同左（**不改** `_adjust_fund_splits`），另过滤 `adj_factor=0` | 一致 + 修正 |
+| 逐只 `GetDividends`（1681 次请求） | 改批量 `GetDividendsSnapshot` 一次全量（约 0.3s），独立新鲜度表 `gm_dividend_sync` | **遗留项 3 已闭环**（CH-6） |
+| 分红直接覆盖写 `etf_dividend` | `_merge_div_events` **只补不覆盖**（库内已有日期原值绝不动，新日期按运行累计续写） | **遗留项 2 前置**（CH-7） |
+| `adj_factor` 接入折算校验 | 实现为 `gm_split_check()`：权威 `share_ratio` 事件 vs 启发式价格比，告警落 `gm_split_alert` + 页面 expander | **遗留项 2 已闭环**（CH-8，DD8：不改推断逻辑） |
 
 ### 变更记录
 
@@ -432,3 +435,18 @@ CREATE TABLE IF NOT EXISTS gm_adj_factor (
 | CH-3 | 新增中间空洞检测与修补 | 覆盖率索引表达不了「中间缺几天」，库内实测 2984 格 | 提升均线/动量计算正确性 |
 | CH-4 | `gm_update_bars` 为主、`gm_update_daily` 为薄封装 | 区间取数是 gm 的核心优势，单日只是特例 | 无 |
 | CH-5 | 分红同步留痕表 | 无分红 ETF 每天重复请求 | 减少无效调用 |
+| CH-6 | 分红同步改批量 `GetDividendsSnapshot` + 独立 `gm_dividend_sync` 新鲜度 | 遗留项 3：逐只 1681 次请求耗时；不能写新浪 `etf_dividend_sync`（会把其 30 天过滤「喂饱」导致新浪永久跳过） | 全库拉取约 0.3s，每日全量、不做增量窗口 |
+| CH-7 | 分红合并改「只补不覆盖」`_merge_div_events` | 用户拍板：补进 `etf_dividend` 但不覆盖已有记录（新浪口径的 1120 行 cum 基准必须保住） | 实测合并 0 改写、93 只新增 378 行、合并后非单调 0 行；`BACKTEST_LOGIC_VERSION` 22→23 |
+| CH-8 | 折算校验实现用权威 `share_ratio` 事件而非 `adj_factor` | share_ratio 是事件级直接权威值；adj_factor 为全市场快照、时序化属 P2-5 | 告警落 `gm_split_alert`，`_adjust_fund_splits` 推断逻辑零改动（DD8） |
+
+### A/B 回测口径验证（遗留项 2 的前置要求，2026-12-03）
+
+- **容器全量回测 A/B**（NAS，`use_strategy_class=True`）：补库前后指标**逐位相同**
+  （total_return=56.763486 / sharpe=0.9837587 / max_drawdown=-19.779272 / calmar=0.8540720）。
+  原因：NAS 库 `etf_dividend` 已含全部掘金权威事件（`GM事件日缺库行=0`），合并新增 0 行 → 指纹不变 → 缓存命中同一结果。
+- **完整性对账（排除批量截断）**：本地同宇宙（1664 只）拉取 = 1107 事件/278 标的/176 折算，与容器**完全一致**；
+  放宽到日线全量 ETF 宇宙（2174 只）= 2954/484/721 ≈ 历史 dump 的 2976/489/721 → 差异纯属宇宙宽度
+  （多出的 511 只为 LOF/封基 sz16/sh501/sh52，不在东财选品宇宙 `get_etf_codes` 内）。
+- **因子级 A/B（本地库有真实缺口时）**：本地库 742 行 vs 掘金权威 1120 行 → 合并新增 378 行/93 只，
+  **52 只标的复权因子收盘价发生实质变化**（如 sh511130 最大差 3.369）→ 证明「有缺口时补库确实改变回测口径」，
+  而生产 NAS 库已无缺口 → 结论不变成立且非偶然。

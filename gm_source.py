@@ -39,6 +39,7 @@ _MAX_ATTEMPT = 3
 # 服务方法路径（无 *_pb2_grpc, 走通用 unary_unary 调用）
 _M_HISTORY_BARS = "/history.api.HistoryService/GetHistoryBars"
 _M_DIVIDENDS = "/fundamental.api.FundamentalService/GetDividends"
+_M_DIVIDENDS_SNAPSHOT = "/fundamental.api.FundamentalService/GetDividendsSnapshot"
 _M_INSTRUMENTS = "/fundamental.api.FundamentalService/GetInstruments"
 _M_TRADING_DATES = "/fundamental.api.FundamentalService/GetTradingDates"
 
@@ -360,6 +361,43 @@ def fetch_dividends(symbol: str, start: str = "", end: str = "") -> list[dict]:
             continue
         out.append({"date": date, "cash_div": _f(d.cash_div)})
     out.sort(key=lambda x: x["date"])
+    return out
+
+
+def fetch_dividends_snapshot(symbols: list[str], start: str = "", end: str = "") -> list[dict]:
+    """批量取分红 + 份额折算事件 (GetDividendsSnapshot)
+
+    服务端一次可接受上千个 symbols, 实测 2231 只 ETF 单请求 0.33s (逐只 GetDividends
+    需 60s+), 故分红同步走本接口。
+
+    返回 [{symbol, date, cash_div, share_div_ratio}, ...], 按日期升序。
+    - cash_div: 单次每股现金分红 (元/份)
+    - share_div_ratio: 份额折算比例 (0 表示无折算); 价格跳变 ≈ 1/share_div_ratio
+    注: 服务端在不带 date/end_date 时返回空, 必须给区间。
+    """
+    syms = [s for s in dict.fromkeys(symbols) if s]
+    if not syms:
+        return []
+    req = gm_proto.GetDividendsSnapshotReq()
+    req.symbols.extend([to_gm_symbol(s) for s in syms])
+    req.date = start or _DIV_START
+    req.end_date = end or _DIV_END
+    rsp = _call_with_retry(_M_DIVIDENDS_SNAPSHOT, req, gm_proto.Dividends)
+    out = []
+    for d in rsp.data:
+        date = _ts_to_date(d.created_at)
+        if not date:
+            continue
+        sym = to_project_symbol(d.symbol) if d.symbol else ""
+        if not sym:
+            continue
+        out.append({
+            "symbol": sym,
+            "date": date,
+            "cash_div": _f(d.cash_div) or 0.0,
+            "share_div_ratio": _f(d.share_div_ratio) or 0.0,
+        })
+    out.sort(key=lambda x: (x["symbol"], x["date"]))
     return out
 
 

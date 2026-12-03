@@ -8,8 +8,8 @@
 | # | 事项 | 说明 | 触发条件 |
 |---|---|---|---|
 | 1 | 掘金源失效的自动探测与告警 | 当前 gm 失败只会静默降级到 TickPlus/通达信，界面上看不出「主源已挂」 | 建议在 `app_settings` 记连续失败次数，连续 3 个交易日成功率为 0 → 页面提示「掘金源失效，已降级」 |
-| 2 | `adj_factor` 接入 `_adjust_fund_splits` 校验 | `gm_adj_factor` 已入库（8477 条）但当前只做数据留存，未参与 ETF 份额折算的推断校验 | 若出现 ETF 假暴跌误判，用 adj_factor 做权威比对告警（**改动前必须 A/B 验证回测口径**） |
-| 3 | `etf_dividend_sync` 增量窗口 | 当前分红同步对全部 ETF 逐只请求（1681 只），依赖 `etf_dividend_sync` 的 90 天新鲜度去重 | 若每日耗时偏高，可加「近 90 天有除息事件的标的优先」筛选 |
+| 2 | ~~`adj_factor` 接入 `_adjust_fund_splits` 校验~~ **已完成（2026-12-03）** | 实现为 `gm_split_check()`：用掘金权威份额折算事件（`gm_dividend_event.share_ratio`）与启发式（`close/prev_close` 跌破 0.80/涨破 1.25）比对，三类告警（漏检/多检/比例不符）全量落 `gm_split_alert` 表，数据管理页 expander 展示。**`_adjust_fund_splits` 推断逻辑未改**（DD8）；`adj_factor` 仍只做数据留存——share_ratio 事件是更直接的权威口径，adj_factor 时序化见 P2-5 | 已闭环，见 `DESIGN_掘金数据源接入.md` §9 |
+| 3 | ~~`etf_dividend_sync` 增量窗口~~ **已完成（2026-12-03）** | 改用掘金批量接口 `GetDividendsSnapshot` 一次全量拉取（全库约 0.3s，逐只 1681 次请求问题消失）；分红写入独立新鲜度表 `gm_dividend_sync`（不污染新浪 `etf_dividend_sync` 的 30 天过滤）；合并算法**只补不覆盖**（库内已有日期原值绝不动）。**不再需要增量窗口** | 已闭环，见 `DESIGN_掘金数据源接入.md` §9 |
 
 ## P2（观察项）
 
