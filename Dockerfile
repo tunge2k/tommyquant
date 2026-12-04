@@ -1,6 +1,6 @@
 # ============================================================
 # 涨停猎手 Pro —— Docker 镜像 (最简版)
-# 去掉所有 apt-get, 全部用 pip + python
+# 去掉所有 apt-get, 仅保留 libgomp1 (lightgbm 运行依赖), 其余全用 pip + python
 # ============================================================
 FROM python:3.13-slim
 
@@ -14,7 +14,10 @@ ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ENV PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
 ENV PIP_DEFAULT_TIMEOUT=180
 
-# 直接 pip 装所有东西 (无 apt)
+# 直接 pip 装所有东西 (仅 apt 安装 lightgbm 运行所需的 libgomp1)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
