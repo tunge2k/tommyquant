@@ -172,6 +172,7 @@ FLAT_NAV = [
     ("backtest",   "🔬 策略回测",   "🔬 Backtest",    False),
     ("picks",      "🎯 今日选股",   "🎯 Daily Picks", False),
     ("lab",        "🧩 策略实验室",   "🧩 Strategy Lab",  False),
+    ("ml",         "🧪 ML 训练",     "🧪 ML Training",   False),
     ("portfolio",  "💼 模拟交易",   "💼 Sim Trade",   True),   # 空一行, 策略区结束
     ("news",       "📰 财经资讯",   "📰 News",        True),   # 空一行
     ("data",       "💾 数据管理",   "💾 Data Center", False),
@@ -468,13 +469,13 @@ st.markdown("""
         color: var(--text-secondary);
         margin: 0 !important;
     }
-    /* 分组分隔线: FLAT_NAV 里 portfolio 之后 (第 4 个 = nth-child(4))、
-       news 之后 (第 5 个 = nth-child(5)) 加一条灰色 1px 分隔线 */
-    section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(4) {
+    /* 分组分隔线: FLAT_NAV 里 portfolio 之后 (第 5 个 = nth-child(5))、
+       news 之后 (第 6 个 = nth-child(6)) 加一条灰色 1px 分隔线 */
+    section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(5) {
         margin-bottom: 0.5rem;
     }
-    section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(4)::after,
-    section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(5)::after {
+    section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(5)::after,
+    section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(6)::after {
         content: "";
         display: block;
         height: 1px;
@@ -6040,6 +6041,12 @@ elif page == "portfolio":
             else:
                 st.caption("暂无成交记录")
 
+
+# --- 🧪 ML 训练监控 (75/25 训练 · 三重障碍 · 进度可观察) ---
+elif page == "ml":
+    _render_top_nav("ml", subtitle="75/25 时间切分 · 三重障碍标签 · 滚动重训 · 实时进度")
+    import ml_monitor
+    ml_monitor.render(lang=lang())
 
 # --- 🧩 策略实验室 (自定义策略: 编辑 / 回测 / 接入模拟交易) ---
 elif page == "lab":

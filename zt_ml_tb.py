@@ -1,0 +1,790 @@
+# -*- coding: utf-8 -*-
+"""涨停前择时 · 三重障碍 ML（重做版）
+
+背景: 阶段 4/5 用「次日是否涨停」二分类 + 负样本 10% 抽样, 预测目标与交易方式错位,
+      A/B 显著跑输。本脚本按 2026-12-04 的决定重做:
+      1) 标签 = 未来 5 日三重障碍（+5% 止盈 / -3% 止损 / 5 日到期）
+      2) 模型 = LightGBM 回归（预测 5 日障碍收益, 按预测收益排序选股）
+      3) 训练域 = 交易域: 主板非 ST、上市≥250 日、20 日均成交额≥5000 万、
+         T 日未涨停、T+1 开盘买入且非一字板
+      4) 评估 = 组合级模拟（TopK、逐日进场、障碍触发离场、双边 0.2% 成本）
+
+特征口径与回测引擎 backtest_engine.add_factors 对齐（不复权价, pct=close.pct_change,
+涨停=板块阈值-0.5, turnover_pct=turn, cap=流通市值亿）, 避免训练域/交易域漂移。
+
+命令:
+  python zt_ml_tb.py build    # 构建 ml_tb_dataset.parquet
+  python zt_ml_tb.py train    # walk-forward 训练 + 样本外打分 → ml_tb_oos.parquet/json
+  python zt_ml_tb.py sim      # 组合模拟（读 OOS 打分）→ 追加到 json
+  python zt_ml_tb.py all
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
+OUT_DIR = os.path.dirname(DB)
+DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset.parquet"
+OOS_PARQ = f"{OUT_DIR}/ml_tb_oos.parquet"
+RESULT = f"{OUT_DIR}/ml_tb_result.json"
+STATUS = f"{OUT_DIR}/ml_tb_status.json"
+EQUITY = f"{OUT_DIR}/ml_tb_equity.csv"
+
+START_DATE = "2005-01-01"     # 数据起点（早期市场结构差异过大）
+FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式）
+TRAIN_RATIO = 0.75            # 75% 时间训练 / 25% 回测（用户口径）
+TOP_N = 5                     # 组合持仓数
+COST = 0.002                  # 单边成本（佣金+印花+滑点）
+MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
+GATE = 0.90                   # 市场宽度门槛: env_up_ratio 低于该值则暂停开新仓
+
+# 与引擎对齐的可得特征（训练/推理同口径）
+FEATURES = [
+    "pct", "pct_lag", "ret_5", "ret_10", "ret_20", "ret_60", "ret_120", "ret_250",
+    "amp", "amp5", "amp20", "amp_ratio",
+    "ma5_dev", "ma10_dev", "ma20_dev", "ma60_dev", "ma120_dev",
+    "ma20_slope5", "ma60_slope", "max_dd_250",
+    "vol5", "vol20", "vol60", "vol_ratio_5_20", "vol_ratio_20_60",
+    "turn", "turn5", "turn20", "turn_ratio", "turn5_ratio",
+    "volume_ratio", "vol_ma5_ratio",
+    "high60_dist", "low60_dist", "pos60", "range20",
+    "up_days20", "limit20", "limit60",
+    "log_close", "log_cap", "is_star",
+    # ---- 量价行为/形态因子（2026-12 新增, 参考 Alpha101 子集与公开研报方向）----
+    "close_pos", "upper_shadow", "lower_shadow", "gap", "vwap_dev",
+    "amount_ratio5", "log_amount20", "turn_cv20",
+    "big_up20", "limit_fail20", "down_vol20", "ret_skew20",
+    "ma5_ma20_spread", "new_high20_dist",
+]
+
+
+def conn():
+    c = sqlite3.connect(DB, timeout=300)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA cache_size=-2000000")
+    return c
+
+
+def _status(**kw):
+    """写入训练状态, 供容器界面实时观察 (stage/progress/message/result)"""
+    try:
+        cur = {}
+        if os.path.exists(STATUS):
+            with open(STATUS, encoding="utf-8") as f:
+                cur = json.load(f)
+        cur.update(kw)
+        cur["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(STATUS, "w", encoding="utf-8") as f:
+            json.dump(cur, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _board_limit(sym: pd.Series) -> np.ndarray:
+    """板块涨停阈值(%): 主板 10 / 创业·科创 20 / 北交 30"""
+    pure = sym.str[2:]
+    cond = [pure.str.startswith(("30", "688", "689")),
+            pure.str.startswith(("8", "4", "92"))]
+    return np.select(cond, [20.0, 30.0], default=10.0).astype("float32")
+
+
+def _is_main(sym: pd.Series) -> np.ndarray:
+    pure = sym.str[2:]
+    return (~pure.str.startswith(("30", "688", "689", "8", "4", "92"))).to_numpy()
+
+
+def build():
+    t0 = time.time()
+    _status(running=True, stage="build", progress=5, message="读取研究库行情")
+    c = conn()
+    print("读取日线...", flush=True)
+    bars = pd.read_sql(
+        "SELECT symbol,date,open,high,low,close,preclose,volume,amount,turn,is_st "
+        "FROM zt_daily_bar WHERE date >= ? ORDER BY symbol,date",
+        c, params=(START_DATE,))
+    bars["date"] = bars["date"].astype(str)
+    print(f"  {len(bars)} 行 / {bars.symbol.nunique()} 标的", flush=True)
+
+    lim = pd.read_sql(
+        "SELECT symbol,date,is_one_price FROM zt_limit_up_events", c)
+    lim["date"] = lim["date"].astype(str)
+    lim = lim.drop_duplicates(["symbol", "date"])
+    basic = pd.read_sql("SELECT symbol,date,circ_mv FROM zt_daily_basic", c)
+    basic["date"] = basic["date"].astype(str)
+    basic = basic.drop_duplicates(["symbol", "date"])
+    env = pd.read_sql(
+        "SELECT date,up_count,max_streak FROM zt_market_daily", c)
+    env["date"] = env["date"].astype(str)
+    c.close()
+
+    # ---- 市场情绪（T-1 口径）----
+    env = env.sort_values("date")
+    env["env_up_ma5"] = env["up_count"].rolling(5, min_periods=2).mean()
+    env["env_up_ma20"] = env["up_count"].rolling(20, min_periods=5).mean()
+    env["env_up_ratio"] = env["up_count"] / env["env_up_ma20"].replace(0, np.nan)
+    env = env.rename(columns={"up_count": "env_up", "max_streak": "env_max_streak"})
+    env = env[["date", "env_up", "env_max_streak", "env_up_ma5", "env_up_ratio"]]
+    env = env.shift(1).assign(date=env["date"])
+
+    print("合并事件/市值/情绪...", flush=True)
+    df = bars.merge(lim, on=["symbol", "date"], how="left")
+    df = df.merge(basic, on=["symbol", "date"], how="left")
+    df = df.merge(env, on="date", how="left")
+    del bars, lim, basic
+
+    df["is_one_price"] = pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0)
+    df["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").fillna(0).astype("int8")
+    for col in ("open", "high", "low", "close", "preclose", "volume", "amount", "turn"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    print("计算特征（引擎口径）...", flush=True)
+    df = df.sort_values(["symbol", "date"], kind="stable").reset_index(drop=True)
+    g = df.groupby("symbol", sort=False)
+    close = df["close"]
+
+    df["pct"] = g["close"].pct_change() * 100
+    df["pct_lag"] = g["pct"].shift(1)
+    for w in (5, 10, 20, 60, 120, 250):
+        df[f"ret_{w}"] = g["close"].pct_change(w) * 100
+    df["amp"] = (df["high"] - df["low"]) / df["preclose"].replace(0, np.nan)
+    df["amp5"] = g["amp"].transform(lambda s: s.rolling(5, min_periods=2).mean())
+    df["amp20"] = g["amp"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    df["amp_ratio"] = df["amp5"] / df["amp20"].replace(0, np.nan)
+
+    for w in (5, 10, 20, 60, 120):
+        df[f"_ma{w}"] = g["close"].transform(
+            lambda s, w=w: s.rolling(w, min_periods=max(2, w // 2)).mean())
+        df[f"ma{w}_dev"] = close / df[f"_ma{w}"] - 1
+    df["ma20_slope5"] = df["_ma20"] / g["_ma20"].shift(5) - 1
+    df["ma60_slope"] = df["_ma60"] / g["_ma60"].shift(20) - 1
+
+    roll_max250 = g["close"].transform(lambda s: s.rolling(250, min_periods=60).max())
+    df["max_dd_250"] = close / roll_max250 - 1
+
+    df["vol5"] = g["pct"].transform(lambda s: s.rolling(5, min_periods=2).std())
+    df["vol20"] = g["pct"].transform(lambda s: s.rolling(20, min_periods=10).std())
+    df["vol60"] = g["pct"].transform(lambda s: s.rolling(60, min_periods=20).std())
+    df["vol_ratio_5_20"] = df["vol5"] / df["vol20"].replace(0, np.nan)
+    df["vol_ratio_20_60"] = df["vol20"] / df["vol60"].replace(0, np.nan)
+
+    df["turn5"] = g["turn"].transform(lambda s: s.rolling(5, min_periods=2).mean())
+    df["turn20"] = g["turn"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    df["turn_ratio"] = df["turn"] / df["turn20"].replace(0, np.nan)
+    df["turn5_ratio"] = df["turn5"] / df["turn20"].replace(0, np.nan)
+
+    vma20 = g["volume"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    vma5 = g["volume"].transform(lambda s: s.rolling(5, min_periods=2).mean())
+    df["volume_ratio"] = df["volume"] / vma20.replace(0, np.nan)
+    df["vol_ma5_ratio"] = vma5 / vma20.replace(0, np.nan)
+
+    high60 = g["high"].transform(lambda s: s.rolling(60, min_periods=20).max())
+    low60 = g["low"].transform(lambda s: s.rolling(60, min_periods=20).min())
+    df["high60_dist"] = close / high60 - 1
+    df["low60_dist"] = close / low60 - 1
+    df["pos60"] = (close - low60) / (high60 - low60).replace(0, np.nan)
+    rmax20 = g["high"].transform(lambda s: s.rolling(20, min_periods=5).max())
+    rmin20 = g["low"].transform(lambda s: s.rolling(20, min_periods=5).min())
+    df["range20"] = (rmax20 - rmin20) / close.replace(0, np.nan)
+
+    df["up_days20"] = g["pct"].transform(
+        lambda s: (s > 0).rolling(20, min_periods=5).sum())
+    df["limit_up"] = (df["pct"] >= _board_limit(df["symbol"]) - 0.5).astype("int8")
+    df["limit20"] = g["limit_up"].transform(
+        lambda s: s.rolling(20, min_periods=5).sum())
+    df["limit60"] = g["limit_up"].transform(
+        lambda s: s.rolling(60, min_periods=10).sum())
+
+    df["log_close"] = np.log(close.clip(lower=0.01)).astype("float32")
+    df["log_cap"] = np.log((df["circ_mv"] / 1e4).clip(lower=1.0)).astype("float32")
+    df["is_star"] = df["symbol"].str[2:5].isin(("688", "689")).astype("int8")
+    df["is_main"] = _is_main(df["symbol"]).astype("int8")
+    df["listed_n"] = g.cumcount()
+
+    print("计算新增量价/形态因子...", flush=True)
+    rng = (df["high"] - df["low"]).replace(0, np.nan)
+    df["close_pos"] = (close - df["low"]) / rng
+    df["upper_shadow"] = (df["high"] - np.maximum(df["open"], close)) / df["preclose"].replace(0, np.nan)
+    df["lower_shadow"] = (np.minimum(df["open"], close) - df["low"]) / df["preclose"].replace(0, np.nan)
+    df["gap"] = df["open"] / df["preclose"].replace(0, np.nan) - 1
+    vwap = df["amount"] / (df["volume"].replace(0, np.nan) * 100)
+    df["vwap_dev"] = close / vwap.replace(0, np.nan) - 1
+    amt_ma5 = g["amount"].transform(lambda s: s.rolling(5, min_periods=2).mean())
+    amt_ma20 = g["amount"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    df["amount_ratio5"] = amt_ma5 / amt_ma20.replace(0, np.nan)
+    df["log_amount20"] = np.log(amt_ma20.clip(lower=1.0))
+    df["turn_cv20"] = (g["turn"].transform(lambda s: s.rolling(20, min_periods=5).std())
+                       / g["turn"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+                       .replace(0, np.nan))
+    df["big_up20"] = g["pct"].transform(
+        lambda s: (s > 5).rolling(20, min_periods=5).sum())
+    lim_px = df["preclose"] * (1 + _board_limit(df["symbol"]) / 100 - 0.005)
+    df["limit_fail"] = ((df["high"] >= lim_px) & (df["limit_up"] == 0)).astype("int8")
+    df["limit_fail20"] = g["limit_fail"].transform(
+        lambda s: s.rolling(20, min_periods=5).sum())
+    df["down_vol20"] = g["pct"].transform(
+        lambda s: s.where(s < 0, 0).rolling(20, min_periods=5).std())
+    df["ret_skew20"] = g["pct"].transform(lambda s: s.rolling(20, min_periods=10).skew())
+    df["ma5_ma20_spread"] = df["_ma5"] / df["_ma20"].replace(0, np.nan) - 1
+    df["new_high20_dist"] = close / rmax20.replace(0, np.nan) - 1
+
+    print("计算三重障碍标签...", flush=True)
+    g = df.groupby("symbol", sort=False)
+    entry = g["open"].shift(-1)
+    up = entry * 1.05
+    dn = entry * 0.97
+    n = len(df)
+    UP = np.full(n, 9, dtype="int8")
+    DN = np.full(n, 9, dtype="int8")
+    OP = np.full(n, np.nan, dtype="float32")
+    CL5 = np.full(n, np.nan, dtype="float32")
+    LIMF = np.zeros(n, dtype="int8")
+    BAD = (np.abs(df["pct"].to_numpy(dtype="float64")) > 11.5)
+    for k in range(5, 0, -1):
+        hi = g["high"].shift(-k).to_numpy(dtype="float64")
+        lo = g["low"].shift(-k).to_numpy(dtype="float64")
+        op = g["open"].shift(-k).to_numpy(dtype="float64")
+        e = entry.to_numpy(dtype="float64")
+        up_hit = (hi >= up.to_numpy(dtype="float64")) & ~np.isnan(e)
+        dn_hit = (lo <= dn.to_numpy(dtype="float64")) & ~np.isnan(e)
+        UP[up_hit] = k
+        DN[dn_hit] = k
+        OP[dn_hit] = op[dn_hit]
+        LIMF |= g["limit_up"].shift(-k).fillna(0).to_numpy(dtype="int8")
+        # 主板单日涨跌不可能超过 11.5%, 超出即为拆股/复权异常, 丢弃该样本
+        BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
+    df["bad_adj"] = BAD.astype("int8")
+    CL5 = g["close"].shift(-5).to_numpy(dtype="float32")
+    E = entry.to_numpy(dtype="float64")
+
+    ret_tb = np.where(UP < DN, 0.05,
+              np.where((DN < UP) | ((UP == DN) & (UP < 9)), -0.03,
+                       CL5 / E - 1))
+    # 止损跳空低开: 按开盘价成交更保守
+    dn_mask = ((DN < UP) | ((UP == DN) & (UP < 9)))
+    stop_px = np.minimum(OP, E * 0.97)
+    ret_tb = np.where(dn_mask & ~np.isnan(stop_px), stop_px / E - 1, ret_tb)
+
+    df["entry_open"] = E
+    df["ret_tb"] = ret_tb
+    df["days_held"] = np.where(np.minimum(UP, DN) < 9, np.minimum(UP, DN), 5)
+    df["fut_limit"] = LIMF
+    df["exit_price"] = np.where(UP < DN, E * 1.05,
+                        np.where(dn_mask, stop_px, CL5))
+    df["entry_date"] = g["date"].shift(-1)
+    df["exit_date"] = g["date"].shift(-5)
+    # 到期/障碍的实际离场日
+    for k in range(1, 6):
+        m = (np.minimum(UP, DN) == k)
+        df.loc[m, "exit_date"] = g["date"].shift(-k)[m]
+    df["t1_one_price"] = g["is_one_price"].shift(-1).fillna(0)
+
+    del g
+    print("过滤训练/交易域...", flush=True)
+    df["amount_ma20"] = df.groupby("symbol", sort=False)["amount"].transform(
+        lambda s: s.rolling(20, min_periods=5).mean())
+    mask = (
+        (df["is_main"] == 1)
+        & (df["is_st"] == 0)
+        & (df["limit_up"] == 0)
+        & (df["listed_n"] >= 250)
+        & (df["amount_ma20"] >= MIN_AMOUNT)
+        & (df["close"] >= 2.0)
+        & (df["entry_open"] > 0)
+        & (df["t1_one_price"] != 1)
+        & (df["bad_adj"] == 0)
+        & np.isfinite(df["ret_tb"])
+        & df["ma60_dev"].notna()
+        & df["ret_60"].notna()
+    )
+    keep = (["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
+             "days_held", "ret_tb", "fut_limit", "close", "amount_ma20",
+             "limit_up", "env_up_ma5", "env_up_ratio"] + FEATURES)
+    out = df.loc[mask, keep].copy()
+    for col in FEATURES:
+        out[col] = out[col].astype("float32")
+    for col in ("entry_open", "exit_price", "ret_tb", "close", "amount_ma20",
+                "env_up_ma5", "env_up_ratio"):
+        out[col] = out[col].astype("float32")
+    out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
+    out.to_parquet(DATA_PARQ, index=False)
+
+    print(f"ml_tb_dataset.parquet: {len(out)} 行 x {out.shape[1]} 列", flush=True)
+    print(f"  日期 {out['date'].min()} ~ {out['date'].max()}, "
+          f"标的 {out['symbol'].nunique()}", flush=True)
+    print(f"  正收益 {float((out['ret_tb'] > 0).mean()):.2%}, "
+          f"止盈 {float((out['ret_tb'] >= 0.049).mean()):.2%}, "
+          f"止损 {float((out['ret_tb'] <= -0.029).mean()):.2%}", flush=True)
+    print(f"  未来5日出现涨停 {float(out['fut_limit'].mean()):.2%}", flush=True)
+    print(f"完成, 用时 {time.time()-t0:.0f}s", flush=True)
+    _status(running=False, stage="build_done", progress=100,
+            message=f"数据集 {len(out)} 行 / {out['symbol'].nunique()} 标的",
+            dataset=dict(rows=int(len(out)), start=str(out["date"].min()),
+                         end=str(out["date"].max()),
+                         symbols=int(out["symbol"].nunique())))
+
+
+def _lgb_params():
+    return dict(objective="regression", metric="rmse", learning_rate=0.03,
+                num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
+                bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
+                max_bin=127, num_threads=8, verbose=-1)
+
+
+def _year_metrics(te, p):
+    """单年样本外诊断: Rank IC / Top-K 收益 / 胜率 AUC / 涨停命中"""
+    from sklearn.metrics import roc_auc_score
+    te = te.assign(score=p)
+    ics, t5, t10, univ = [], [], [], []
+    t5_hit, u_hit, t5_lim, u_lim = [], [], [], []
+    for _, g_ in te.groupby("date", sort=False):
+        if len(g_) < 30:
+            continue
+        ics.append(g_["score"].rank().corr(g_["ret_tb"].rank()))
+        univ.append(g_["ret_tb"].mean())
+        u_hit.append(float((g_["ret_tb"] >= 0.049).mean()))
+        u_lim.append(float(g_["fut_limit"].mean()))
+        if len(g_) >= 5:
+            top = g_.nlargest(5, "score")
+            t5.append(top["ret_tb"].mean())
+            t5_hit.append(float((top["ret_tb"] >= 0.049).mean()))
+            t5_lim.append(float(top["fut_limit"].mean()))
+        if len(g_) >= 10:
+            t10.append(g_.nlargest(10, "score")["ret_tb"].mean())
+    auc = float(roc_auc_score((te["ret_tb"] > 0).astype("int8"), te["score"])) \
+        if te["ret_tb"].gt(0).nunique() > 1 else float("nan")
+    return dict(rows=int(len(te)), days=len(ics),
+                ic=round(float(np.nanmean(ics)) if ics else float("nan"), 4),
+                auc_win=round(auc, 4),
+                top5=round(float(np.nanmean(t5)) if t5 else float("nan"), 5),
+                top10=round(float(np.nanmean(t10)) if t10 else float("nan"), 5),
+                univ=round(float(np.nanmean(univ)) if univ else float("nan"), 5),
+                top5_hit=round(float(np.nanmean(t5_hit)) if t5_hit else float("nan"), 4),
+                univ_hit=round(float(np.nanmean(u_hit)) if u_hit else float("nan"), 4),
+                top5_limit=round(float(np.nanmean(t5_lim)) if t5_lim else float("nan"), 4),
+                univ_limit=round(float(np.nanmean(u_lim)) if u_lim else float("nan"), 4))
+
+
+def _event_study(df):
+    """涨停前因子画像: 单特征区分「未来5日有涨停」的 AUC 与标准化均值差"""
+    from sklearn.metrics import roc_auc_score
+    rng = np.random.default_rng(42)
+    n = min(len(df), 400000)
+    idx = rng.choice(len(df), size=n, replace=False)
+    s = df.iloc[idx]
+    y = s["fut_limit"].to_numpy()
+    rows = []
+    for col in FEATURES:
+        x = s[col].to_numpy(dtype="float64")
+        m = np.isfinite(x)
+        if m.sum() < 1000 or len(np.unique(y[m])) < 2:
+            continue
+        auc = float(roc_auc_score(y[m], x[m]))
+        xm, xs = x[m & (y == 0)], x[m & (y == 1)]
+        sd = float(np.sqrt((xm.var() + xs.var()) / 2)) or 1.0
+        smd = (xs.mean() - xm.mean()) / sd
+        rows.append(dict(name=col, auc=round(auc, 4), smd=round(float(smd), 3)))
+    rows.sort(key=lambda r: -abs(r["auc"] - 0.5))
+    return rows[:15]
+
+
+def train():
+    import lightgbm as lgb
+    df = pd.read_parquet(DATA_PARQ)
+    df["year"] = df["date"].str[:4].astype(int)
+    # 排序目标 = 当日超额障碍收益。截面常数（大盘情绪）被剔除, 模型专注选股而非择时。
+    df["target"] = df["ret_tb"] - df.groupby("date")["ret_tb"].transform("mean")
+    print(f"数据集 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
+
+    event = _event_study(df)
+    print("\n=== 涨停前因子画像（OOS 无关, 全样本抽样; 按 |AUC-0.5| 排序）===")
+    for r in event:
+        print(f"  {r['name']:<18} AUC {r['auc']:.3f}  SMD {r['smd']:+.2f}")
+
+    params = _lgb_params()
+    years = {}
+    oos_parts = []
+    importances = []
+    for ty in range(FIRST_TEST_YEAR, int(df["year"].max()) + 1):
+        cutoff = (pd.Timestamp(f"{ty}-01-01") - pd.Timedelta(days=20)).strftime("%Y-%m-%d")
+        tr = df[df["date"] <= cutoff]
+        te = df[df["year"] == ty]
+        if len(te) < 5000 or len(tr) < 200000:
+            print(f"{ty}: 样本不足 (train {len(tr)}, test {len(te)}), 跳过", flush=True)
+            continue
+        t1 = time.time()
+        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
+                          num_boost_round=400)
+        p = model.predict(te[FEATURES], num_threads=8)
+        m = _year_metrics(te, p)
+        years[ty] = m
+        oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
+                                       "symbol": te["symbol"].to_numpy(),
+                                       "score": p.astype("float32")}))
+        imp = model.feature_importance("gain")
+        importances.append(imp / imp.sum())
+        print(f"{ty}: IC {m['ic']:+.3f} AUC胜率 {m['auc_win']:.3f} | "
+              f"Top5 {m['top5']:+.2%} Top10 {m['top10']:+.2%} 全市场 {m['univ']:+.2%} | "
+              f"{m['rows']} 行 [{time.time()-t1:.0f}s]", flush=True)
+
+    oos = pd.concat(oos_parts, ignore_index=True)
+    oos.to_parquet(OOS_PARQ, index=False)
+    imp = np.mean(importances, axis=0) if importances else np.zeros(len(FEATURES))
+    order = np.argsort(imp)[::-1][:15]
+    importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
+    print("\n特征重要度 Top15:")
+    for x in importance:
+        print(f"  {x['name']:<18} {x['gain']:.3f}")
+
+    res = dict(cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+               dataset=dict(rows=int(len(df)),
+                            start=str(df["date"].min()), end=str(df["date"].max()),
+                            pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),
+                            hit_up=round(float((df["ret_tb"] >= 0.049).mean()), 4),
+                            hit_dn=round(float((df["ret_tb"] <= -0.029).mean()), 4),
+                            fut_limit=round(float(df["fut_limit"].mean()), 4)),
+               event_study=event, importance=importance, years={str(k): v for k, v in years.items()})
+    with open(RESULT, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=1)
+    print(f"\nOOS 打分 {len(oos)} 行 → {OOS_PARQ}", flush=True)
+
+
+def holdout():
+    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 12 个交易日 purge"""
+    import lightgbm as lgb
+    _status(running=True, stage="holdout", progress=5, message="加载数据集")
+    df = pd.read_parquet(DATA_PARQ)
+    dates = np.sort(df["date"].unique())
+    i_cut = int(len(dates) * TRAIN_RATIO)
+    cut, purge = dates[i_cut], dates[max(0, i_cut - 12)]
+    tr = df[df["date"] <= purge].copy()
+    te = df[df["date"] >= cut].copy()
+    tr["target"] = tr["ret_tb"] - tr.groupby("date")["ret_tb"].transform("mean")
+    print(f"训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut})", flush=True)
+    _status(stage="holdout", progress=15,
+            message=f"训练 {len(tr)} 行 / 回测 {len(te)} 行",
+            split=dict(train_end=purge, test_start=cut,
+                       train_rows=int(len(tr)), test_rows=int(len(te))))
+
+    vd = np.sort(tr["date"].unique())
+    vcut = vd[int(len(vd) * 0.92)]
+    fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
+    params = _lgb_params()
+    t1 = time.time()
+    _status(stage="holdout_train", progress=25, message="LightGBM 训练中")
+    dtr = lgb.Dataset(fit[FEATURES], label=fit["target"])
+    dva = lgb.Dataset(val[FEATURES], label=val["target"], reference=dtr)
+    model = lgb.train(params, dtr, num_boost_round=800, valid_sets=[dva],
+                      callbacks=[lgb.early_stopping(80, verbose=False),
+                                 lgb.log_evaluation(0)])
+    p = model.predict(te[FEATURES], num_threads=8)
+    print(f"训练完成 {time.time()-t1:.0f}s, best_iter={model.best_iteration}", flush=True)
+    _status(stage="holdout_score", progress=85, message="样本外打分与评估")
+
+    years = {}
+    for y in sorted(te["date"].str[:4].unique()):
+        sub = te[te["date"].str[:4] == y]
+        years[y] = _year_metrics(sub, model.predict(sub[FEATURES], num_threads=8))
+    overall = _year_metrics(te, p)
+    event = _event_study(df)
+    imp = model.feature_importance("gain")
+    imp = imp / imp.sum()
+    order = np.argsort(imp)[::-1][:20]
+    importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
+
+    pd.DataFrame({"date": te["date"].to_numpy(), "symbol": te["symbol"].to_numpy(),
+                  "score": p.astype("float32")}).to_parquet(OOS_PARQ, index=False)
+    model.save_model(f"{OUT_DIR}/ml_tb_model.txt")
+    with open(f"{OUT_DIR}/ml_tb_meta.json", "w", encoding="utf-8") as f:
+        json.dump(dict(features=FEATURES, params=params,
+                       best_iter=model.best_iteration, train_end=purge, test_start=cut,
+                       train_rows=int(len(tr)), cost=COST, top_n=TOP_N), f,
+                  ensure_ascii=False, indent=1)
+
+    res = dict(mode="holdout_75_25", cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+               dataset=dict(rows=int(len(df)), start=str(df["date"].min()),
+                            end=str(df["date"].max()),
+                            pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),
+                            hit_up=round(float((df["ret_tb"] >= 0.049).mean()), 4),
+                            hit_dn=round(float((df["ret_tb"] <= -0.029).mean()), 4),
+                            fut_limit=round(float(df["fut_limit"].mean()), 4)),
+               split=dict(train_end=str(purge), test_start=str(cut),
+                          train_rows=int(len(tr)), test_rows=int(len(te))),
+               overall=overall, years=years, event_study=event, importance=importance)
+    with open(RESULT, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=1)
+
+    print("\n=== 75/25 样本外 ===")
+    print(json.dumps(overall, ensure_ascii=False))
+    print("分年 IC / Top5 / 全市场 / Top5涨停率 / 全市场涨停率:")
+    for y, m in years.items():
+        print(f"  {y}: IC {m['ic']:+.3f}  Top5 {m['top5']:+.2%}  全市场 {m['univ']:+.2%}  "
+              f"涨停 {m['top5_limit']:.1%} vs {m['univ_limit']:.1%}")
+    print("\n特征重要度 Top20:")
+    for x in importance:
+        print(f"  {x['name']:<18} {x['gain']:.3f}")
+    _status(running=False, stage="holdout_done", progress=100,
+            message="训练完成, 可运行 sim 查看组合结果",
+            overall=overall, years=years, importance=importance)
+
+
+def _max_dd(equity: np.ndarray) -> float:
+    peak = np.maximum.accumulate(equity)
+    return float((equity / peak - 1).min())
+
+
+def _benchmark(d0: str, d1: str) -> pd.Series:
+    """全市场等权基准（主板非 ST、成交额≥5000 万, 不剔除涨停日）
+
+    不能用训练样本直接算基准: 样本已剔除 T 日涨停, 会系统性拉低均值。
+    """
+    c = conn()
+    b = pd.read_sql(
+        "SELECT symbol,date,pct_chg,amount FROM zt_daily_bar "
+        "WHERE date>=? AND date<=? AND COALESCE(is_st,0)=0",
+        c, params=(d0, d1))
+    c.close()
+    b["date"] = b["date"].astype(str)
+    pure = b["symbol"].str[2:]
+    b = b[~pure.str.startswith(("30", "688", "689", "8", "4", "92"))]
+    b = b[pd.to_numeric(b["amount"], errors="coerce") >= MIN_AMOUNT]
+    # 不复权价拆股会产生假暴跌, 单日涨跌幅裁剪到主板涨跌停附近
+    b["p"] = pd.to_numeric(b["pct_chg"], errors="coerce").clip(-11, 11) / 100
+    return b.groupby("date")["p"].mean()
+
+
+def sim(gate: bool = True):
+    _status(running=True, stage="sim", progress=5, message="加载样本外打分")
+    df = pd.read_parquet(DATA_PARQ)
+    oos = pd.read_parquet(OOS_PARQ)
+    df = df.merge(oos, on=["date", "symbol"], how="inner")
+    df["year"] = df["date"].str[:4].astype(int)
+    print(f"模拟样本 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
+    env = df.groupby("date")["env_up_ratio"].first().to_dict()
+
+    dates = np.array(sorted(
+        set(df["date"]) | set(df["entry_date"].dropna()) | set(df["exit_date"].dropna())))
+    close_wide = df.pivot_table(index="date", columns="symbol", values="close",
+                                aggfunc="last").sort_index()
+    close_wide = close_wide.reindex(dates).ffill()
+
+    # 每日候选（按分数降序）
+    cand = {}
+    for d, g_ in df.groupby("date", sort=False):
+        top = g_.nlargest(TOP_N, "score")
+        cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
+                           top["entry_date"], top["exit_date"], top["exit_price"]))
+
+    pending = {}     # entry_date -> [(score, symbol, entry_px, exit_date, exit_px)]
+    for d, rows in cand.items():
+        for sym, sc, ep, ed, xd, xp in rows:
+            if isinstance(ed, str) and isinstance(xd, str):
+                pending.setdefault(ed, []).append((float(sc), sym, float(ep), xd, float(xp)))
+
+    pos, cash, trades = {}, 1e6, []
+    equity_dates, equity = [], []
+    for d in dates:
+        # 市场宽度不足时只管理存量、不铺新仓（低回撤约束）
+        allow_new = True
+        if gate:
+            r = env.get(d, np.nan)
+            allow_new = (not np.isfinite(r)) or (r >= GATE)
+        # 1) 进场（开盘价成交；当日先买后卖，属正常 T+0 障碍触发）
+        if allow_new:
+            for sc, sym, ep, xd, xp in sorted(pending.get(d, []), reverse=True):
+                if len(pos) >= TOP_N:
+                    break
+                if sym in pos or ep <= 0:
+                    continue
+                slot = equity[-1] / TOP_N if equity else cash / TOP_N
+                notional = min(cash, slot)
+                if notional < 1000:
+                    continue
+                shares = notional / (ep * (1 + COST))
+                cash -= shares * ep * (1 + COST)
+                hold = max(1, int(np.busday_count(d[:10], xd[:10]))) if d < xd else 1
+                pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
+                                exit_date=xd, exit_px=xp, hold=hold)
+
+        # 2) 离场（按预计算离场日；同日进场当日触发的，也在这一步卖出）
+        for sym in [s for s, p in pos.items() if p["exit_date"] == d]:
+            p = pos.pop(sym)
+            sell_px = p["exit_px"] * (1 - COST)
+            proceeds = p["shares"] * sell_px
+            cash += proceeds
+            net = sell_px / (p["entry_px"] * (1 + COST)) - 1
+            trades.append(dict(sym=sym, entry=p["entry_date"], exit=d,
+                               hold=p["hold"], ret=float(net)))
+
+        # 3) 收盘估值
+        row = close_wide.loc[d] if d in close_wide.index else None
+        mv = 0.0
+        for sym, p in pos.items():
+            px = np.nan
+            if row is not None and sym in row.index:
+                px = row[sym]
+            if not np.isfinite(px):
+                px = p["entry_px"]
+            mv += p["shares"] * px
+        equity_dates.append(d)
+        equity.append(cash + mv)
+
+    # 收尾平仓（正常不应有）
+    if pos:
+        for sym, p in list(pos.items()):
+            cash += p["shares"] * p["exit_px"] * (1 - COST)
+            trades.append(dict(sym=sym, entry=p["entry_date"], exit=p["exit_date"],
+                               hold=p["hold"],
+                               ret=float(p["exit_px"] * (1 - COST) /
+                                         (p["entry_px"] * (1 + COST)) - 1)))
+            pos.pop(sym)
+        equity[-1] = cash
+
+    eq = np.asarray(equity, dtype="float64")
+    rets = pd.Series(eq).pct_change().dropna()
+    n_days = len(eq)
+    total = eq[-1] / eq[0] - 1
+    ann = (1 + total) ** (252 / max(n_days, 1)) - 1
+    sharpe = float(np.sqrt(252) * rets.mean() / rets.std()) if rets.std() > 0 else float("nan")
+    tr = pd.DataFrame(trades)
+    win = float((tr["ret"] > 0).mean()) if len(tr) else float("nan")
+    avg_w = float(tr.loc[tr["ret"] > 0, "ret"].mean()) if (tr["ret"] > 0).any() else float("nan")
+    avg_l = float(tr.loc[tr["ret"] <= 0, "ret"].mean()) if (tr["ret"] <= 0).any() else float("nan")
+    payoff = abs(avg_w / avg_l) if avg_l and np.isfinite(avg_l) else float("nan")
+
+    # 基准: 全市场等权（主板非 ST、成交额≥5000 万, 不剔除涨停日; 见 _benchmark）
+    bmk = _benchmark(min(equity_dates), max(equity_dates))
+    bmk = bmk.reindex(equity_dates).fillna(0)
+    bmk_eq = (1 + bmk).cumprod()
+
+    per_year = {}
+    eqs = pd.Series(eq, index=pd.to_datetime(equity_dates))
+    for y, s in eqs.groupby(eqs.index.year):
+        r = float(s.iloc[-1] / s.iloc[0] - 1)
+        per_year[str(y)] = dict(ret=round(r, 4), mdd=round(_max_dd(s.to_numpy()), 4))
+
+    bmk_total = float(bmk_eq.iloc[-1] - 1)
+    bmk_ann = float((1 + bmk_total) ** (252 / max(n_days, 1)) - 1)
+    out = dict(
+        total_return=round(float(total), 4),
+        annual_return=round(float(ann), 4),
+        max_drawdown=round(_max_dd(eq), 4),
+        sharpe=round(sharpe, 3),
+        days=int(n_days),
+        trades=int(len(tr)),
+        win_rate=round(win, 4),
+        avg_win=round(avg_w, 4) if np.isfinite(avg_w) else None,
+        avg_loss=round(avg_l, 4) if np.isfinite(avg_l) else None,
+        payoff=round(float(payoff), 3) if np.isfinite(payoff) else None,
+        avg_hold=round(float(tr["hold"].mean()), 2) if len(tr) else None,
+        per_trade_avg=round(float(tr["ret"].mean()), 5) if len(tr) else None,
+        benchmark_total=round(bmk_total, 4),
+        benchmark_annual=round(bmk_ann, 4),
+        excess_annual=round(float(ann - bmk_ann), 4),
+        gate=(GATE if gate else None),
+        per_year=per_year,
+    )
+    print("\n=== 组合模拟（Top%d, 5日三重障碍, 双边 %.1f%%%s）==="
+          % (TOP_N, COST * 100, ", 宽度门控" if gate else ""))
+    for k, v in out.items():
+        if k != "per_year":
+            print(f"  {k:<16} {v}")
+    print("  分年:", json.dumps(per_year, ensure_ascii=False))
+
+    eq_path = EQUITY.replace(".csv", "_gated.csv" if gate else ".csv")
+    pd.DataFrame({"date": equity_dates, "equity": eq.astype("float64")}).to_csv(
+        eq_path, index=False)
+    out["equity_file"] = os.path.basename(eq_path)
+    with open(RESULT, encoding="utf-8") as f:
+        res = json.load(f)
+    res["sim_gated" if gate else "sim"] = out
+    with open(RESULT, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=1)
+    print(f"\n结果已写入 {RESULT}", flush=True)
+    _status(running=False, stage="sim_done", progress=100,
+            message="组合模拟完成", **{"sim_gated" if gate else "sim": out})
+
+
+def roll(step_months: int = 6):
+    """滚动重训: 从 75% 切点起, 每 step_months 个月用此前全部数据重训并评估。
+
+    对应「达不到目标就不断滚动训练」: 每次只前进一段, 用最新数据刷新模型,
+    逐段写状态, 容器界面可看到进度与每段成绩。新数据入库后重跑本命令即可。
+    """
+    import lightgbm as lgb
+    _status(running=True, stage="roll", progress=2, message="加载数据集")
+    df = pd.read_parquet(DATA_PARQ)
+    df["ym"] = df["date"].str[:7]
+    dates = np.sort(df["date"].unique())
+    i0 = int(len(dates) * TRAIN_RATIO)
+    start = dates[i0]
+    months = sorted(df.loc[df["date"] >= start, "ym"].unique())
+    blocks = [months[i:i + step_months] for i in range(0, len(months), step_months)]
+    params = _lgb_params()
+    oos_parts, rows, imp_acc = [], [], []
+    for bi, blk in enumerate(blocks):
+        m0, m1 = blk[0], blk[-1]
+        first_idx = int(np.searchsorted(dates, m0 + "-01"))
+        purge = dates[max(0, first_idx - 12)]
+        tr = df[df["date"] <= purge].copy()
+        te = df[(df["ym"] >= m0) & (df["ym"] <= m1)].copy()
+        if len(tr) < 200000 or len(te) < 5000:
+            continue
+        tr["target"] = tr["ret_tb"] - tr.groupby("date")["ret_tb"].transform("mean")
+        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
+                          num_boost_round=400)
+        p = model.predict(te[FEATURES], num_threads=8)
+        mm = _year_metrics(te, p)
+        rows.append(dict(block=f"{m0}~{m1}", **mm))
+        oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
+                                       "symbol": te["symbol"].to_numpy(),
+                                       "score": p.astype("float32")}))
+        imp = model.feature_importance("gain"); imp_acc.append(imp / imp.sum())
+        prog = int(100 * (bi + 1) / max(len(blocks), 1))
+        print(f"[{prog:3d}%] {m0}~{m1}: IC {mm['ic']:+.3f} Top5 {mm['top5']:+.2%} "
+              f"全市场 {mm['univ']:+.2%} 涨停 {mm['top5_limit']:.1%}", flush=True)
+        _status(stage="roll", progress=prog,
+                message=f"已完成 {bi+1}/{len(blocks)} 段: {m0}~{m1}",
+                roll_blocks=rows, roll_model=f"{m0}~{m1}", overall=mm)
+    if oos_parts:
+        pd.concat(oos_parts, ignore_index=True).to_parquet(OOS_PARQ, index=False)
+    imp = np.mean(imp_acc, axis=0) if imp_acc else np.zeros(len(FEATURES))
+    order = np.argsort(imp)[::-1][:20]
+    importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
+    with open(RESULT, "w", encoding="utf-8") as f:
+        json.dump(dict(mode=f"rolling_{step_months}m", cost=COST, top_n=TOP_N,
+                       min_amount=MIN_AMOUNT, dataset=dict(rows=int(len(df))),
+                       blocks=rows, importance=importance),
+                  f, ensure_ascii=False, indent=1)
+    _status(running=False, stage="roll_done", progress=100,
+            message=f"滚动重训完成, 共 {len(rows)} 段", roll_blocks=rows,
+            importance=importance)
+    print(f"滚动重训完成: {len(rows)} 段 → {OOS_PARQ}", flush=True)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if cmd == "build":
+        build()
+    elif cmd == "holdout":
+        holdout()
+    elif cmd == "train":
+        train()
+    elif cmd == "roll":
+        roll()
+    elif cmd == "sim":
+        sim(True)
+        sim(False)
+    elif cmd == "all":
+        build()
+        holdout()
+        sim(True)
+        sim(False)
+    else:
+        print(__doc__)
