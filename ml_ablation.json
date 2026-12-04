@@ -1,0 +1,11 @@
+{
+  "setup": "训练 <=2024，测试 2025，口径 first_board（T 日未涨停）",
+  "train_rows": 1437389,
+  "test_rows": 193689,
+  "test_positive_rate": 0.1316,
+  "runs": [
+    {"name": "A 全特征", "auc": 0.7984, "top5_hit": 0.612},
+    {"name": "B 去掉 limit20/limit60", "auc": 0.7969, "top5_hit": 0.601},
+    {"name": "C 训练标签打乱（结构性泄漏检测）", "auc": 0.486, "top5_hit": 0.198}
+  ]
+}

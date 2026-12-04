@@ -1,0 +1,68 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>涨停 ML 因子验证报告</title>
+<style>
+body{font-family:-apple-system,"Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1f2328;
+margin:0;padding:32px;line-height:1.6}
+h1{font-size:26px;margin:0 0 6px}
+h2{font-size:19px;margin:34px 0 10px;border-left:4px solid #d64541;padding-left:10px}
+.sub{color:#6b7280;font-size:13px}
+table{border-collapse:collapse;width:100%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.06);
+font-size:13px;margin:8px 0 4px}
+th{background:#eef1f5;text-align:left;padding:8px 10px;font-weight:600;white-space:nowrap}
+td{padding:7px 10px;border-top:1px solid #eceff3;white-space:nowrap}
+tr:nth-child(even) td{background:#fafbfc}
+.card{background:#fff;border-radius:8px;padding:16px 18px;box-shadow:0 1px 3px rgba(0,0,0,.07);margin:10px 0}
+.kpi{display:flex;gap:14px;flex-wrap:wrap}
+.kpi div{flex:1;min-width:150px;background:#fff;border-radius:8px;padding:14px 16px;
+box-shadow:0 1px 3px rgba(0,0,0,.07)}
+.kpi b{display:block;font-size:22px;color:#c0392b}
+.pass{color:#0a7d33;font-weight:700} .fail{color:#c0392b;font-weight:700}
+.note{color:#6b7280;font-size:12px}
+.warn{background:#fff8e6;border-left:4px solid #e0a800;padding:12px 16px;border-radius:4px;
+font-size:13px;margin:10px 0}
+</style></head><body>
+<h1>涨停 ML 因子验证报告</h1>
+<div class="sub">LightGBM · 标签 = 次日涨停 · 特征 = T 日收盘可得（量价/换手/波动/均线/情绪/市值/ST/板块）·
+walk-forward 按年滚动 2010-2026 · 双边成本 0.4% · 每日 Top5</div>
+
+<h2>一、决策门判定</h2>
+<div class="kpi">
+<div>首板口径（推荐）<b class="pass"
+>PASS</b>2023-2025 逐年扣费超额均 &gt; 0</div>
+<div>全样口径（对照）<b class="pass"
+>PASS</b>含 T 日已涨停样本</div>
+<div>首板口径平均 AUC<b>0.779</b>2010-2026 共 17 年</div>
+</div>
+<div class="warn"><b>口径选择</b>：全样口径的选股有 43%~94% 是“T 日已经涨停”的标的，本质是连板接力（追涨），
+与项目「低买高卖」原则相反，仅作上界对照。<b>策略接入应使用首板口径</b>：T 日未涨停、预判次日涨停，
+T+1 开盘买入时跳空均值为负（-0.2% ~ -0.9%），属于“买在起涨前”。</div>
+
+<h2>二、首板口径（推荐）：分年验证</h2>
+<table><thead><tr><th>年份</th><th>AUC</th><th>Rank IC</th><th>Top5 命中</th><th>当日基准</th><th>策略收益</th><th>等权基准</th><th>超额</th><th>T+1 开盘跳空</th></tr></thead><tbody><tr><td>2010</td><td>0.735</td><td>+0.205</td><td>34.7%</td><td>7.8%</td><td>4127%</td><td>348%</td><td class="pass">3779%</td><td>-0.22%</td></tr><tr><td>2011</td><td>0.790</td><td>+0.233</td><td>37.8%</td><td>6.0%</td><td>6026%</td><td>81%</td><td class="pass">5945%</td><td>-0.40%</td></tr><tr><td>2012</td><td>0.776</td><td>+0.241</td><td>38.8%</td><td>7.0%</td><td>10173%</td><td>285%</td><td class="pass">9888%</td><td>-0.51%</td></tr><tr><td>2013</td><td>0.752</td><td>+0.222</td><td>37.9%</td><td>7.3%</td><td>30816%</td><td>410%</td><td class="pass">30407%</td><td>-0.34%</td></tr><tr><td>2014</td><td>0.745</td><td>+0.220</td><td>36.2%</td><td>7.4%</td><td>41128%</td><td>642%</td><td class="pass">40486%</td><td>-0.58%</td></tr><tr><td>2015</td><td>0.701</td><td>+0.213</td><td>49.9%</td><td>21.5%</td><td>71336%</td><td>6778%</td><td class="pass">64558%</td><td>-0.67%</td></tr><tr><td>2016</td><td>0.764</td><td>+0.222</td><td>36.2%</td><td>8.5%</td><td>20160%</td><td>438%</td><td class="pass">19722%</td><td>-0.93%</td></tr><tr><td>2017</td><td>0.784</td><td>+0.221</td><td>37.0%</td><td>5.0%</td><td>14198%</td><td>135%</td><td class="pass">14062%</td><td>-0.57%</td></tr><tr><td>2018</td><td>0.791</td><td>+0.263</td><td>40.9%</td><td>7.6%</td><td>10224%</td><td>242%</td><td class="pass">9982%</td><td>-0.93%</td></tr><tr><td>2019</td><td>0.799</td><td>+0.291</td><td>52.1%</td><td>9.7%</td><td>124934%</td><td>868%</td><td class="pass">124065%</td><td>-0.62%</td></tr><tr><td>2020</td><td>0.775</td><td>+0.304</td><td>59.0%</td><td>12.2%</td><td>362173%</td><td>1290%</td><td class="pass">360884%</td><td>-0.39%</td></tr><tr><td>2021</td><td>0.798</td><td>+0.365</td><td>73.1%</td><td>14.5%</td><td>1725188%</td><td>2552%</td><td class="pass">1722636%</td><td>-0.40%</td></tr><tr><td>2022</td><td>0.791</td><td>+0.331</td><td>60.7%</td><td>12.6%</td><td>260706%</td><td>1345%</td><td class="pass">259361%</td><td>-0.74%</td></tr><tr><td>2023</td><td>0.830</td><td>+0.295</td><td>54.7%</td><td>7.1%</td><td>142073%</td><td>393%</td><td class="pass">141680%</td><td>-0.73%</td></tr><tr><td>2024</td><td>0.818</td><td>+0.335</td><td>63.3%</td><td>11.5%</td><td>462976%</td><td>1014%</td><td class="pass">461961%</td><td>-0.74%</td></tr><tr><td>2025</td><td>0.810</td><td>+0.347</td><td>65.1%</td><td>11.8%</td><td>1049141%</td><td>1750%</td><td class="pass">1047391%</td><td>-0.54%</td></tr><tr><td>2026</td><td>0.786</td><td>+0.331</td><td>54.5%</td><td>13.1%</td><td>112809%</td><td>1051%</td><td class="pass">111758%</td><td>-0.39%</td></tr></tbody></table>
+
+<h2>三、全样口径（对照）：分年验证</h2>
+<table><thead><tr><th>年份</th><th>AUC</th><th>Rank IC</th><th>Top5 命中</th><th>当日基准</th><th>策略收益</th><th>等权基准</th><th>超额</th><th>T+1 开盘跳空</th><th>选股中 T 日已涨停</th></tr></thead><tbody><tr><td>2010</td><td>0.769</td><td>+0.256</td><td>45.6%</td><td>8.6%</td><td>13807%</td><td>391%</td><td class="pass">13416%</td><td>0.85%</td><td>43%</td></tr><tr><td>2011</td><td>0.815</td><td>+0.272</td><td>45.8%</td><td>6.6%</td><td>9848%</td><td>93%</td><td class="pass">9755%</td><td>0.43%</td><td>35%</td></tr><tr><td>2012</td><td>0.817</td><td>+0.304</td><td>52.5%</td><td>8.0%</td><td>30884%</td><td>323%</td><td class="pass">30561%</td><td>0.85%</td><td>51%</td></tr><tr><td>2013</td><td>0.795</td><td>+0.286</td><td>49.9%</td><td>8.2%</td><td>16751%</td><td>456%</td><td class="pass">16294%</td><td>1.27%</td><td>55%</td></tr><tr><td>2014</td><td>0.800</td><td>+0.305</td><td>55.3%</td><td>8.4%</td><td>392228%</td><td>749%</td><td class="pass">391479%</td><td>1.54%</td><td>59%</td></tr><tr><td>2015</td><td>0.774</td><td>+0.349</td><td>68.0%</td><td>24.4%</td><td>142558%</td><td>9586%</td><td class="pass">132972%</td><td>2.55%</td><td>78%</td></tr><tr><td>2016</td><td>0.795</td><td>+0.285</td><td>50.1%</td><td>9.4%</td><td>84285%</td><td>511%</td><td class="pass">83774%</td><td>0.93%</td><td>55%</td></tr><tr><td>2017</td><td>0.817</td><td>+0.265</td><td>48.7%</td><td>5.6%</td><td>53047%</td><td>157%</td><td class="pass">52890%</td><td>1.02%</td><td>48%</td></tr><tr><td>2018</td><td>0.832</td><td>+0.331</td><td>63.1%</td><td>8.9%</td><td>159677%</td><td>311%</td><td class="pass">159366%</td><td>1.38%</td><td>69%</td></tr><tr><td>2019</td><td>0.843</td><td>+0.377</td><td>72.7%</td><td>11.6%</td><td>687578%</td><td>1129%</td><td class="pass">686449%</td><td>2.08%</td><td>81%</td></tr><tr><td>2020</td><td>0.824</td><td>+0.396</td><td>74.6%</td><td>14.3%</td><td>675743%</td><td>1769%</td><td class="pass">673974%</td><td>2.13%</td><td>85%</td></tr><tr><td>2021</td><td>0.837</td><td>+0.453</td><td>79.5%</td><td>17.0%</td><td>384764%</td><td>3560%</td><td class="pass">381204%</td><td>2.62%</td><td>94%</td></tr><tr><td>2022</td><td>0.834</td><td>+0.423</td><td>79.8%</td><td>14.8%</td><td>1281314%</td><td>1891%</td><td class="pass">1279422%</td><td>2.31%</td><td>90%</td></tr><tr><td>2023</td><td>0.865</td><td>+0.364</td><td>72.6%</td><td>8.4%</td><td>2234267%</td><td>499%</td><td class="pass">2233768%</td><td>1.88%</td><td>82%</td></tr><tr><td>2024</td><td>0.861</td><td>+0.433</td><td>74.1%</td><td>13.7%</td><td>342480%</td><td>1415%</td><td class="pass">341065%</td><td>2.13%</td><td>90%</td></tr><tr><td>2025</td><td>0.851</td><td>+0.440</td><td>77.9%</td><td>13.8%</td><td>2075514%</td><td>2369%</td><td class="pass">2073145%</td><td>2.42%</td><td>93%</td></tr><tr><td>2026</td><td>0.822</td><td>+0.405</td><td>74.0%</td><td>15.1%</td><td>652650%</td><td>1368%</td><td class="pass">651282%</td><td>2.56%</td><td>87%</td></tr></tbody></table>
+
+<h2>四、泄漏消融抽检</h2>
+<div class="card">设定：训练 <=2024，测试 2025，口径 first_board（T 日未涨停）；训练 1,437,389 行、测试
+193,689 行，测试期正样本率 13.16%（负样本 10% 抽样所致）。</div>
+<table><thead><tr><th>实验</th><th>AUC</th><th>Top5 命中率</th></tr></thead><tbody><tr><td>A 全特征</td><td>0.7984</td><td>61.2%</td></tr><tr><td>B 去掉 limit20/limit60</td><td>0.7969</td><td>60.1%</td></tr><tr><td>C 训练标签打乱（结构性泄漏检测）</td><td>0.4860</td><td>19.8%</td></tr></tbody></table>
+<div class="note">去掉「近 20/60 日涨停次数」后 AUC 几乎不变（0.798 → 0.797），说明模型不是简单复用
+“刚涨停过”的记忆；训练标签打乱后 AUC 回落到 0.486（≈随机），说明数据构建与评估流程没有结构性泄漏。</div>
+
+<h2>五、特征重要度（首板口径，最后一折）</h2>
+<table><thead><tr><th>特征</th><th>增益</th></tr></thead><tbody><tr><td>近60日涨停次数</td><td>639755</td></tr><tr><td>当日振幅</td><td>239341</td></tr><tr><td>20日平均振幅</td><td>166134</td></tr><tr><td>涨停家数5日均值</td><td>141996</td></tr><tr><td>ST标记</td><td>130090</td></tr><tr><td>情绪/20日均值</td><td>113729</td></tr><tr><td>前一日涨停家数</td><td>110328</td></tr><tr><td>近20日涨停次数</td><td>104022</td></tr><tr><td>换手放大倍数</td><td>81020</td></tr><tr><td>5日均换手</td><td>71033</td></tr></tbody></table>
+
+<h2>六、口径与红线</h2>
+<div class="card"><ul>
+<li><b>无前视</b>：特征全部为 T 日收盘后可得；标签为 T+1 是否涨停；训练集只用当年之前数据；</li>
+<li><b>剔除买不进</b>：T+1 开盘即涨停（一字板）的样本不进回测，也不计入命中率分母；</li>
+<li><b>含退市股</b>：全历史 4,112 个标的（1990 起），无幸存者偏差；ST 区间按公告还原；</li>
+<li><b>负样本下采样</b>：未涨停日按 10% 抽样，因此表中的“当日基准”约 6%~14%，
+高于真实次日涨停率（约 1.7%），命中率应与基准对比、不宜看绝对值；</li>
+<li><b>收益为上限</b>：T+1 开盘价成交、每日 5 只等权、无容量与冲击成本，逐年复利结果仅用于验证
+排序能力的稳定性，不能当作实盘预期收益。</li>
+</ul></div>
+<div class="note">数据源：NAS 容器研究库 zt_research.db（Tushare Pro 全历史，含退市股）·
+脚本：zt_ml.py（NAS 执行）· 结果：ml_result.json</div>
+</body></html>
