@@ -6598,14 +6598,61 @@ elif page == "data":
     st.subheader("🧩 后台数据任务队列")
 
     # ---- 进行中更新的实时进度条 ----
+    # ---- 涨停研究数据补拉进度 (独立研究库 zt_research.db, NAS 容器内由后台脚本写入) ----
+    import sqlite3 as _sqlite3
+    zt_db = next((p for p in (os.environ.get("ZT_DB_PATH"),
+                              os.path.join("data", "zt_research", "zt_research.db"),
+                              os.path.join("data", "zt_research.db"))
+                  if p and os.path.exists(p)), None)
+    zt_rows = []
+    if zt_db:
+        try:
+            _zc = _sqlite3.connect(zt_db, timeout=10)
+            zt_rows = _zc.execute(
+                "SELECT dataset, COUNT(*), MAX(day), MAX(updated_at) "
+                "FROM zt_day_progress GROUP BY dataset").fetchall()
+            _zc.close()
+        except Exception:
+            zt_rows = []
+    if zt_rows:
+        zt_total = {"bars": 8777, "basic": 8777, "limits": 3866,
+                    "toplist": 5273, "forecast": 68, "express": 68, "suspend": 17}
+        ds_cn = {"bars": "日线K线", "basic": "换手率/市值", "limits": "涨跌停价",
+                 "namechange": "名称变更", "toplist": "龙虎榜",
+                 "forecast": "业绩预告", "express": "业绩快报", "suspend": "停复牌"}
+        with st.container(border=True):
+            auto_refresh = st.checkbox("🔄 自动刷新进度（每5秒）", value=False,
+                                       key="zt_auto_refresh",
+                                       help="勾选后页面每5秒重读补拉进度与任务队列")
+            # 进行中的数据集 = 未完成且最近有更新, 优先大字进度条; 其余汇总
+            cur_ds, cur_at = None, ""
+            for ds, n, last_day, last_at in zt_rows:
+                tot = zt_total.get(ds)
+                if tot and n < tot and (last_at or "") >= cur_at:
+                    cur_ds, cur_at = ds, last_at or ""
+            for ds, n, last_day, last_at in zt_rows:
+                tot = zt_total.get(ds)
+                cn = ds_cn.get(ds, ds)
+                if tot:
+                    p = min(n / tot, 1.0)
+                    if p < 1.0 and ds == cur_ds:
+                        st.progress(p, text=f"🔄 {cn} {n}/{tot} ({p:.0%}) · 最新 {last_day} · 更新 {last_at}")
+                    elif p < 1.0:
+                        st.caption(f"⏸ {cn} {n}/{tot} ({p:.0%}) · 停在 {last_day}")
+                    else:
+                        st.caption(f"✅ {cn} {n}/{tot} · 至 {last_day}")
+                else:
+                    st.caption(f"✅ {cn} {n} 只 · 至 {last_day}")
+            st.caption("补拉由 NAS 容器后台脚本执行（独立于上方任务队列）；长时间无更新说明脚本可能已停止")
+            if auto_refresh:
+                time.sleep(5)
+                st.rerun()
+
     dataset_cn = {"daily_bar": "日线K线", "fundamental": "财务季报", "realtime": "实时行情",
                   "etf": "ETF日线", "etf_extra": "ETF增强数据", "etf_index_val": "ETF指数估值"}
     active_tasks = [t for t in tasks if t["status"] in ("pending", "running")]
     if active_tasks:
         with st.container(border=True):
-            auto_refresh = st.checkbox(
-                "🔄 自动刷新进度（每5秒）", value=False,
-                help="勾选后页面每5秒重读任务状态；关闭则手动刷新")
             for t in active_tasks[:3]:
                 label = dataset_cn.get(t["dataset"], t["dataset"])
                 try:
@@ -6618,9 +6665,6 @@ elif page == "data":
                                 text=f"🔄 {label} · {t['progress']} · {detail}")
                 else:
                     st.caption(f"⏳ {label} · 排队等待中 · {detail}")
-            if auto_refresh:
-                time.sleep(5)
-                st.rerun()
     q1, q2 = st.columns([3, 1])
     with q2:
         if st.button("⚡ 立即补全缺失数据", use_container_width=True, type="primary"):
