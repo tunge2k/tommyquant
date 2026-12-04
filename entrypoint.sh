@@ -19,6 +19,16 @@ echo "========================================"
 ) &
 echo "worker 守护已启动 (pid=$!)"
 
+# 1.5 涨停研究数据补拉 (NAS 持久卷 data/zt_research/, 断点续传)
+#     容器重建会杀掉 nohup 进程, 挂在 entrypoint 里保证每次启动自动拉起;
+#     全部数据集补完后, run_all.sh 每次启动只做秒级检查即退出, 无害。
+if [ -f /app/data/zt_research/run_all.sh ]; then
+  (
+    sh /app/data/zt_research/run_all.sh
+  ) &
+  echo "涨停补拉守护已启动"
+fi
+
 # 2. 前台启动 Streamlit (主进程)
 exec streamlit run streamlit_app.py \
     --server.port=8501 \
