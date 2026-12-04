@@ -6621,9 +6621,9 @@ elif page == "data":
                  "namechange": "名称变更", "toplist": "龙虎榜",
                  "forecast": "业绩预告", "express": "业绩快报", "suspend": "停复牌"}
         with st.container(border=True):
-            auto_refresh = st.checkbox("🔄 自动刷新进度（每5秒）", value=False,
+            auto_refresh = st.checkbox("🔄 自动刷新进度（每2秒）", value=False,
                                        key="zt_auto_refresh",
-                                       help="勾选后页面每5秒重读补拉进度与任务队列")
+                                       help="勾选后页面每2秒重读补拉进度与任务队列")
             # 进行中的数据集 = 未完成且最近有更新, 优先大字进度条; 其余汇总
             cur_ds, cur_at = None, ""
             for ds, n, last_day, last_at in zt_rows:
@@ -6636,16 +6636,16 @@ elif page == "data":
                 if tot:
                     p = min(n / tot, 1.0)
                     if p < 1.0 and ds == cur_ds:
-                        st.progress(p, text=f"🔄 {cn} {n}/{tot} ({p:.0%}) · 最新 {last_day} · 更新 {last_at}")
+                        st.progress(p, text=f"🔄 {cn} {n}/{tot} ({p:.1%}) · 最新 {last_day} · 更新 {last_at}")
                     elif p < 1.0:
-                        st.caption(f"⏸ {cn} {n}/{tot} ({p:.0%}) · 停在 {last_day}")
+                        st.caption(f"⏸ {cn} {n}/{tot} ({p:.1%}) · 停在 {last_day}")
                     else:
                         st.caption(f"✅ {cn} {n}/{tot} · 至 {last_day}")
                 else:
                     st.caption(f"✅ {cn} {n} 只 · 至 {last_day}")
             st.caption("补拉由 NAS 容器后台脚本执行（独立于上方任务队列）；长时间无更新说明脚本可能已停止")
             if auto_refresh:
-                time.sleep(5)
+                time.sleep(2)
                 st.rerun()
 
     dataset_cn = {"daily_bar": "日线K线", "fundamental": "财务季报", "realtime": "实时行情",
