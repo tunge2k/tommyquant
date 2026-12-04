@@ -40,6 +40,8 @@ COPY ths_source.py .
 COPY macro_source.py .
 COPY rt_feed.py .
 COPY custom_strategy.py .
+COPY ml_limit_up.py .
+COPY models ./models
 COPY world_map_countries.py .
 COPY vectorbt_etf_backtest.py .
 COPY gm_source.py .

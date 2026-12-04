@@ -2324,7 +2324,8 @@ class MarketCapStrategy(BaseStrategy):
                  etf_ret20_min=0.0, etf_ret60_min=0.0,
                  etf_overseas_only=True, etf_reentry_priority=True,
                  etf_reentry_price=False, ma30_exit_below=False,
-                 etf_standin=True):
+                 etf_standin=True,
+                 ml_rank=False, ml_min_amount=None, ml_model=None):
         self.top_n = int(top_n)
         # 标的池类型: stock=股票(市值+财务筛选) / etf=ETF(动量排名+流动性门槛)
         # 两类共用同一套建仓/调仓/撮合逻辑, 只有选品规则不同
@@ -2419,6 +2420,17 @@ class MarketCapStrategy(BaseStrategy):
         self._ma30_cache = None       # {code: (周结束日, MA30, MA30.shift)} 预计算, 首次使用时构建
         self._reentry_codes = set()    # ETF 止损标的: 趋势修复后走快速再入场通道
 
+        # ---- 机器学习排序 (阶段 5): 仅作用于股票池的选品次序, 默认关闭 ----
+        # ml_rank=True 时, 用涨停概率模型对候选池重排 (概率高者优先);
+        # 候选池仍先经原有市值/财务/MA30 过滤, 只替换"排序"这一步。
+        self.ml_rank = bool(ml_rank)
+        # 流动性门槛 (亿元): 20 日均成交额不足者从候选池剔除; None/0=关闭
+        self.ml_min_amount = (None if ml_min_amount in (None, "", 0)
+                              else float(ml_min_amount))
+        self.ml_model = ml_model      # 模型 tag (None=生产模型), 供样本外 A/B
+        self._ml = None               # 懒加载 ml_limit_up.Scorer
+        self._ml_date_arr = {}        # {code: datetime64[ns] 数组} 成交额门槛查表用
+
     @property
     def n_slots(self) -> int:
         """持仓槽位数: 指定标的池时=池内标的数, 否则=top_n"""
@@ -2428,6 +2440,65 @@ class MarketCapStrategy(BaseStrategy):
         if self._ma30_cache is None:
             self._ma30_cache = build_ma30_cache(self.feat, self.ma30_lookback)
         return self._ma30_cache
+
+    # ---- 机器学习排序 (阶段 5) ----
+    def _ensure_ml(self):
+        if self._ml is None:
+            import ml_limit_up
+            self._ml = ml_limit_up.load(self.ml_model)
+        return self._ml
+
+    def _date_arr_of(self, code):
+        """缓存某标的的日期数组 (成交额门槛按 as-of 查表)"""
+        a = self._ml_date_arr.get(code)
+        if a is None:
+            df = self.feat.get(code) if self.feat else None
+            if df is None or "date" not in df.columns:
+                a = False
+            else:
+                a = df["date"].to_numpy().astype("datetime64[ns]")
+            self._ml_date_arr[code] = a
+        return a
+
+    def _amount_ok(self, code, date) -> bool:
+        """20 日均成交额是否达门槛 (ml_min_amount 单位: 亿元; amount 单位: 元)"""
+        if not self.ml_min_amount:
+            return True
+        a = self._date_arr_of(code)
+        if a is False:
+            return True
+        df = self.feat.get(code)
+        if df is None or "amount_ma20" not in df.columns:
+            return True
+        i = int(np.searchsorted(a, np.datetime64(pd.Timestamp(date)), side="right")) - 1
+        if i < 0:
+            return False
+        v = df["amount_ma20"].iloc[i]
+        if v is None or not np.isfinite(v):
+            return False
+        return float(v) >= self.ml_min_amount * 1e8
+
+    def _ml_rank_candidates(self, codes: list, date) -> list:
+        """按次日涨停概率降序重排候选 (ml_rank 关闭/非股票池时原样返回)
+
+        顺序即选品优先级: 补齐空槽时取靠前者; topk_drop 的排名缓冲也以此为准。
+        异常时回退原顺序, 保证不影响正常回测。
+        """
+        if not self.ml_rank or self.pool_type != "stock" or not codes:
+            return codes
+        if self.ml_min_amount:
+            codes = [c for c in codes if self._amount_ok(c, date)]
+        if len(codes) <= 1:
+            return codes
+        try:
+            sc = self._ensure_ml()
+            scores = sc.score(self.feat, date, codes)
+        except Exception:
+            return codes
+        if not scores:
+            return codes
+        return sorted(codes, key=lambda c: scores.get(c, -1.0), reverse=True)
+
 
     def _ensure_etf_ext(self) -> dict:
         """按需加载 ETF 增强因子 (溢价/资金流/全市场资金流), 只读库一次"""
@@ -2796,6 +2867,7 @@ class MarketCapStrategy(BaseStrategy):
             if self._is_check_day(date):
                 ranked = _filter_market_cap_universe(
                     snap, feat=self.feat, **self._selection_kwargs(date))
+                ranked = self._ml_rank_candidates(ranked, date)
                 rank_map = {c: i + 1 for i, c in enumerate(ranked)}
                 keep_limit = self.n_slots + self.rank_buffer
                 # 持仓跌出候选前 top_n+rank_buffer 名即换出 (2026-11-23: ETF 也启用)。
@@ -2822,6 +2894,7 @@ class MarketCapStrategy(BaseStrategy):
                     # 非检查日出现空槽 (清仓后): 用当日排名即时补位
                     ranked = _filter_market_cap_universe(
                         snap, feat=self.feat, **self._selection_kwargs(date))
+                    ranked = self._ml_rank_candidates(ranked, date)
                 candidates = [c for c in ranked
                               if c not in portfolio.positions and c not in sell_codes
                               and (regular_rank_ok or c in self._reentry_codes)
@@ -2876,6 +2949,7 @@ class MarketCapStrategy(BaseStrategy):
                 # 选股池: MA30 上升 + 市值/财务过滤 (已由 _filter_market_cap_universe 内置)
                 selected = _filter_market_cap_universe(
                     snap, feat=self.feat, **self._selection_kwargs(date))
+                selected = self._ml_rank_candidates(selected, date)
                 # 排除已持有 + 已卖出的
                 selected = [c for c in selected
                             if c not in portfolio.positions and c not in sell_codes
@@ -3076,6 +3150,9 @@ def market_cap_from_params(params: dict) -> MarketCapStrategy:
         etf_ret20_min=params.get("etf_ret20_min", 0.0),
         etf_ret60_min=params.get("etf_ret60_min", 0.0),
         etf_overseas_only=params.get("etf_overseas_only", True),
+        ml_rank=params.get("ml_rank", False),
+        ml_min_amount=params.get("ml_min_amount"),
+        ml_model=params.get("ml_model"),
     )
 
 

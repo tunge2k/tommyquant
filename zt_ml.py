@@ -16,6 +16,9 @@
 用法: python zt_ml.py build     # 构建 ml_dataset.parquet
       python zt_ml.py train     # 两种口径 walk-forward 训练 + 回测 → ml_result.json
       python zt_ml.py all       # 两步连跑
+      python zt_ml.py env       # 导出市场情绪序列 ml_env_daily.csv (供引擎在线打分)
+      python zt_ml.py fit [cutoff]  # 首板口径全量训练 → ml_first_board*.txt + meta
+                                    # cutoff 形如 2022-12-31, 用于样本外 A/B; 省略=全部历史
 """
 from __future__ import annotations
 
@@ -142,6 +145,14 @@ def build(neg_rate=0.10):
     print(f"完成, 用时 {time.time()-t0:.0f}s", flush=True)
 
 
+def _lgb_params():
+    """LightGBM 训练参数 (walk-forward 与最终 fit 共用, 保证口径一致)"""
+    return dict(objective="binary", metric="auc", learning_rate=0.05,
+                num_leaves=63, min_child_samples=200, feature_fraction=0.8,
+                bagging_fraction=0.8, bagging_freq=1, lambda_l2=5.0,
+                num_threads=8, verbose=-1)
+
+
 def _walk(df, mode):
     """单口径 walk-forward 训练 + 回测"""
     import lightgbm as lgb
@@ -149,10 +160,7 @@ def _walk(df, mode):
 
     print(f"\n===== 口径: {mode}  ({len(df)} 行, 正样本 {int(df['y'].sum())}) =====",
           flush=True)
-    params = dict(objective="binary", metric="auc", learning_rate=0.05,
-                  num_leaves=63, min_child_samples=200, feature_fraction=0.8,
-                  bagging_fraction=0.8, bagging_freq=1, lambda_l2=5.0,
-                  num_threads=8, verbose=-1)
+    params = _lgb_params()
     records, last_model = [], None
     for ty in range(FIRST_TEST_YEAR, int(df["year"].max()) + 1):
         tr = df[df["year"] < ty]
@@ -239,6 +247,67 @@ def train():
     print(f"\n结果已写入 {RESULT}", flush=True)
 
 
+def export_env():
+    """导出市场情绪序列 (T-1 口径) 供回测引擎在线打分读取
+
+    输出 ml_env_daily.csv: date, env_up, env_max_streak, env_up_ma5, env_up_ratio
+    口径与 add_env 完全一致: 训练时已整体 shift(1), 因此这里导出的是「每个交易日
+    实际可用」的值, 引擎按当日 date 直接查表即可, 无需再次 shift。
+    """
+    c = conn()
+    env = pd.read_sql("SELECT date, up_count, max_streak FROM zt_market_daily", c)
+    c.close()
+    env["date"] = env["date"].astype(str)
+    env = env.sort_values("date")
+    env["up_ma5"] = env["up_count"].rolling(5, min_periods=2).mean()
+    env["up_ma20"] = env["up_count"].rolling(20, min_periods=5).mean()
+    env["up_ratio20"] = env["up_count"] / env["up_ma20"].replace(0, np.nan)
+    env = env.rename(columns={"up_count": "env_up", "max_streak": "env_max_streak",
+                              "up_ma5": "env_up_ma5", "up_ratio20": "env_up_ratio"})
+    env = env[["date", "env_up", "env_max_streak", "env_up_ma5", "env_up_ratio"]]
+    env = env.shift(1).assign(date=env["date"])
+    out = f"{OUT_DIR}/ml_env_daily.csv"
+    env.to_csv(out, index=False, encoding="utf-8")
+    print(f"环境序列已导出 {out}: {len(env)} 行, "
+          f"{env['date'].min()} ~ {env['date'].max()}", flush=True)
+
+
+def fit(cutoff: str | None = None):
+    """首板口径全量训练 → 导出 LightGBM 模型文本 + meta (供引擎在线打分)
+
+    cutoff: 训练集截止日 (含, 形如 "2022-12-31"); None=用全部历史。
+            做样本外 A/B 时必须传入早于评估区间的 cutoff, 否则是在样本内自评。
+    """
+    import lightgbm as lgb
+    df = pd.read_parquet(PARQ)
+    df = df[df["y"].notna() & (df["is_limit"] == 0)].copy()
+    if cutoff:
+        df = df[df["date"] <= str(cutoff)]
+    df["y"] = df["y"].astype("int8")
+    params = _lgb_params()
+    model = lgb.train(params, lgb.Dataset(df[FEATURES], label=df["y"]),
+                      num_boost_round=300)
+
+    tag = f"_cut{str(cutoff).replace('-', '')}" if cutoff else ""
+    mpath = f"{OUT_DIR}/ml_first_board{tag}.txt"
+    model.save_model(mpath)
+    meta = dict(mode="first_board", features=FEATURES,
+                train_start=str(df["date"].min()), train_end=str(df["date"].max()),
+                rows=int(len(df)), pos=int(df["y"].sum()),
+                params=params, cost=COST, top_k=TOP_K,
+                lgb_version=lgb.__version__,
+                # 训练用 Tushare circ_mv(万元); 引擎 cap_yi(亿元) → 万元 需 +log(1e4)
+                circ_log_offset=float(np.log(1e4)),
+                log_circ_mv_mean=float(df["log_circ_mv"].mean()),
+                env_file="ml_env_daily.csv",
+                model_file=os.path.basename(mpath))
+    with open(f"{OUT_DIR}/ml_first_board{tag}_meta.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    print(f"模型已导出 {mpath} ({os.path.getsize(mpath)/1e6:.1f} MB)", flush=True)
+    print(f"训练区间 {meta['train_start']} ~ {meta['train_end']}, "
+          f"{meta['rows']} 行, 正样本 {meta['pos']}", flush=True)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     if cmd == "build":
@@ -248,5 +317,9 @@ if __name__ == "__main__":
     elif cmd == "all":
         build()
         train()
+    elif cmd == "env":
+        export_env()
+    elif cmd == "fit":
+        fit(sys.argv[2] if len(sys.argv) > 2 else None)
     else:
         print(__doc__)

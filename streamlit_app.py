@@ -1751,6 +1751,8 @@ BT_PARAM_DEFAULTS = {
     "mc_ex_st": True, "mc_ex_ocf": True, "mc_ex_nonop": True,
     "mc_ex_nodiv": True, "mc_div_years": 3,
     "mc_rank_buffer": 2, "mc_rebal_mode": "topk_drop", "mc_rank_swap": False,
+    # 机器学习排序 (阶段 5): 用涨停概率模型重排候选池, 默认关闭; 门槛单位亿元
+    "mc_ml_rank": False, "mc_ml_min_amount": 0.5,
     # ETF 策略 (池选品: 动量排名 + 流动性/趋势门槛, 无财务/分红参数)
     "etf_top_n": 1,
     "etf_mom_days": 60, "etf_min_amount": 0.01, "etf_min_history": 120,
@@ -2000,7 +2002,7 @@ _APPLY_KEYS = {
                  "mc_ex_nodiv", "mc_ma30_exit", "mc_ma30_lookback",
                  "mc_entry_weeks",
                  "mc_weight_frac", "mc_rank_buffer", "mc_rank_swap",
-                 "mc_rebal_mode",
+                 "mc_rebal_mode", "mc_ml_rank", "mc_ml_min_amount",
                  "mc_cap_chg_th", "mc_rebal_th"),
     "ETF策略": ("etf_mom_days", "etf_min_amount", "etf_min_history",
                  "etf_weight_frac", "etf_rank_buffer", "etf_rank_swap",
@@ -2255,6 +2257,8 @@ def _bt_params(strategy_key, initial, hold, top, lu_pct, start_d, end_d) -> dict
             "rebalance_mode": str(ss["mc_rebal_mode"]),
             "rank_buffer": int(ss["mc_rank_buffer"]),
             "rank_swap": bool(ss.get("mc_rank_swap", False)),
+            "ml_rank": bool(ss.get("mc_ml_rank", False)),
+            "ml_min_amount": float(ss.get("mc_ml_min_amount", 0.5) or 0),
         })
     elif strategy_key == "ETF策略":
         p.update({
@@ -4111,6 +4115,8 @@ def _class_strategy_from_state(strategy_key, ss, overrides: dict | None = None):
         rebalance_mode=ss.get("mc_rebal_mode", "topk_drop"),
         rank_buffer=o.get("rank_buffer", ss.get("mc_rank_buffer", 2)),
         rank_swap=bool(ss.get("mc_rank_swap", False)),
+        ml_rank=bool(ss.get("mc_ml_rank", False)),
+        ml_min_amount=float(ss.get("mc_ml_min_amount", 0.5) or 0),
     )
 
 
@@ -5218,6 +5224,13 @@ elif page == "backtest":
                                help="净利>0 但营业利润≤0")
                 _e[3].checkbox("长期不分红", key=_draft("mc_ex_nodiv", True),
                                help="回看年内无现金分红")
+                _m = st.columns(4)
+                _m[0].checkbox("涨停概率排序(ML)", key=_draft("mc_ml_rank", False),
+                               help="用首板涨停概率模型对候选池重排(高概率优先)；"
+                                    "仅替换排序，市值/财务/MA30 等过滤不变。")
+                _num("ML流动性门槛(亿)", 0.0, 5.0, "mc_ml_min_amount", step=0.1,
+                     fmt="%.1f", col=_m[1],
+                     help="20日均成交额低于该值(亿元)的标的剔除；0=关闭")
             with _u2:
                 _g = st.columns(4)
                 _g[0].checkbox("MA30 拐头清仓", key=_draft("mc_ma30_exit", True), help="趋势止损")

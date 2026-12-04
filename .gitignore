@@ -43,3 +43,4 @@ backtest_report.txt
 *.xlsx
 *.csv
 !tests/fixtures/*.csv
+!models/*.csv
