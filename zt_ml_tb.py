@@ -34,6 +34,7 @@ OUT_DIR = os.path.dirname(DB)
 DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset.parquet"
 OOS_PARQ = f"{OUT_DIR}/ml_tb_oos.parquet"
 RESULT = f"{OUT_DIR}/ml_tb_result.json"
+ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
 STATUS = f"{OUT_DIR}/ml_tb_status.json"
 EQUITY = f"{OUT_DIR}/ml_tb_equity.csv"
 
@@ -757,7 +758,7 @@ def roll(step_months: int = 6):
     imp = np.mean(imp_acc, axis=0) if imp_acc else np.zeros(len(FEATURES))
     order = np.argsort(imp)[::-1][:20]
     importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
-    with open(RESULT, "w", encoding="utf-8") as f:
+    with open(ROLL_RESULT, "w", encoding="utf-8") as f:
         json.dump(dict(mode=f"rolling_{step_months}m", cost=COST, top_n=TOP_N,
                        min_amount=MIN_AMOUNT, dataset=dict(rows=int(len(df))),
                        blocks=rows, importance=importance),

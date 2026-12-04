@@ -123,7 +123,10 @@ def render(lang: str = "zh"):
                      "最大回撤" if zh else "MaxDD": v.get("mdd")}
                     for y, v in per_year.items()]
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        years = res.get("years") or {b.get("block"): b for b in res.get("blocks", [])}
+        years = res.get("years") or {}
+        if not years:
+            roll = _load("ml_tb_roll.json") or {}
+            years = {b.get("block"): b for b in roll.get("blocks", [])}
         if years:
             rows = [{"期" if zh else "Period": k,
                      "IC": v.get("ic"), "Top5": v.get("top5"),
@@ -138,6 +141,8 @@ def render(lang: str = "zh"):
         if overall:
             st.json(overall)
         imp = res.get("importance") or []
+        if not imp:
+            imp = (_load("ml_tb_roll.json") or {}).get("importance") or []
         if imp:
             d = pd.DataFrame(imp)
             st.bar_chart(d.set_index("name")["gain"], height=320)
