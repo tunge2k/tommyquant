@@ -13,3 +13,6 @@ zzshare>=0.4.16
 tickplus==0.1.4
 grpcio==1.76.0
 protobuf>=5.26.1,<8
+tushare>=1.4.0
+python-dotenv>=1.0.0
+baostock>=0.8.9
