@@ -6621,15 +6621,16 @@ elif page == "data":
                  "namechange": "名称变更", "toplist": "龙虎榜",
                  "forecast": "业绩预告", "express": "业绩快报", "suspend": "停复牌"}
         with st.container(border=True):
-            auto_refresh = st.checkbox("🔄 自动刷新进度（每2秒）", value=False,
-                                       key="zt_auto_refresh",
-                                       help="勾选后页面每2秒重读补拉进度与任务队列")
             # 进行中的数据集 = 未完成且最近有更新, 优先大字进度条; 其余汇总
             cur_ds, cur_at = None, ""
             for ds, n, last_day, last_at in zt_rows:
                 tot = zt_total.get(ds)
                 if tot and n < tot and (last_at or "") >= cur_at:
                     cur_ds, cur_at = ds, last_at or ""
+            # 有数据集在跑时默认开启自动刷新, 页面即开即 live
+            auto_refresh = st.checkbox("🔄 自动刷新进度（每2秒）", value=bool(cur_ds),
+                                       key="zt_auto_refresh",
+                                       help="勾选后页面每2秒重读补拉进度与任务队列")
             for ds, n, last_day, last_at in zt_rows:
                 tot = zt_total.get(ds)
                 cn = ds_cn.get(ds, ds)
