@@ -6585,15 +6585,8 @@ elif page == "data":
     req_lines = "\n".join(
         f"| {k} | {' + '.join(v['datasets'])} | {v.get('lookback_days', 250)} |"
         for k, v in data_manager.STRATEGY_REQUIREMENTS.items())
-    st.markdown(f"""
-**策略数据需求声明**（策略需要什么数据，系统就补什么数据）
 
-| 策略 | 数据集 | 回看天数 |
-|---|---|---|
-{req_lines}
-""")
-
-    # ---- 涨停研究数据补拉 (轻量一行, 数字每2秒自动跟随; 读 NAS 研究库 zt_research.db) ----
+    # ---- 涨停研究数据补拉 (需求声明右侧窄栏短进度条; 读 NAS 研究库 zt_research.db) ----
     import sqlite3 as _sqlite3
     zt_db = next((p for p in (os.environ.get("ZT_DB_PATH"),
                               os.path.join("data", "zt_research", "zt_research.db"),
@@ -6601,36 +6594,53 @@ elif page == "data":
                   if p and os.path.exists(p)), None)
     zt_total = {"bars": 8777, "basic": 8777, "limits": 3866,
                 "toplist": 5273, "forecast": 68, "express": 68, "suspend": 17}
-    zt_cn = {"bars": "日线", "basic": "换手率/市值", "limits": "涨跌停价",
+    zt_cn = {"bars": "日线K线", "basic": "换手率/市值", "limits": "涨跌停价",
              "namechange": "名称变更", "toplist": "龙虎榜",
              "forecast": "业绩预告", "express": "业绩快报", "suspend": "停复牌"}
-    zt_rows = []
-    if zt_db:
+
+    def _read_zt_rows():
+        """读取研究库进度小表; 库不存在或异常返回空"""
+        if not zt_db:
+            return []
         try:
             _zc = _sqlite3.connect(zt_db, timeout=10)
-            zt_rows = _zc.execute(
+            rows = _zc.execute(
                 "SELECT dataset, COUNT(*), MAX(day), MAX(updated_at) "
                 "FROM zt_day_progress GROUP BY dataset").fetchall()
             _zc.close()
+            return rows
         except Exception:
-            zt_rows = []
-    if zt_rows:
-        parts, running = [], False
-        for ds, n, _day, _at in zt_rows:
+            return []
+
+    zt_rows = _read_zt_rows()
+    lft, rgt = st.columns([3, 2])
+    with lft:
+        st.markdown(f"""
+**策略数据需求声明**（策略需要什么数据，系统就补什么数据）
+
+| 策略 | 数据集 | 回看天数 |
+|---|---|---|
+{req_lines}
+""")
+    with rgt:
+        st.markdown("📡 **涨停研究补拉** (NAS 后台)")
+        zt_ph = {}
+        for ds, n, last_day, last_at in zt_rows:
             tot = zt_total.get(ds)
             cn = zt_cn.get(ds, ds)
+            ph = st.empty()
+            zt_ph[ds] = ph
             if tot:
                 p = min(n / tot, 1.0)
-                if p < 1.0:
-                    running = True
-                parts.append(f"{'✅' if p >= 1 else '🔄'} {cn} {n}/{tot} ({p:.1%})")
+                mark_s = "✅" if p >= 1 else "🔄"
+                ph.progress(p, text=f"{mark_s} {cn} {n}/{tot} ({p:.1%})")
             else:
-                parts.append(f"✅ {cn} {n} 只")
-        last_at = max((r[3] or "") for r in zt_rows)
-        st.caption("📡 涨停研究补拉: " + " ｜ ".join(parts) + f" · 最后更新 {last_at}")
-        if running:
-            time.sleep(2)
-            st.rerun()
+                ph.caption(f"✅ {cn} {n} 只 · 至 {last_day}")
+        zt_foot = st.empty()
+        if zt_rows:
+            zt_foot.caption(f"最后更新 {max((r[3] or '') for r in zt_rows)} · 数据源 zt_research.db")
+        else:
+            zt_foot.caption("暂无补拉进度记录")
 
     # ---- 任务队列 ----
     st.divider()
@@ -6872,6 +6882,34 @@ elif page == "data":
         st.success("✅ 数据库已清空重建")
         st.cache_data.clear()
         st.rerun()
+
+    # ---- 涨停补拉进度原位刷新 (只更新右侧占位符, 不整页重跑, 避免全页渐变闪烁) ----
+    #     放在页面末尾: 页面已完整渲染, 循环仅原地更新进度占位符, 每2秒一次;
+    #     全部数据集补完后自动退出循环, 页面恢复完全静态。
+    if zt_rows:
+        while True:
+            rows_now = _read_zt_rows()
+            now_map = {r[0]: r for r in rows_now}
+            any_running = False
+            for ds, ph in zt_ph.items():
+                if ds not in now_map:
+                    continue
+                _, n, last_day, last_at = now_map[ds]
+                tot = zt_total.get(ds)
+                if not tot:
+                    ph.caption(f"✅ {zt_cn.get(ds, ds)} {n} 只 · 至 {last_day}")
+                    continue
+                p = min(n / tot, 1.0)
+                mark_s = "✅" if p >= 1 else "🔄"
+                ph.progress(p, text=f"{mark_s} {zt_cn.get(ds, ds)} {n}/{tot} ({p:.1%})")
+                if p < 1.0:
+                    any_running = True
+            if rows_now:
+                zt_foot.caption(
+                    f"最后更新 {max((r[3] or '') for r in rows_now)} · 数据源 zt_research.db")
+            if not any_running:
+                break
+            time.sleep(2)
 
 
 # --- ❓ 帮助 ---
