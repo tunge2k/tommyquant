@@ -5648,16 +5648,25 @@ elif page == "backtest":
                             "`docker compose up -d --build`")
                 else:
                     st.caption("QuantStats tearsheet：收益/风险指标、月度收益热力图、"
-                               "滚动夏普、回撤区间、VaR 等完整绩效画像。")
+                               "滚动夏普、回撤区间、VaR 等完整绩效画像。"
+                               if lang() == "zh" else
+                               "QuantStats tearsheet: returns/risk metrics, monthly "
+                               "heatmap, rolling Sharpe, drawdowns, VaR, etc.")
                     _sig = (f"{pd.Timestamp(curve['date'].iloc[0]):%Y%m%d}_"
                             f"{pd.Timestamp(curve['date'].iloc[-1]):%Y%m%d}_"
                             f"{len(curve)}_{float(curve['value'].iloc[-1]):.0f}")
                     _out = os.path.join("cache", "reports",
-                                        f"report_{_sig.replace('.', '')}.html")
+                                        f"report_{_sig.replace('.', '')}_{lang()}.html")
                     _rp_key = "_report_path"
-                    if st.button("📄 生成绩效报告", type="primary", key="gen_report"):
-                        with st.spinner("生成中，约 5–15 秒..."):
-                            _ok, _msg = perf_report.build_tearsheet(m, _out)
+                    if st.button("📄 生成绩效报告" if lang() == "zh"
+                                 else "📄 Generate report",
+                                 type="primary", key="gen_report"):
+                        with st.spinner("生成中，约 5–15 秒..." if lang() == "zh"
+                                        else "Generating, ~5–15s..."):
+                            _ok, _msg = perf_report.build_tearsheet(
+                                m, _out, lang=lang(),
+                                title=("托米量化 · 策略绩效报告" if lang() == "zh"
+                                       else "TommyQuant · Strategy Report"))
                         st.session_state[_rp_key] = _out if _ok else None
                         st.session_state["_report_err"] = None if _ok else _msg
                         st.rerun()
