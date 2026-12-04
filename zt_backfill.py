@@ -329,8 +329,8 @@ def backfill_ann():
                                 "net_profit_max", "summary", "change_reason"]
                     if c in df.columns]
             rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT OR REPLACE INTO zt_forecast VALUES "
-                             f"({','.join('?' * len(cols))})", rows)
+            conn.executemany(f"INSERT OR REPLACE INTO zt_forecast ({','.join(cols)}) "
+                             f"VALUES ({','.join('?' * len(cols))})", rows)
             n = len(rows)
         mark(conn, "forecast", p, n)
         conn.commit()
@@ -345,8 +345,8 @@ def backfill_ann():
                                 "operate_profit", "n_income", "revenue_yoy",
                                 "n_income_yoy"] if c in df.columns]
             rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT OR REPLACE INTO zt_express VALUES "
-                             f"({','.join('?' * len(cols))})", rows)
+            conn.executemany(f"INSERT OR REPLACE INTO zt_express ({','.join(cols)}) "
+                             f"VALUES ({','.join('?' * len(cols))})", rows)
             n = len(rows)
         mark(conn, "express", p, n)
         conn.commit()
@@ -357,10 +357,10 @@ def backfill_ann():
         df = call_retry(pro.suspend_d, start_date=y + "0101", end_date=y + "1231")
         n = 0
         if df is not None and not df.empty:
-            rows = [tuple(_n(x) for x in r) for r in df[["ts_code", "trade_date",
-                                                          "suspend_type", "suspend_timing"
-                                                          ].itertuples(index=False)]]
-            conn.executemany("INSERT OR REPLACE INTO zt_suspend VALUES (?,?,?,?)", rows)
+            cols = ["ts_code", "trade_date", "suspend_type", "suspend_timing"]
+            rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
+            conn.executemany(f"INSERT OR REPLACE INTO zt_suspend ({','.join(cols)}) "
+                             f"VALUES ({','.join('?' * len(cols))})", rows)
             n = len(rows)
         mark(conn, "suspend", y, n)
         conn.commit()
@@ -380,8 +380,8 @@ def backfill_ann():
                                 "amount_rate", "float_values", "explain"]
                     if c in df.columns]
             rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT INTO zt_toplist VALUES "
-                             f"({','.join('?' * len(cols))})", rows)
+            conn.executemany(f"INSERT OR REPLACE INTO zt_toplist ({','.join(cols)}) "
+                             f"VALUES ({','.join('?' * len(cols))})", rows)
             n = len(rows)
         mark(conn, "toplist", d, n)
         conn.commit()
