@@ -95,10 +95,11 @@ def render(lang: str = "zh"):
     c2[2].metric(T("交易笔数", "Trades"), f"{sim.get('trades', '-')}")
     c2[3].metric(T("平均持有(日)", "Avg hold"), f"{sim.get('avg_hold', '-')}")
 
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
         T("净值曲线", "Equity"),
         T("分年表现", "By year"),
         T("因子与诊断", "Factors"),
+        T("交叉验证", "CV"),
         T("运行说明", "How to run"),
     ])
 
@@ -153,9 +154,41 @@ def render(lang: str = "zh"):
             st.dataframe(pd.DataFrame(ev), use_container_width=True, hide_index=True)
 
     with tab4:
+        cvres = _load("ml_cv_result.json") or {}
+        folds = cvres.get("folds") or []
+        summ = cvres.get("summary") or {}
+        st.caption(T("训练集内部 Purged 滚动 K 折（时序版交叉验证, 不偷看后 25%）",
+                     "Purged walk-forward CV inside train split (no peeking at OOS 25%)"))
+        if not folds:
+            st.info(T("尚未生成。运行下方命令后刷新：", "Not generated yet. Run:"))
+            st.code("docker exec -it tommyquant python /app/zt_ml_tb.py cv", language="bash")
+        else:
+            ic = summ.get("ic") or {}
+            t5 = summ.get("top5") or {}
+            ic_pos = summ.get("ic_positive_folds") or {}
+            cc = st.columns(3)
+            cc[0].metric(T("IC 均值", "Mean IC"),
+                         f"{ic.get('mean', '-')} ± {ic.get('std', '-')}")
+            cc[1].metric(T("Top5 均值", "Mean Top5"), _pct(t5.get("mean")))
+            cc[2].metric(T("IC 为正的折", "IC>0 folds"),
+                         f"{ic_pos.get('mean', '-')}/{ic_pos.get('n', '-')}")
+            rows = [{"折" if zh else "Fold": f.get("fold"),
+                     "验证区间" if zh else "Val": f.get("val"),
+                     "IC": f.get("ic"),
+                     "Top5": f.get("top5"),
+                     "全市场" if zh else "Univ": f.get("univ"),
+                     "Top5涨停率" if zh else "Top5 limit": f.get("top5_limit"),
+                     "全市场涨停率" if zh else "Univ limit": f.get("univ_limit")}
+                    for f in folds]
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    with tab5:
         st.markdown(T("**一键重跑（构建→75/25训练→组合模拟）**",
                       "**Full rerun (build → 75/25 train → sim)**"))
         st.code("docker exec -it tommyquant python /app/zt_ml_tb.py all", language="bash")
+        st.markdown(T("**Purged 滚动 K 折（训练集内部调参/稳健性）**",
+                      "**Purged walk-forward CV (inside train split)**"))
+        st.code("docker exec -it tommyquant python /app/zt_ml_tb.py cv", language="bash")
         st.markdown(T("**滚动重训（每 6 个月用最新数据重训一段）**",
                       "**Rolling retrain (6-month blocks)**"))
         st.code("docker exec -it tommyquant python /app/zt_ml_tb.py roll", language="bash")

@@ -16,6 +16,7 @@
   python zt_ml_tb.py build    # 构建 ml_tb_dataset.parquet
   python zt_ml_tb.py train    # walk-forward 训练 + 样本外打分 → ml_tb_oos.parquet/json
   python zt_ml_tb.py sim      # 组合模拟（读 OOS 打分）→ 追加到 json
+  python zt_ml_tb.py cv       # 训练集内部 Purged 滚动 K 折（调参/稳健性）
   python zt_ml_tb.py all
 """
 from __future__ import annotations
@@ -35,12 +36,15 @@ DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset.parquet"
 OOS_PARQ = f"{OUT_DIR}/ml_tb_oos.parquet"
 RESULT = f"{OUT_DIR}/ml_tb_result.json"
 ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
+CV_RESULT = f"{OUT_DIR}/ml_cv_result.json"   # 训练集内部 Purged 滚动 K 折, 独立落盘
 STATUS = f"{OUT_DIR}/ml_tb_status.json"
 EQUITY = f"{OUT_DIR}/ml_tb_equity.csv"
 
 START_DATE = "2005-01-01"     # 数据起点（早期市场结构差异过大）
 FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式）
 TRAIN_RATIO = 0.75            # 75% 时间训练 / 25% 回测（用户口径）
+CV_FOLDS = 5                  # 训练集内部 Purged 滚动 K 折的折数
+CV_PURGE = 12                 # 每折验证集前留 12 个交易日 purge, 防标签重叠泄漏
 TOP_N = 5                     # 组合持仓数
 COST = 0.002                  # 单边成本（佣金+印花+滑点）
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
@@ -769,6 +773,97 @@ def roll(step_months: int = 6):
     print(f"滚动重训完成: {len(rows)} 段 → {OOS_PARQ}", flush=True)
 
 
+def cv(k: int = CV_FOLDS):
+    """训练集（前 75%）内部 Purged 滚动 K 折交叉验证。
+
+    目的: 给调参与稳健性评估一个时序正确的「K 折」, 而不是随机打乱。
+    - 只用前 TRAIN_RATIO 的日期（与 75/25 的 25% 留出完全隔离, 不偷看）
+    - 先预留 40% 作为初始训练段, 其余 60% 按日期切成 k 个连续验证块
+    - 每折只用「验证块起点前 CV_PURGE 个交易日」之前的数据训练, 去掉标签重叠
+    - 逐折记录 IC / Top5 / 全市场 / 涨停率, 最后给均值与标准差
+    结果写 ml_cv_result.json, 不覆盖 75/25 主结果与 OOS 打分。
+    """
+    import lightgbm as lgb
+    _status(running=True, stage="cv", progress=2, message="加载数据集")
+    df = pd.read_parquet(DATA_PARQ)
+    dates = np.sort(df["date"].unique())
+    i_cut = int(len(dates) * TRAIN_RATIO)
+    cut = dates[i_cut]                       # 25% 留出起点, CV 阶段完全不碰
+    tr_all = df[df["date"] < cut].copy()
+    # 目标 = 当日截面超额障碍收益（每个日期完整落在同一折, 截面均值不受折切换影响）
+    tr_all["target"] = tr_all["ret_tb"] - tr_all.groupby("date")["ret_tb"].transform("mean")
+    tdates = np.sort(tr_all["date"].unique())
+    print(f"CV 训练域 {len(tr_all)} 行 / {tdates[0]}~{tdates[-1]}（留出起点 {cut} 不参与）",
+          flush=True)
+
+    init = int(len(tdates) * 0.4)            # 初始训练段
+    pool = tdates[init:]
+    bounds = np.linspace(0, len(pool), k + 1).astype(int)
+    blocks = [pool[bounds[i]:bounds[i + 1]] for i in range(k)]
+    params = _lgb_params()
+    folds, imp_acc = [], []
+    for j, blk in enumerate(blocks, 1):
+        if len(blk) == 0:
+            continue
+        v_start, v_end = blk[0], blk[-1]
+        vi = int(np.searchsorted(tdates, v_start))
+        train_end = tdates[max(0, vi - CV_PURGE)]
+        tr = tr_all[tr_all["date"] <= train_end]
+        va = tr_all[(tr_all["date"] >= v_start) & (tr_all["date"] <= v_end)]
+        if len(tr) < 200000 or len(va) < 5000:
+            print(f"F{j} {v_start}~{v_end}: 样本不足 (train {len(tr)}, val {len(va)}), 跳过",
+                  flush=True)
+            continue
+        _status(stage="cv", progress=int(100 * j / (k + 1)),
+                message=f"第 {j}/{k} 折训练: {v_start}~{v_end}")
+        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
+                          num_boost_round=400)
+        p = model.predict(va[FEATURES], num_threads=8)
+        m = _year_metrics(va, p)
+        folds.append(dict(fold=f"F{j}", val=f"{v_start}~{v_end}",
+                          train_end=str(train_end), train_rows=int(len(tr)), **m))
+        imp = model.feature_importance("gain")
+        imp_acc.append(imp / imp.sum())
+        print(f"[{j}/{k}] {v_start}~{v_end}: IC {m['ic']:+.3f} "
+              f"Top5 {m['top5']:+.2%} 全市场 {m['univ']:+.2%} "
+              f"涨停 {m['top5_limit']:.1%} vs {m['univ_limit']:.1%}", flush=True)
+        _status(stage="cv", progress=int(100 * j / (k + 1)),
+                message=f"已完成 {j}/{k} 折: {v_start}~{v_end}", cv_folds=folds)
+
+    def _agg(key):
+        vals = [f[key] for f in folds if f.get(key) is not None
+                and np.isfinite(f[key])]
+        return (round(float(np.mean(vals)), 5), round(float(np.std(vals)), 5)) \
+            if vals else (None, None)
+
+    summary = {}
+    for key in ("ic", "top5", "univ", "top5_hit", "univ_hit", "top5_limit", "univ_limit"):
+        mu, sd = _agg(key)
+        summary[key] = dict(mean=mu, std=sd)
+    ic_pos = int(sum(1 for f in folds if np.isfinite(f.get("ic", np.nan)) and f["ic"] > 0))
+    summary["ic_positive_folds"] = dict(mean=ic_pos, std=None, n=len(folds))
+    imp = np.mean(imp_acc, axis=0) if imp_acc else np.zeros(len(FEATURES))
+    order = np.argsort(imp)[::-1][:15]
+    importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
+
+    out = dict(mode=f"purged_walkforward_cv_{k}", folds=folds, summary=summary,
+               importance=importance, cv_folds=k, cv_purge=CV_PURGE,
+               train_domain=dict(start=str(tdates[0]), end=str(tdates[-1]),
+                                 rows=int(len(tr_all)), holdout_start=str(cut)))
+    with open(CV_RESULT, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+    print("\n=== Purged 滚动 K 折汇总（训练集内部）===")
+    print(f"  IC    均值 {summary['ic']['mean']:+.4f} ± {summary['ic']['std']:.4f}  "
+          f"({ic_pos}/{len(folds)} 折为正)")
+    print(f"  Top5  均值 {summary['top5']['mean']:+.2%} ± {summary['top5']['std']:.2%}")
+    print(f"  全市场 均值 {summary['univ']['mean']:+.2%}")
+    print(f"  涨停率 Top5 {summary['top5_limit']['mean']:.2%} vs "
+          f"全市场 {summary['univ_limit']['mean']:.2%}")
+    print(f"结果已写入 {CV_RESULT}", flush=True)
+    _status(running=False, stage="cv_done", progress=100,
+            message=f"交叉验证完成: {len(folds)} 折", cv_summary=summary, cv_folds=folds)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     if cmd == "build":
@@ -779,6 +874,8 @@ if __name__ == "__main__":
         train()
     elif cmd == "roll":
         roll()
+    elif cmd == "cv":
+        cv()
     elif cmd == "sim":
         sim(True)
         sim(False)
