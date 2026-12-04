@@ -6596,6 +6596,31 @@ elif page == "data":
     # ---- 任务队列 ----
     st.divider()
     st.subheader("🧩 后台数据任务队列")
+
+    # ---- 进行中更新的实时进度条 ----
+    dataset_cn = {"daily_bar": "日线K线", "fundamental": "财务季报", "realtime": "实时行情",
+                  "etf": "ETF日线", "etf_extra": "ETF增强数据", "etf_index_val": "ETF指数估值"}
+    active_tasks = [t for t in tasks if t["status"] in ("pending", "running")]
+    if active_tasks:
+        with st.container(border=True):
+            auto_refresh = st.checkbox(
+                "🔄 自动刷新进度（每5秒）", value=False,
+                help="勾选后页面每5秒重读任务状态；关闭则手动刷新")
+            for t in active_tasks[:3]:
+                label = dataset_cn.get(t["dataset"], t["dataset"])
+                try:
+                    pct_val = float(str(t["progress"] or "0%").replace("%", "")) / 100
+                except ValueError:
+                    pct_val = 0.0
+                detail = (t["message"] or "").strip()
+                if t["status"] == "running":
+                    st.progress(min(max(pct_val, 0.0), 1.0),
+                                text=f"🔄 {label} · {t['progress']} · {detail}")
+                else:
+                    st.caption(f"⏳ {label} · 排队等待中 · {detail}")
+            if auto_refresh:
+                time.sleep(5)
+                st.rerun()
     q1, q2 = st.columns([3, 1])
     with q2:
         if st.button("⚡ 立即补全缺失数据", use_container_width=True, type="primary"):
