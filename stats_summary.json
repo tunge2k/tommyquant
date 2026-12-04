@@ -1,0 +1,66 @@
+{
+  "events": 261631,
+  "controls": 146263,
+  "date_range": [
+    "1997-01-02",
+    "2026-12-03"
+  ],
+  "max_single_feature_auc": 0.7539,
+  "max_feature_auc_incl_tday": 0.9392,
+  "gate": "PASS",
+  "top_features": [
+    {
+      "label": "涨停前·近60日涨停次数",
+      "auc_power": 0.7539,
+      "smd": 0.8045
+    },
+    {
+      "label": "涨停前·近20日涨停次数",
+      "auc_power": 0.7305,
+      "smd": 0.7968
+    },
+    {
+      "label": "涨停前·20日波动率",
+      "auc_power": 0.7279,
+      "smd": 0.4381
+    },
+    {
+      "label": "涨停前·60日波动率",
+      "auc_power": 0.6973,
+      "smd": 0.3352
+    },
+    {
+      "label": "涨停前·20日平均振幅",
+      "auc_power": 0.692,
+      "smd": 0.6452
+    },
+    {
+      "label": "涨停前·5日均换手",
+      "auc_power": 0.6766,
+      "smd": 0.5116
+    },
+    {
+      "label": "涨停前·20日均换手",
+      "auc_power": 0.66,
+      "smd": 0.463
+    },
+    {
+      "label": "涨停前·对MA5偏离",
+      "auc_power": 0.6354,
+      "smd": 0.478
+    },
+    {
+      "label": "涨停前·对MA10偏离",
+      "auc_power": 0.6279,
+      "smd": 0.4298
+    },
+    {
+      "label": "涨停家数5日均值",
+      "auc_power": 0.6248,
+      "smd": 0.3764
+    }
+  ],
+  "one_price_rate": 0.1236,
+  "tradable_rate": 0.8218,
+  "star_share": 0.0085
+}

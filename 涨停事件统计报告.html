@@ -1,0 +1,67 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>涨停事件统计报告</title>
+<style>
+body{font-family:-apple-system,"Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1f2328;
+margin:0;padding:32px;line-height:1.6}
+h1{font-size:26px;margin:0 0 6px} h2{font-size:19px;margin:34px 0 10px;border-left:4px solid #d64541;padding-left:10px}
+.sub{color:#6b7280;font-size:13px} table{border-collapse:collapse;width:100%;background:#fff;
+box-shadow:0 1px 2px rgba(0,0,0,.06);font-size:13px;margin:8px 0 4px}
+th{background:#eef1f5;text-align:left;padding:8px 10px;font-weight:600}
+td{padding:7px 10px;border-top:1px solid #eceff3}
+tr:nth-child(even) td{background:#fafbfc}
+.card{background:#fff;border-radius:8px;padding:16px 18px;box-shadow:0 1px 3px rgba(0,0,0,.07);margin:10px 0}
+.kpi{display:flex;gap:14px;flex-wrap:wrap}
+.kpi div{flex:1;min-width:150px;background:#fff;border-radius:8px;padding:14px 16px;box-shadow:0 1px 3px rgba(0,0,0,.07)}
+.kpi b{display:block;font-size:22px;color:#c0392b}
+.pass{color:#0a7d33;font-weight:700} .fail{color:#c0392b;font-weight:700}
+.note{color:#6b7280;font-size:12px}
+</style></head><body>
+<h1>涨停事件统计报告</h1>
+<div class="sub">样本 261,631 个涨停事件（1997-01-02 ~ 2026-12-03），
+对照组 146,263 个未涨停交易日 · 沪深主板 + 科创板（剔除创业板/北交所）</div>
+
+<h2>一、决策门判定</h2>
+<div class="card">事前口径（涨停前 T-1 及市场环境，不含当日涨停信息）最佳单特征 AUC =
+<b>0.754</b>，门槛 0.65 → <span class="pass">PASS</span>
+<div class="note">作为参照，若把"当日收盘"特征（含涨停当日涨幅/涨停次数）也算入，最高 AUC 为
+0.939；但这些特征在 T 日收盘后才可知，只能用于"预测次日"，不能用于"解释涨停前发生了什么"。
+决策门采用事前口径，避免自证循环。</div></div>
+
+<h2>二、样本概览</h2>
+<div class="kpi">
+<div>涨停事件<b>261,631</b>1997-2026，含退市股</div>
+<div>一字板占比<b>12.4%</b>开盘即封死，不可买入</div>
+<div>可交易占比<b>82.2%</b>开盘未封死</div>
+<div>科创板占比<b>0.9%</b>20% 涨跌幅口径</div>
+</div>
+
+<h2>三、单特征区分度排名（Top 20）</h2>
+<table><thead><tr><th>特征</th><th>AUC</th><th>标准化均值差 SMD</th><th>涨停事件均值</th><th>对照组均值</th><th>方向</th><th>口径</th></tr></thead><tbody><tr><td>近20日涨停次数  [limit20]</td><td>0.939</td><td>1.320</td><td>2.826</td><td>0.294</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>5日动量  [mom5]</td><td>0.848</td><td>1.132</td><td>0.146</td><td>-0.000</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>距60日低点  [low60_dist]</td><td>0.817</td><td>0.762</td><td>0.555</td><td>0.204</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>对MA20偏离  [ma20_dev]</td><td>0.810</td><td>1.002</td><td>0.135</td><td>-0.003</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>量比(20日)  [volume_ratio]</td><td>0.761</td><td>0.878</td><td>2.090</td><td>1.022</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>换手放大倍数  [turn_ratio]</td><td>0.761</td><td>0.877</td><td>2.077</td><td>1.015</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>涨停前·近60日涨停次数  [pre_limit60]</td><td>0.754</td><td>0.805</td><td>3.882</td><td>0.948</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停前·近20日涨停次数  [pre_limit20]</td><td>0.731</td><td>0.797</td><td>1.878</td><td>0.310</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>20日动量  [mom20]</td><td>0.728</td><td>0.666</td><td>0.189</td><td>0.004</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>涨停前·20日波动率  [pre_vol20]</td><td>0.728</td><td>0.438</td><td>0.039</td><td>0.027</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停前·60日波动率  [pre_vol60]</td><td>0.697</td><td>0.335</td><td>0.037</td><td>0.028</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停前·20日平均振幅  [pre_amp20]</td><td>0.692</td><td>0.645</td><td>0.051</td><td>0.039</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停前·5日均换手  [pre_turn5]</td><td>0.677</td><td>0.512</td><td>4.747</td><td>2.421</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停前·20日均换手  [pre_turn20]</td><td>0.660</td><td>0.463</td><td>4.171</td><td>2.441</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>距60日高点  [high60_dist]</td><td>0.657</td><td>0.252</td><td>-0.132</td><td>-0.169</td><td>涨停前更高</td><td>当日收盘</td></tr><tr><td>涨停前·对MA5偏离  [pre_ma5_dev]</td><td>0.635</td><td>0.478</td><td>0.027</td><td>-0.001</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停前·对MA10偏离  [pre_ma10_dev]</td><td>0.628</td><td>0.430</td><td>0.040</td><td>-0.001</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>涨停家数5日均值  [env_up_ma5]</td><td>0.625</td><td>0.376</td><td>68.092</td><td>46.249</td><td>涨停前更高</td><td>环境(前一日)</td></tr><tr><td>涨停前·对MA20偏离  [pre_ma20_dev]</td><td>0.622</td><td>0.380</td><td>0.051</td><td>-0.001</td><td>涨停前更高</td><td>事前(T-1)</td></tr><tr><td>前一日涨停家数  [env_up]</td><td>0.622</td><td>0.315</td><td>79.374</td><td>45.989</td><td>涨停前更高</td><td>环境(前一日)</td></tr></tbody></table>
+<div class="note">“涨停前·”前缀窗口截至 T-1 日（不含涨停当日），是可用于事前预判的口径；
+“当日收盘”口径含 T 日涨停信息，仅用于预测次日；“环境”为前一交易日市场情绪。</div>
+
+<h2>四、分年代稳定性（Top 8 特征 AUC）</h2>
+<table><thead><tr><th>特征</th><th>1997-2005</th><th>2006-2010</th><th>2011-2015</th><th>2016-2020</th><th>2021-2026</th></tr></thead><tbody><tr><td>涨停前·近60日涨停次数  [pre_limit60]</td><td>0.693</td><td>0.721</td><td>0.767</td><td>0.743</td><td>0.755</td></tr><tr><td>涨停前·近20日涨停次数  [pre_limit20]</td><td>0.680</td><td>0.694</td><td>0.740</td><td>0.731</td><td>0.737</td></tr><tr><td>涨停前·20日波动率  [pre_vol20]</td><td>0.740</td><td>0.608</td><td>0.767</td><td>0.737</td><td>0.727</td></tr><tr><td>涨停前·60日波动率  [pre_vol60]</td><td>0.698</td><td>0.598</td><td>0.744</td><td>0.700</td><td>0.691</td></tr><tr><td>涨停前·20日平均振幅  [pre_amp20]</td><td>0.737</td><td>0.605</td><td>0.717</td><td>0.669</td><td>0.695</td></tr><tr><td>涨停前·5日均换手  [pre_turn5]</td><td>0.676</td><td>0.590</td><td>0.678</td><td>0.623</td><td>0.704</td></tr><tr><td>涨停前·20日均换手  [pre_turn20]</td><td>0.644</td><td>0.572</td><td>0.679</td><td>0.615</td><td>0.674</td></tr><tr><td>涨停前·对MA5偏离  [pre_ma5_dev]</td><td>0.600</td><td>0.597</td><td>0.620</td><td>0.678</td><td>0.639</td></tr></tbody></table>
+<div class="note">各年代 AUC 若长期稳定在 0.5 以上，说明特征不依赖单一行情；波动过大需在阶段 4 分年代验证。</div>
+
+<h2>五、首板 vs 连板</h2>
+<table><thead><tr><th>涨停前指标</th><th>首板(1板)均值</th><th>连板(≥2板)均值</th></tr></thead><tbody><tr><td>涨停前·5日动量</td><td>0.011</td><td>0.189</td></tr><tr><td>涨停前·5日均换手</td><td>4.671</td><td>4.963</td></tr><tr><td>涨停前·20日均换手</td><td>4.169</td><td>4.179</td></tr><tr><td>涨停前·近20日涨停次数</td><td>1.206</td><td>3.886</td></tr><tr><td>涨停前·20日波动率</td><td>0.037</td><td>0.046</td></tr><tr><td>涨停前·对MA20偏离</td><td>0.014</td><td>0.166</td></tr><tr><td>涨停前·距60日高点</td><td>-0.201</td><td>-0.135</td></tr><tr><td>流通市值(log)</td><td>12.656</td><td>12.532</td></tr></tbody></table>
+
+<h2>六、一字板 vs 普通涨停</h2>
+<table><thead><tr><th>指标</th><th>一字板均值</th><th>非一字均值</th></tr></thead><tbody><tr><td>涨停前·20日动量</td><td>0.181</td><td>0.083</td></tr><tr><td>涨停前·20日均换手</td><td>2.862</td><td>4.333</td></tr><tr><td>涨停前·20日波动率</td><td>0.042</td><td>0.039</td></tr><tr><td>近20日涨停次数</td><td>4.618</td><td>2.597</td></tr><tr><td>流通市值(log)</td><td>12.337</td><td>12.664</td></tr></tbody></table>
+
+<h2>七、市场情绪（前一日涨停家数分档）</h2>
+<table><thead><tr><th>情绪档位</th><th>涨停事件数</th><th>次日仍在连板比例</th><th>一字板率</th><th>可交易率</th></tr></thead><tbody><tr><td>极冷</td><td>52325.000</td><td>0.133</td><td>0.091</td><td>0.848</td></tr><tr><td>偏冷</td><td>52325.000</td><td>0.260</td><td>0.158</td><td>0.802</td></tr><tr><td>中性</td><td>52325.000</td><td>0.249</td><td>0.112</td><td>0.842</td></tr><tr><td>偏热</td><td>52325.000</td><td>0.281</td><td>0.108</td><td>0.839</td></tr><tr><td>极热</td><td>52325.000</td><td>0.379</td><td>0.148</td><td>0.778</td></tr></tbody></table>
+<div class="note">该表用于阶段 4 环境特征：情绪档位会显著改变涨停的形态与可交易性。</div>
+
+<h2>八、方法与红线</h2>
+<div class="card">
+<ul>
+<li>涨停判定复用交易所规则（主板 10%、科创板 20%、主板 ST 2026-07-06 前 5%），官方涨跌停价优先；</li>
+<li>事件阈值 0.0051 元，一字板=开高低收四价合一；不可成交=开盘价即涨停价；</li>
+<li>对照组为未涨停交易日的 1% 随机抽样，同口径特征，AUC 用 Mann-Whitney（秩）估计；</li>
+<li>前视偏差控制：涨停前特征一律截至 T-1；“当日”特征仅用于 T 日收盘后决策；</li>
+<li>幸存者偏差控制：日线含 1990 年以来全部退市股；</li>
+<li>数据源 Tushare Pro + 生产库交叉验证（收盘价误差 0 条超 0.2%）。</li>
+</ul></div>
+</body></html>

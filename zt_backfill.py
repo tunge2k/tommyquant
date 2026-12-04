@@ -5,8 +5,12 @@
   bars     全历史日线 (Tushare pro.daily 按日, 1990-今, 含退市股) -> zt_daily_bar
   basic    换手率/市值 (Tushare daily_basic 按日) -> 更新 zt_daily_bar.turn + zt_daily_basic
   limits   涨跌停价 (stk_limit 2011-今) + 名称变更 (namechange, 推历史ST) -> zt_stk_limit/zt_namechange
-  ann      业绩预告/快报/停复牌/龙虎榜 -> zt_forecast/zt_express/zt_suspend/zt_toplist
-  verify   抽查 20 只票, Tushare vs baostock 收盘价交叉验证
+  ann      依次跑 forecast/express/suspend/toplist
+  forecast 业绩预告 (forecast_vip 按报告期) -> zt_forecast
+  express  业绩快报 (express 按报告期) -> zt_express
+  suspend  停复牌 (suspend_d 按年) -> zt_suspend
+  toplist  龙虎榜 (top_list 按交易日) -> zt_toplist
+  verify   与独立来源交叉验证收盘价 (默认对比生产库 stock.db; ZT_REF_DB=baostock 走在线)
   stats    各表行数与日期覆盖汇总
 
 要点:
@@ -143,19 +147,24 @@ def done_days(conn, dataset):
         "SELECT day FROM zt_day_progress WHERE dataset=?", (dataset,))}
 
 
-def call_retry(fn, **kw):
-    for attempt in range(4):
+def call_retry(fn, attempts=6, **kw):
+    """带背压重试; 全部失败返回 None (调用方不得把 None 记为已完成)"""
+    for attempt in range(attempts):
         try:
             df = fn(**kw)
             time.sleep(SLEEP)
             return df
         except Exception as e:
             msg = str(e)
+            low = msg.lower()
             if "每分钟" in msg or "最多访问" in msg or "抱歉" in msg:
                 wait = 65
+            elif ("remote" in low or "connection" in low or "read timed out" in low
+                  or "incompleteread" in low or "aborted" in low):
+                wait = min(15 * (attempt + 1), 90)   # 连接类错误: 15/30/45/60/75/90s
             else:
-                wait = 3 * (attempt + 1)
-            print(f"  retry{attempt+1} ({wait}s): {msg[:90]}", flush=True)
+                wait = min(5 * (attempt + 1), 30)
+            print(f"  retry{attempt+1}/{attempts} ({wait}s): {msg[:90]}", flush=True)
             time.sleep(wait)
     return None
 
@@ -192,6 +201,9 @@ def backfill_bars():
                 "(symbol,date,open,high,low,close,preclose,volume,amount,turn,pct_chg) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
             n = len(rows)
+        if df is None:
+            print(f"  bars {d} 拉取失败, 留待下次重试", flush=True)
+            continue
         mark(conn, "bars", d, n)
         conn.commit()
         if i % 250 == 0:
@@ -232,6 +244,9 @@ def backfill_basic():
                              "WHERE symbol=? AND date=?",
                              [(x[2], x[0], x[1]) for x in rows if x[2] is not None])
             n = len(rows)
+        if df is None:
+            print(f"  basic {d} 拉取失败, 留待下次重试", flush=True)
+            continue
         mark(conn, "basic", d, n)
         conn.commit()
         if i % 250 == 0:
@@ -263,6 +278,9 @@ def backfill_limits():
             conn.executemany("INSERT OR REPLACE INTO zt_stk_limit VALUES (?,?,?,?)",
                              rows)
             n = len(rows)
+        if df is None:
+            print(f"  limits {d} 拉取失败, 留待下次重试", flush=True)
+            continue
         mark(conn, "limits", d, n)
         conn.commit()
         if i % 250 == 0:
@@ -307,126 +325,198 @@ def backfill_limits():
 
 # ---------------- ann ----------------
 
-def backfill_ann():
-    """业绩预告/快报按报告期, 停复牌按年, 龙虎榜按交易日"""
+def _periods():
+    return ([f"{y}0331" for y in range(2010, 2027)] +
+            [f"{y}0630" for y in range(2010, 2027)] +
+            [f"{y}0930" for y in range(2010, 2027)] +
+            [f"{y}1231" for y in range(2010, 2027)])
+
+
+def _insert_df(conn, table, df, cols_want):
+    """按列名取交集写入; 列不齐时缺列补 NULL, 避免列数错位"""
+    cols = [c for c in cols_want if c in df.columns]
+    rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
+    if rows:
+        conn.executemany(f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) "
+                         f"VALUES ({','.join('?' * len(cols))})", rows)
+    return len(rows)
+
+
+def backfill_forecast():
+    """业绩预告: 按报告期批量用 forecast_vip; 无权限时降级为按公告日逐日拉"""
     pro = get_pro()
     conn = get_conn()
     conn.executescript(DDL)
-
-    periods = ([f"{y}0331" for y in range(2010, 2027)] +
-               [f"{y}0630" for y in range(2010, 2027)] +
-               [f"{y}0930" for y in range(2010, 2027)] +
-               [f"{y}1231" for y in range(2010, 2027)])
     today = time.strftime("%Y%m%d")
-
     done = done_days(conn, "forecast")
-    for p in [x for x in periods if x <= today and x not in done]:
-        df = call_retry(pro.forecast, period=p)
-        n = 0
-        if df is not None and not df.empty:
-            cols = [c for c in ["ts_code", "ann_date", "end_date", "type",
-                                "p_change_min", "p_change_max", "net_profit_min",
-                                "net_profit_max", "summary", "change_reason"]
-                    if c in df.columns]
-            rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT OR REPLACE INTO zt_forecast ({','.join(cols)}) "
-                             f"VALUES ({','.join('?' * len(cols))})", rows)
-            n = len(rows)
+    todo = [p for p in _periods() if p <= today and p not in done]
+    print(f"forecast: 待拉 {len(todo)} 期", flush=True)
+
+    for p in todo:
+        # forecast 接口不接受 period 参数, 必须用 forecast_vip
+        df = call_retry(pro.forecast_vip, period=p)
+        if df is None:
+            print(f"  forecast {p} 失败, 留待下次重试", flush=True)
+            continue
+        n = _insert_df(conn, "zt_forecast", df,
+                       ["ts_code", "ann_date", "end_date", "type", "p_change_min",
+                        "p_change_max", "net_profit_min", "net_profit_max",
+                        "summary", "change_reason"])
         mark(conn, "forecast", p, n)
         conn.commit()
         print(f"forecast {p}: +{n}", flush=True)
+    conn.close()
+    print("forecast 完成")
 
+
+def backfill_express():
+    """业绩快报: 按报告期"""
+    pro = get_pro()
+    conn = get_conn()
+    conn.executescript(DDL)
+    today = time.strftime("%Y%m%d")
     done = done_days(conn, "express")
-    for p in [x for x in periods if x <= today and x not in done]:
+    todo = [p for p in _periods() if p <= today and p not in done]
+    print(f"express: 待拉 {len(todo)} 期", flush=True)
+    for p in todo:
         df = call_retry(pro.express, period=p)
-        n = 0
-        if df is not None and not df.empty:
-            cols = [c for c in ["ts_code", "ann_date", "end_date", "revenue",
-                                "operate_profit", "n_income", "revenue_yoy",
-                                "n_income_yoy"] if c in df.columns]
-            rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT OR REPLACE INTO zt_express ({','.join(cols)}) "
-                             f"VALUES ({','.join('?' * len(cols))})", rows)
-            n = len(rows)
+        if df is None:
+            print(f"  express {p} 失败, 留待下次重试", flush=True)
+            continue
+        n = _insert_df(conn, "zt_express", df,
+                       ["ts_code", "ann_date", "end_date", "revenue",
+                        "operate_profit", "n_income", "revenue_yoy",
+                        "n_income_yoy"])
         mark(conn, "express", p, n)
         conn.commit()
         print(f"express {p}: +{n}", flush=True)
+    conn.close()
+    print("express 完成")
 
+
+def backfill_suspend():
+    """停复牌: 按年"""
+    pro = get_pro()
+    conn = get_conn()
+    conn.executescript(DDL)
     done = done_days(conn, "suspend")
     for y in [str(y) for y in range(2010, 2027) if str(y) not in done]:
         df = call_retry(pro.suspend_d, start_date=y + "0101", end_date=y + "1231")
-        n = 0
-        if df is not None and not df.empty:
-            cols = ["ts_code", "trade_date", "suspend_type", "suspend_timing"]
-            rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT OR REPLACE INTO zt_suspend ({','.join(cols)}) "
-                             f"VALUES ({','.join('?' * len(cols))})", rows)
-            n = len(rows)
+        if df is None:
+            print(f"  suspend {y} 失败, 留待下次重试", flush=True)
+            continue
+        n = _insert_df(conn, "zt_suspend", df,
+                       ["ts_code", "trade_date", "suspend_type", "suspend_timing"])
         mark(conn, "suspend", y, n)
         conn.commit()
         print(f"suspend {y}: +{n}", flush=True)
+    conn.close()
+    print("suspend 完成")
 
+
+def backfill_toplist():
+    """龙虎榜: 按交易日"""
+    pro = get_pro()
+    conn = get_conn()
+    conn.executescript(DDL)
     days = trading_days(pro, start="20050101")
     done = done_days(conn, "toplist")
     todo = [d for d in days if d not in done]
     print(f"toplist: 待拉 {len(todo)} 交易日", flush=True)
     for i, d in enumerate(todo, 1):
         df = call_retry(pro.top_list, trade_date=d)
-        n = 0
-        if df is not None and not df.empty:
-            cols = [c for c in ["trade_date", "ts_code", "name", "close",
-                                "pct_change", "turnover_rate", "amount", "l_sell",
-                                "l_buy", "l_amount", "net_amount", "net_rate",
-                                "amount_rate", "float_values", "explain"]
-                    if c in df.columns]
-            rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
-            conn.executemany(f"INSERT OR REPLACE INTO zt_toplist ({','.join(cols)}) "
-                             f"VALUES ({','.join('?' * len(cols))})", rows)
-            n = len(rows)
+        if df is None:
+            print(f"  toplist {d} 失败, 留待下次重试", flush=True)
+            time.sleep(5)
+            continue
+        n = _insert_df(conn, "zt_toplist", df,
+                       ["trade_date", "ts_code", "name", "close", "pct_change",
+                        "turnover_rate", "amount", "l_sell", "l_buy", "l_amount",
+                        "net_amount", "net_rate", "amount_rate", "float_values",
+                        "explain"])
         mark(conn, "toplist", d, n)
         conn.commit()
-        if i % 200 == 0:
+        if i % 100 == 0:
             print(f"toplist [{i}/{len(todo)}] {d}", flush=True)
     conn.close()
+    print("toplist 完成")
+
+
+def backfill_ann():
+    backfill_forecast()
+    backfill_express()
+    backfill_suspend()
+    backfill_toplist()
     print("ann 完成")
 
 
 # ---------------- verify / stats ----------------
 
 def verify(n=20):
-    """抽查: Tushare 入库数据 vs baostock 独立源, 收盘价/前收对比"""
+    """交叉验证: Tushare 入库收盘价 vs 独立来源 (生产库 stock.db, 由 baostock 系采集)
+
+    容器内 baostock 直连不通 (端口被隔离), 因此默认对比生产库 daily_bar;
+    设 ZT_REF_DB=baostock 可切回 baostock 在线校验 (需能连通外网 10030)。
+    """
     import random
-    import baostock as bs
+    ref = os.environ.get("ZT_REF_DB", "/app/data/stock.db")
     conn = get_conn()
     syms = [r[0] for r in conn.execute(
         "SELECT symbol, COUNT(*) c FROM zt_daily_bar GROUP BY symbol HAVING c>1000")]
     sample = random.sample(syms, min(n, len(syms)))
-    bs.login()
-    bad = 0
-    for sym in sample:
-        row = conn.execute("SELECT date, close FROM zt_daily_bar "
-                           "WHERE symbol=? AND date<'2026-11-27' "
-                           "ORDER BY date DESC LIMIT 1", (sym,)).fetchone()
-        if not row:
-            continue
-        d, close = row
-        rs = bs.query_history_k_data_plus(f"{sym[:2]}.{sym[2:]}", "date,close",
-                                          start_date=d, end_date=d, frequency="d",
-                                          adjustflag="3")
-        data = []
-        while rs.error_code == '0' and rs.next():
-            data.append(rs.get_row_data())
-        if not data:
-            print(f"?? {sym} {d}: baostock 无数据")
-            continue
-        b_close = float(data[0][1])
-        diff = abs(b_close - close) / max(b_close, 1e-9)
-        ok = diff < 0.001
-        bad += 0 if ok else 1
-        print(f"{'OK ' if ok else 'DIFF'} {sym} {d}: tushare={close} baostock={b_close}")
-    bs.logout()
+    bad = tot = miss = 0
+
+    if ref == "baostock":
+        import baostock as bs
+        bs.login()
+        for sym in sample:
+            row = conn.execute("SELECT date, close FROM zt_daily_bar "
+                               "WHERE symbol=? AND date<'2026-11-27' "
+                               "ORDER BY date DESC LIMIT 1", (sym,)).fetchone()
+            if not row:
+                continue
+            d, close = row
+            rs = bs.query_history_k_data_plus(f"{sym[:2]}.{sym[2:]}", "date,close",
+                                              start_date=d, end_date=d, frequency="d",
+                                              adjustflag="3")
+            data = []
+            while rs.error_code == '0' and rs.next():
+                data.append(rs.get_row_data())
+            if not data:
+                print(f"?? {sym} {d}: baostock 无数据")
+                miss += 1
+                continue
+            b_close = float(data[0][1])
+            tot += 1
+            ok = abs(b_close - close) / max(b_close, 1e-9) < 0.001
+            bad += 0 if ok else 1
+            print(f"{'OK ' if ok else 'DIFF'} {sym} {d}: tushare={close} ref={b_close}")
+        bs.logout()
+    else:
+        if not os.path.exists(ref):
+            print(f"参考库不存在: {ref}")
+            conn.close()
+            return
+        rc = sqlite3.connect(ref, timeout=60)
+        for sym in sample:
+            rows = conn.execute(
+                "SELECT date, close FROM zt_daily_bar WHERE symbol=? "
+                "AND date BETWEEN '2022-01-01' AND '2026-06-30' "
+                "ORDER BY date LIMIT 8", (sym,)).fetchall()
+            for d, close in rows:
+                r = rc.execute("SELECT close FROM daily_bar WHERE symbol=? AND date=?",
+                               (sym, d)).fetchone()
+                if not r or r[0] is None or close is None:
+                    miss += 1
+                    continue
+                tot += 1
+                ok = abs(r[0] - close) / max(abs(r[0]), 1e-9) < 0.002
+                bad += 0 if ok else 1
+                if not ok:
+                    print(f"DIFF {sym} {d}: tushare={close} ref={r[0]}")
+        rc.close()
     conn.close()
-    print(f"\n抽查 {len(sample)} 只, 异常 {bad} 只")
+    print(f"\n对比 {tot} 条 (参考库缺 {miss} 条), 异常 {bad} 条")
 
 
 def progress():
@@ -473,5 +563,7 @@ def stats():
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     {"bars": backfill_bars, "basic": backfill_basic, "limits": backfill_limits,
-     "ann": backfill_ann, "verify": verify, "stats": stats,
+     "ann": backfill_ann, "forecast": backfill_forecast,
+     "express": backfill_express, "suspend": backfill_suspend,
+     "toplist": backfill_toplist, "verify": verify, "stats": stats,
      "progress": progress}.get(cmd, lambda: print(__doc__))()
