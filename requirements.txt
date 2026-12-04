@@ -16,3 +16,4 @@ protobuf>=5.26.1,<8
 tushare>=1.4.0
 python-dotenv>=1.0.0
 baostock>=0.8.9
+lightgbm>=4.0.0
