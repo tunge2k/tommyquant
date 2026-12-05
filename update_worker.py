@@ -244,9 +244,13 @@ def after_close(fundamentals: bool = False):
 
 
 def _covered_today(r) -> bool:
-    """盘后补全结果是否覆盖到当日 (trade_date=今天); 用于决定是否撤销「今日已补」占位"""
+    """盘后补全结果是否覆盖到「最近交易日」(trade_date=last_trading_day)
+
+    用于决定是否撤销「今日已补」占位; 周末/节假日重启时 last_trading_day 是上一交易日,
+    不能直接和自然日比较。
+    """
     try:
-        return bool(r) and str(r.get("trade_date")) == datetime.now().strftime("%Y-%m-%d")
+        return bool(r) and str(r.get("trade_date")) == data_manager.last_trading_day()
     except Exception:
         return False
 
