@@ -44,6 +44,11 @@ TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
 MIN_HOLD = int(os.environ.get("ZT_ML_MINHOLD", "3"))     # 排名轮换最短持有（交易日）
 RANK_BUFFER = int(os.environ.get("ZT_ML_BUFFER", "2"))   # 排名缓冲（新标的需高出几名）
 MONO = os.environ.get("ZT_ML_MONO", "0") == "1"          # 位置因子是否加单调约束
+TOP_N = int(os.environ.get("ZT_ML_TOPN", "5"))           # 组合持仓数
+GATE = float(os.environ.get("ZT_ML_GATE", "0.90"))       # 市场宽度门槛, <=0 表示关闭
+PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
+VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
+TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
 
 _SFX = f"_{TAG}" if TAG else ""
 DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset{_SFX}.parquet"
@@ -53,6 +58,7 @@ ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll{_SFX}.json"   # 滚动重训独立落盘, �
 CV_RESULT = f"{OUT_DIR}/ml_cv_result{_SFX}.json"   # 训练集内部 Purged 滚动 K 折, 独立落盘
 STATUS = f"{OUT_DIR}/ml_tb_status.json"            # 进度文件共用, 界面实时观察
 EQUITY = f"{OUT_DIR}/ml_tb_equity{_SFX}.csv"
+TRADES = f"{OUT_DIR}/ml_tb_trades{_SFX}.csv"       # 回测逐笔交易明细（含价格/股数/盈亏/原因）
 MODEL = f"{OUT_DIR}/ml_tb_model{_SFX}.txt"
 META = f"{OUT_DIR}/ml_tb_meta{_SFX}.json"
 
@@ -61,10 +67,8 @@ FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式�
 TRAIN_RATIO = 0.75            # 75% 时间训练 / 25% 回测（用户口径）
 CV_FOLDS = 5                  # 训练集内部 Purged 滚动 K 折的折数
 CV_PURGE = 12                 # 每折验证集前留 12 个交易日 purge, 防标签重叠泄漏
-TOP_N = 5                     # 组合持仓数
 COST = 0.002                  # 单边成本（佣金+印花+滑点）
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
-GATE = 0.90                   # 市场宽度门槛: env_up_ratio 低于该值则暂停开新仓
 
 # 与引擎对齐的可得特征（训练/推理同口径）
 # 预筛(§6.6): 已剔除 is_star（is_main==1 后恒 0）与 log_close（与 ma*_dev 共线）。
@@ -381,6 +385,11 @@ def build():
         out[col] = out[col].astype("float32")
     out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
     out.to_parquet(DATA_PARQ, index=False)
+    with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
+        json.dump(dict(tag=TAG, window=WINDOW, label=LABEL_MODE,
+                       up=UP_PCT, dn=DN_PCT, rows=int(len(out)),
+                       start=str(out["date"].min()), end=str(out["date"].max())),
+                  f, ensure_ascii=False, indent=1)
 
     print(f"ml_tb_dataset.parquet: {len(out)} 行 x {out.shape[1]} 列", flush=True)
     print(f"  日期 {out['date'].min()} ~ {out['date'].max()}, "
@@ -534,20 +543,29 @@ def train():
 
 
 def holdout():
-    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 12 个交易日 purge"""
+    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 12 个交易日 purge
+
+    ZT_ML_PHASE=val 时只用训练段内部：前 (75%-VAL_RATIO) 训练、val 段验证，
+    完全不碰最后 25% 留出段（供自动循环调参）；默认 holdout 才是终判。
+    """
     import lightgbm as lgb
     _status(running=True, stage="holdout", progress=5, message="加载数据集")
     df = pd.read_parquet(DATA_PARQ)
     dates = np.sort(df["date"].unique())
-    i_cut = int(len(dates) * TRAIN_RATIO)
-    cut, purge = dates[i_cut], dates[max(0, i_cut - 12)]
+    i_out = int(len(dates) * TRAIN_RATIO)
+    if PHASE == "val":
+        i_te0 = int(len(dates) * max(TRAIN_RATIO - VAL_RATIO, 0.1))
+        cut, purge = dates[i_te0], dates[max(0, i_te0 - 12)]
+        te = df[(df["date"] >= cut) & (df["date"] < dates[i_out])].copy()
+    else:
+        cut, purge = dates[i_out], dates[max(0, i_out - 12)]
+        te = df[df["date"] >= cut].copy()
     tr = df[df["date"] <= purge].copy()
-    te = df[df["date"] >= cut].copy()
     tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
-    print(f"训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut})", flush=True)
+    print(f"[{PHASE}] 训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut})", flush=True)
     _status(stage="holdout", progress=15,
-            message=f"训练 {len(tr)} 行 / 回测 {len(te)} 行",
-            split=dict(train_end=purge, test_start=cut,
+            message=f"[{PHASE}] 训练 {len(tr)} 行 / 回测 {len(te)} 行",
+            split=dict(train_end=purge, test_start=cut, phase=PHASE,
                        train_rows=int(len(tr)), test_rows=int(len(te))))
 
     vd = np.sort(tr["date"].unique())
@@ -587,7 +605,8 @@ def holdout():
                        up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS), f,
                   ensure_ascii=False, indent=1)
 
-    res = dict(mode="holdout_75_25", cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+    res = dict(mode="holdout_75_25", phase=PHASE, cost=COST, top_n=TOP_N,
+               min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,
                dataset=dict(rows=int(len(df)), start=str(df["date"].min()),
@@ -685,6 +704,22 @@ def _sim_once(gate: bool, cost: float):
     pos, cash, trades = {}, 1e6, []
     equity_dates, equity = [], []
     bought_notional = 0.0
+
+    def _close(sym, p, d, px, hold, reason):
+        """按给定价格成交并记录逐笔明细（价格/股数/盈亏/离场原因）, 返回卖出回款"""
+        buy_px = p["entry_px"] * (1 + cost)
+        sell_px = px * (1 - cost)
+        trades.append(dict(
+            sym=sym, entry=p["entry_date"], exit=d,
+            entry_px=round(float(p["entry_px"]), 3), exit_px=round(float(px), 3),
+            shares=int(round(float(p["shares"]))),
+            notional=round(float(p["shares"] * p["entry_px"]), 2),
+            pnl=round(float(p["shares"] * (sell_px - buy_px)), 2),
+            ret=round(float(sell_px / buy_px - 1), 6),
+            hold=int(hold), reason=reason,
+            score=round(float(p.get("score", 0.0)), 6)))
+        return float(p["shares"] * sell_px)
+
     for d in dates:
         allow_new = True
         if gate:
@@ -706,18 +741,17 @@ def _sim_once(gate: bool, cost: float):
                 bought_notional += shares * ep
                 hold = max(1, int(np.busday_count(str(d)[:10], str(xd)[:10]))) if d < xd else 1
                 pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
-                                exit_date=xd, exit_px=xp, hold=hold)
+                                exit_date=xd, exit_px=xp, hold=hold, score=float(sc))
         # 2) 障碍/到期离场（预计算离场价）
         for sym in [s for s, p in pos.items() if p["exit_date"] == d]:
             p = pos.pop(sym)
             xpx = p["exit_px"]
             if not np.isfinite(xpx):
                 xpx = p["entry_px"] * (1 - DN_PCT)
-            sell_px = xpx * (1 - cost)
-            cash += p["shares"] * sell_px
-            net = sell_px / (p["entry_px"] * (1 + cost)) - 1
-            trades.append(dict(sym=sym, entry=p["entry_date"], exit=d,
-                               hold=p["hold"], ret=float(net)))
+            r = xpx / p["entry_px"] - 1
+            why = ("止盈" if r >= UP_PCT - 0.001
+                   else ("止损" if r <= -DN_PCT + 0.001 else "到期"))
+            cash += _close(sym, p, d, xpx, p["hold"], why)
         # 3) 排名轮换: 持有≥MIN_HOLD 且排名跌出 TOP_N+RANK_BUFFER → 收盘卖出
         if allow_new:
             row = close_wide.loc[d] if d in close_wide.index else None
@@ -731,11 +765,7 @@ def _sim_once(gate: bool, cost: float):
                     px = row[sym] if (row is not None and sym in row.index) else np.nan
                     if not np.isfinite(px):
                         px = p["entry_px"]
-                    sell_px = px * (1 - cost)
-                    cash += p["shares"] * sell_px
-                    net = sell_px / (p["entry_px"] * (1 + cost)) - 1
-                    trades.append(dict(sym=sym, entry=p["entry_date"], exit=d,
-                                       hold=hd, ret=float(net)))
+                    cash += _close(sym, p, d, px, hd, "排名换出")
                     pos.pop(sym)
         # 4) 收盘估值
         row = close_wide.loc[d] if d in close_wide.index else None
@@ -756,16 +786,13 @@ def _sim_once(gate: bool, cost: float):
             xpx = p["exit_px"]
             if not np.isfinite(xpx):
                 xpx = p["entry_px"] * (1 - DN_PCT)
-            cash += p["shares"] * xpx * (1 - cost)
-            trades.append(dict(sym=sym, entry=p["entry_date"], exit=p["exit_date"],
-                               hold=p["hold"],
-                               ret=float(xpx * (1 - cost) /
-                                         (p["entry_px"] * (1 + cost)) - 1)))
+            cash += _close(sym, p, p["exit_date"], xpx, p["hold"], "收尾平仓")
             pos.pop(sym)
         equity[-1] = cash
 
     eq = np.asarray(equity, dtype="float64")
     rets = pd.Series(eq).pct_change().dropna()
+    daily_mean = float(rets.mean()) if len(rets) else float("nan")
     n_days = len(eq)
     total = eq[-1] / eq[0] - 1
     ann = (1 + total) ** (252 / max(n_days, 1)) - 1
@@ -796,6 +823,8 @@ def _sim_once(gate: bool, cost: float):
         annual_return=round(float(ann), 4),
         max_drawdown=round(_max_dd(eq), 4),
         sharpe=round(sharpe, 3),
+        daily_mean_ret=round(daily_mean, 6) if np.isfinite(daily_mean) else None,
+        target_daily=TARGET_DAILY,
         days=int(n_days),
         trades=int(len(tr)),
         turnover_annual=round(float(turnover), 2),
@@ -811,13 +840,13 @@ def _sim_once(gate: bool, cost: float):
         gate=(GATE if gate else None),
         per_year=per_year,
     )
-    return out, eq, equity_dates
+    return out, eq, equity_dates, tr
 
 
 def sim(gate: bool = True):
     _status(running=True, stage="sim", progress=5, message="加载样本外打分")
-    net, eq, equity_dates = _sim_once(gate, COST)
-    gross, _, _ = _sim_once(gate, 0.0)
+    net, eq, equity_dates, tr = _sim_once(gate, COST)
+    gross, _, _, _ = _sim_once(gate, 0.0)
     out = dict(net)
     out["gross_annual_return"] = gross["annual_return"]
     out["gross_total_return"] = gross["total_return"]
@@ -825,6 +854,7 @@ def sim(gate: bool = True):
     out["gross_win_rate"] = gross["win_rate"]
     out["gross_payoff"] = gross["payoff"]
     out["gross_trades"] = gross["trades"]
+    out["gross_daily_mean_ret"] = gross["daily_mean_ret"]
     out["window"] = WINDOW
     out["label"] = LABEL_MODE
     out["up"] = UP_PCT
@@ -846,6 +876,11 @@ def sim(gate: bool = True):
     pd.DataFrame({"date": equity_dates, "equity": eq.astype("float64")}).to_csv(
         eq_path, index=False)
     out["equity_file"] = os.path.basename(eq_path)
+    tr_path = TRADES.replace(".csv", "_gated.csv" if gate else ".csv")
+    if len(tr):
+        tr.sort_values(["entry", "exit", "sym"]).to_csv(
+            tr_path, index=False, encoding="utf-8-sig")
+    out["trades_file"] = os.path.basename(tr_path)
     with open(RESULT, encoding="utf-8") as f:
         res = json.load(f)
     res["sim_gated" if gate else "sim"] = out

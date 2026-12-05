@@ -37,18 +37,22 @@ def _load(name):
         return None
 
 
-def _latest_result_name() -> str:
-    """取最近一次训练结果文件 (按 mtime), 兼容带 tag 后缀的实验结果"""
-    best, best_t = "ml_tb_result.json", -1.0
+def _latest_file(prefix: str, suffix: str) -> str:
+    """按 mtime 取研究目录下最新的匹配文件, 兼容带 tag 后缀的实验结果"""
+    best, best_t = "", -1.0
     try:
         for n in os.listdir(_research_dir()):
-            if n.startswith("ml_tb_result") and n.endswith(".json"):
+            if n.startswith(prefix) and n.endswith(suffix):
                 t = os.path.getmtime(os.path.join(_research_dir(), n))
                 if t > best_t:
                     best, best_t = n, t
     except OSError:
         pass
     return best
+
+
+def _latest_result_name() -> str:
+    return _latest_file("ml_tb_result", ".json") or "ml_tb_result.json"
 
 
 def _pct(v, nd=2):
@@ -84,6 +88,22 @@ def render(lang: str = "zh"):
         st.info(text)
     st.progress(min(max(progress, 0), 100) / 100, text=f"{progress}%")
 
+    auto = _load("ml_tb_auto.json") or {}
+    if auto:
+        tgt = float(auto.get("target_daily", 0.01) or 0.01)
+        bst = auto.get("best") or {}
+        fin = auto.get("final") or {}
+        badge = {"passed": "✅", "failed": "❌"}.get(auto.get("status"), "⏳")
+        st.caption(T(
+            f"{badge} 自动循环 {auto.get('status', '-')} · 轮次 {auto.get('round', '-')} · "
+            f"目标 {tgt * 100:.2f}%/日 · val 最优 {_pct(bst.get('daily_mean_ret'), 3)}/日 · "
+            f"终判 {_pct(fin.get('daily_mean_ret'), 3)}/日",
+            f"{badge} Auto loop {auto.get('status', '-')} · round {auto.get('round', '-')} · "
+            f"target {tgt * 100:.2f}%/day · best {_pct(bst.get('daily_mean_ret'), 3)}/day · "
+            f"final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
+        if auto.get("message"):
+            st.caption(auto["message"])
+
     res_name = _latest_result_name()
     res = _load(res_name) or {}
     sim = res.get("sim_gated") or res.get("sim") or {}
@@ -115,9 +135,20 @@ def render(lang: str = "zh"):
     c2[2].metric(T("交易笔数", "Trades"), f"{sim.get('trades', '-')}")
     c2[3].metric(T("平均持有(日)", "Avg hold"), f"{sim.get('avg_hold', '-')}")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    c3 = st.columns(4)
+    c3[0].metric(T("日均收益(扣费)", "Daily mean (net)"), _pct(sim.get("daily_mean_ret"), 3))
+    c3[1].metric(T("日均收益(零成本)", "Daily mean (gross)"),
+                 _pct(sim.get("gross_daily_mean_ret"), 3))
+    tgt = float(sim.get("target_daily", 0.01) or 0.01)
+    c3[2].metric(T("目标日均", "Target daily"), f"{tgt * 100:.2f}%")
+    dly = sim.get("daily_mean_ret")
+    c3[3].metric(T("距目标", "Gap to target"),
+                 _pct((dly - tgt) if dly is not None else None, 3))
+
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         T("净值曲线", "Equity"),
         T("分年表现", "By year"),
+        T("交易明细", "Trades"),
         T("因子与诊断", "Factors"),
         T("交叉验证", "CV"),
         T("运行说明", "How to run"),
@@ -158,6 +189,53 @@ def render(lang: str = "zh"):
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
     with tab3:
+        tname = sim.get("trades_file") or _latest_file("ml_tb_trades", ".csv")
+        trd = _load(tname) if tname else None
+        if trd is None or not len(trd):
+            st.info(T("尚未生成交易明细（先运行 sim）。", "Trades not generated yet."))
+            st.code("docker exec -it tommyquant python /app/zt_ml_tb.py sim", language="bash")
+        else:
+            st.caption(T(f"逐笔明细: {tname}", f"Trade log: {tname}"))
+            trd["entry"] = trd["entry"].astype(str)
+            trd["year"] = trd["entry"].str[:4]
+            f1, f2, f3 = st.columns(3)
+            years = sorted(trd["year"].unique().tolist())
+            sel_y = f1.multiselect(T("年份", "Year"), years, default=years)
+            reasons = (sorted(trd["reason"].dropna().unique().tolist())
+                       if "reason" in trd.columns else [])
+            sel_r = f2.multiselect(T("离场原因", "Exit reason"), reasons, default=reasons)
+            pnl_opt = f3.selectbox(T("盈亏筛选", "PnL filter"),
+                                   [T("全部", "All"), T("盈利", "Wins"),
+                                    T("亏损", "Losses")])
+            v = trd[trd["year"].isin(sel_y)]
+            if sel_r:
+                v = v[v["reason"].isin(sel_r)]
+            if pnl_opt == T("盈利", "Wins"):
+                v = v[v["pnl"] > 0]
+            elif pnl_opt == T("亏损", "Losses"):
+                v = v[v["pnl"] <= 0]
+            cc = st.columns(4)
+            cc[0].metric(T("笔数", "Trades"), len(v))
+            cc[1].metric(T("总盈亏(元)", "Total PnL"), f"{v['pnl'].sum():,.0f}" if len(v) else "-")
+            cc[2].metric(T("胜率", "Win rate"),
+                         _pct((v["ret"] > 0).mean(), 1) if len(v) else "-")
+            cc[3].metric(T("平均单笔", "Avg trade"),
+                         _pct(v["ret"].mean(), 3) if len(v) else "-")
+            cols = [c for c in ("sym", "entry", "entry_px", "exit", "exit_px",
+                                "shares", "notional", "pnl", "ret", "hold",
+                                "reason", "score") if c in v.columns]
+            st.dataframe(v[cols].sort_values(["entry", "exit"]),
+                         use_container_width=True, hide_index=True)
+            if "reason" in v.columns and len(v):
+                st.caption(T("按离场原因汇总", "Summary by exit reason"))
+                grp = v.groupby("reason").agg(
+                    笔数=("ret", "size"), 平均收益=("ret", "mean"),
+                    总盈亏=("pnl", "sum")).reset_index()
+                grp["平均收益"] = grp["平均收益"].map(lambda x: f"{x * 100:+.2f}%")
+                grp["总盈亏"] = grp["总盈亏"].map(lambda x: f"{x:,.0f}")
+                st.dataframe(grp, use_container_width=True, hide_index=True)
+
+    with tab4:
         overall = res.get("overall") or {}
         if overall:
             st.json(overall)
@@ -173,7 +251,7 @@ def render(lang: str = "zh"):
                          "Single-factor AUC for a limit-up within next 5 days"))
             st.dataframe(pd.DataFrame(ev), use_container_width=True, hide_index=True)
 
-    with tab4:
+    with tab5:
         cvres = _load("ml_cv_result.json") or {}
         folds = cvres.get("folds") or []
         summ = cvres.get("summary") or {}
@@ -202,7 +280,13 @@ def render(lang: str = "zh"):
                     for f in folds]
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    with tab5:
+    with tab6:
+        st.markdown(T("**自动研究循环（未达标就持续调参/重训, 达标才放行生产）**",
+                      "**Auto research loop (keep tuning until target, then production)**"))
+        st.code("docker exec -d tommyquant sh -c 'cd /app && python zt_ml_auto.py "
+                "> /app/data/zt_research/ml_auto_run.log 2>&1'", language="bash")
+        st.caption(T("只看实验计划: python zt_ml_auto.py --plan",
+                     "Plan only: python zt_ml_auto.py --plan"))
         st.markdown(T("**一键重跑（构建→75/25训练→组合模拟）**",
                       "**Full rerun (build → 75/25 train → sim)**"))
         st.code("docker exec -it tommyquant python /app/zt_ml_tb.py all", language="bash")

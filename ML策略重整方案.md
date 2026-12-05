@@ -487,3 +487,30 @@ env ZT_ML_TAG=w20_cont ZT_ML_WINDOW=20 ZT_ML_UP=0.10 ZT_ML_DN=0.06 python zt_ml_
 **当前 FEATURES 新增**：`vr5`、`vp_state`。后续若要做“低位+低换手”选品，应改为**负向使用 turn / pos**（低换手、低位加分），并优先验证 `ret_tb` 标签而非 `max_ret`。
 
 复现：`python zt_ml_tb.py build` → `python zt_ml_tb.py feat` → 输出 `ml_feature_ic.json`。
+
+---
+
+## 17. 自动研究循环与交易明细（2026-12-05）
+
+### 17.1 自动循环 `zt_ml_auto.py`
+
+用户口径：**扣费后平均每个交易日账户收益 ≥ 1% 才进入生产循环**（`ZT_ML_TARGET_DAILY`，默认 0.01）。
+
+| 步骤 | 做法 |
+|---|---|
+| 数据 | 按标签配置（up/dn/window）构建带 tag 的数据集，参数一致才复用（sidecar meta） |
+| 调参域 | 只用训练段内部的 val 段（默认 65%~75%，`ZT_ML_PHASE=val`），**完全不碰最后 25% 留出** |
+| 搜索 | 枚举 gate / top_n / min_hold / rank_buffer，每组子进程跑一次组合模拟 |
+| 保留规则 | 新配置「日均收益更高且回撤更低」才替换当前最优，否则记录后继续 |
+| 终判 | val 达标后用最优配置跑**一次** 75/25 终判（`ZT_ML_PHASE=holdout`），此后不再用留出段调参 |
+| 保护 | 最大实验轮数 `ZT_ML_AUTO_ROUNDS`（默认 30）；全部实验写 `ml_tb_auto.json` |
+
+> 诚实提示：1%/日 折合年化约 12 倍，远高于 ETF 基准，属于极难目标；循环可能跑满轮数后报“未达标”，此时仍需扩展标签/特征，而不是放宽口径。
+
+### 17.2 交易明细
+
+- `sim` 现在把逐笔交易写入 `ml_tb_trades{_tag}_gated.csv`：`sym / entry / entry_px / exit / exit_px / shares / notional / pnl / ret / hold / reason / score`。
+- `reason` 取值：止盈 / 止损 / 到期 / 排名换出 / 收尾平仓。
+- `ml_monitor.py` 新增「交易明细」tab：按年份、离场原因、盈亏筛选，并按原因汇总。
+- 绩效面板新增「日均收益（扣费）/（零成本）/ 目标 / 距目标」四项，直接对照 1%/日 目标。
+
