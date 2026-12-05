@@ -17,6 +17,7 @@
   python zt_ml_tb.py train    # walk-forward 训练 + 样本外打分 → ml_tb_oos.parquet/json
   python zt_ml_tb.py sim      # 组合模拟（读 OOS 打分）→ 追加到 json
   python zt_ml_tb.py cv       # 训练集内部 Purged 滚动 K 折（调参/稳健性）
+  python zt_ml_tb.py feat     # 单因子诊断: 横截面 Rank IC + 十分位分层
   python zt_ml_tb.py all
 """
 from __future__ import annotations
@@ -83,8 +84,11 @@ FEATURES = [
     "amount_ratio5", "log_amount20", "turn_cv20",
     "big_up20", "limit_fail20", "down_vol20", "ret_skew20",
     "ma5_ma20_spread", "new_high20_dist",
-    # ---- 低位启动特征（§6.5: 低位 / 缩量 / 均线粘合 / 首次放量 / 底部抬高）----
-    "pos120", "ma_spread", "higher_low20", "first_surge",
+    # ---- 低位启动特征（§6.5: 低位 / 缩量 / 均线粘合 / 底部抬高）----
+    "pos120", "ma_spread", "higher_low20",
+    # ---- 量比 × 换手 × 位置（用户经验规则; 经单因子IC筛选后仅留 vr5/vp_state）----
+    # 已剔除: first_surge(与 vr5 代数等价)、turn_accel(IC≈0)、low_pos(与 pos120 共线)
+    "vr5", "vp_state",
 ]
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
@@ -271,7 +275,20 @@ def build():
     low20_prev = g["low"].transform(
         lambda s: s.shift(20).rolling(20, min_periods=5).min())
     df["higher_low20"] = low20 / low20_prev.replace(0, np.nan) - 1
-    df["first_surge"] = df["volume_ratio"] / df["vol_ma5_ratio"].replace(0, np.nan)
+
+    # ---- 量比 × 换手率 × 位置（把用户经验规则可计算化）----
+    df["vr5"] = df["volume"] / vma5.replace(0, np.nan)            # 量比代理(日频)
+    df["low_pos"] = 1.0 - df["pos120"]                            # 越大=位置越低(仅用于 vp_state)
+    _turn = df["turn"].to_numpy(dtype="float64")
+    _vr = df["vr5"].to_numpy(dtype="float64")
+    _lp = df["low_pos"].to_numpy(dtype="float64")
+    vp = np.zeros(len(df), dtype="float32")
+    vp[(_turn > 5) & (_vr >= 2) & (_vr < 3)] = 1.0                    # 规则1 启动
+    vp[(_turn >= 5) & (_turn <= 10) & (_vr >= 3) & (_vr <= 5)] = 2.0  # 规则2 蓄势
+    vp[(_turn > 10) & (_vr > 5) & (_lp >= 0.5)] = 2.0                 # 规则3a 低位吸筹
+    vp[(_turn > 10) & (_vr > 5) & (_lp < 0.5)] = -2.0                 # 规则3b 高位出货
+    vp[(_turn > 5) & (_vr < 2)] = -2.0                               # 规则4 陷阱
+    df["vp_state"] = vp
 
     print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
     g = df.groupby("symbol", sort=False)
@@ -988,6 +1005,58 @@ def cv(k: int = CV_FOLDS):
             message=f"交叉验证完成: {len(folds)} 折", cv_summary=summary, cv_folds=folds)
 
 
+FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",
+              "volume_ratio", "turn_ratio", "pos120", "pos60",
+              "first_surge", "amount_ratio5"]
+
+
+def feat():
+    """单因子诊断: 每日横截面 Rank IC(对 ret_tb / max_ret) + 十分位分层收益。"""
+    t0 = time.time()
+    df = pd.read_parquet(DATA_PARQ)
+    print(f"载入 {len(df)} 行 / {df['date'].min()} ~ {df['date'].max()}", flush=True)
+    if "vp_state" in df.columns:
+        vc = df["vp_state"].value_counts().sort_index()
+        print("vp_state 分布:", {str(k): int(v) for k, v in vc.items()}, flush=True)
+    out = {}
+    for f in FEAT_CHECK:
+        if f not in df.columns:
+            continue
+        d = df[["date", f, "ret_tb", "max_ret"]].dropna()
+        if len(d) < 1000:
+            continue
+        grp = d.groupby("date", sort=False)
+        fr = grp[f].rank()
+        tr = grp["ret_tb"].rank()
+        tm = grp["max_ret"].rank()
+        ic_r = fr.groupby(d["date"]).corr(tr)
+        ic_m = fr.groupby(d["date"]).corr(tm)
+        pct = grp[f].rank(pct=True).to_numpy()
+        dec = np.clip((pct * 10).astype(int), 0, 9)
+        dec_ret = {int(k): float(v) for k, v in d.groupby(dec)["ret_tb"].mean().items()}
+        di = np.array(sorted(dec_ret))
+        dv = np.array([dec_ret[i] for i in di])
+        mono = (float(pd.Series(di).corr(pd.Series(dv), method="spearman"))
+                if len(di) > 2 else float("nan"))
+        out[f] = dict(
+            ic_ret=round(float(ic_r.mean()), 4),
+            icret_ir=(round(float(ic_r.mean() / ic_r.std()), 3)
+                      if ic_r.std() > 0 else None),
+            ic_ret_pos=round(float((ic_r > 0).mean()), 3),
+            ic_max=round(float(ic_m.mean()), 4),
+            decile_ret={str(k): round(v, 4) for k, v in dec_ret.items()},
+            decile_mono=round(mono, 3) if np.isfinite(mono) else None,
+        )
+        print(f"  {f:<14} IC(ret) {out[f]['ic_ret']:+.4f}  ICIR {out[f]['icret_ir']}  "
+              f"正占比 {out[f]['ic_ret_pos']:.0%}  IC(max) {out[f]['ic_max']:+.4f}  "
+              f"分层单调 {out[f]['decile_mono']}", flush=True)
+    path = f"{OUT_DIR}/ml_feature_ic{_SFX}.json"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(dict(rows=int(len(df)), tag=TAG, factors=out), fh,
+                  ensure_ascii=False, indent=1)
+    print(f"结果写入 {path}, 用时 {time.time()-t0:.0f}s", flush=True)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     if cmd == "build":
@@ -1000,6 +1069,8 @@ if __name__ == "__main__":
         roll()
     elif cmd == "cv":
         cv()
+    elif cmd == "feat":
+        feat()
     elif cmd == "sim":
         sim(True)
         sim(False)
