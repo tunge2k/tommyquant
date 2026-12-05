@@ -6,6 +6,7 @@
 """
 import json
 import os
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
@@ -34,6 +35,20 @@ def _load(name):
         return pd.read_csv(path)
     except Exception:
         return None
+
+
+def _latest_result_name() -> str:
+    """取最近一次训练结果文件 (按 mtime), 兼容带 tag 后缀的实验结果"""
+    best, best_t = "ml_tb_result.json", -1.0
+    try:
+        for n in os.listdir(_research_dir()):
+            if n.startswith("ml_tb_result") and n.endswith(".json"):
+                t = os.path.getmtime(os.path.join(_research_dir(), n))
+                if t > best_t:
+                    best, best_t = n, t
+    except OSError:
+        pass
+    return best
 
 
 def _pct(v, nd=2):
@@ -69,9 +84,14 @@ def render(lang: str = "zh"):
         st.info(text)
     st.progress(min(max(progress, 0), 100) / 100, text=f"{progress}%")
 
-    res = _load("ml_tb_result.json") or {}
+    res_name = _latest_result_name()
+    res = _load(res_name) or {}
     sim = res.get("sim_gated") or res.get("sim") or {}
     split = res.get("split", {})
+    if res:
+        _mt = datetime.fromtimestamp(
+            os.path.getmtime(os.path.join(_research_dir(), res_name))).strftime("%m-%d %H:%M")
+        st.caption(T(f"结果文件: {res_name} · {_mt}", f"Result file: {res_name} · {_mt}"))
     if split:
         st.caption(T(f"训练截止 {split.get('train_end')} / 回测起点 {split.get('test_start')}",
                      f"train end {split.get('train_end')} / OOS start {split.get('test_start')}"))
