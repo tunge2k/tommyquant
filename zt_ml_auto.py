@@ -74,6 +74,23 @@ def _dataset_ok(label: dict) -> bool:
         return False
 
 
+def _untagged_dataset(label: dict) -> str:
+    """无 tag 数据集若与标签参数一致（由 status.mode 记录）则直接复用, 省一次重建"""
+    data = os.path.join(OUT_DIR, "ml_tb_dataset.parquet")
+    if not os.path.exists(data):
+        return ""
+    try:
+        with open(os.path.join(OUT_DIR, "ml_tb_status.json"), encoding="utf-8") as f:
+            mode = json.load(f).get("mode") or {}
+        ok = (int(mode.get("window", -1)) == label["window"]
+              and abs(float(mode.get("up", -1)) - label["up"]) < 1e-9
+              and abs(float(mode.get("dn", -1)) - label["dn"]) < 1e-9
+              and mode.get("label") == os.environ.get("ZT_ML_LABEL", "cont"))
+        return data if ok else ""
+    except Exception:
+        return ""
+
+
 def _env_for(label: dict, **extra) -> dict:
     env = dict(
         ZT_ML_TAG=_tag(label),
@@ -156,13 +173,18 @@ def main(plan_only: bool = False, rebuild: bool = False):
         tag = _tag(lb)
         label_env = _env_for(lb, ZT_ML_PHASE="val", ZT_ML_VAL_RATIO=VAL_RATIO)
 
-        if rebuild or not _dataset_ok(lb):
+        tagged_ok = _dataset_ok(lb)
+        reuse = "" if (rebuild or tagged_ok) else _untagged_dataset(lb)
+        if rebuild or not (tagged_ok or reuse):
             print(f"[build] {tag}", flush=True)
             log["status"] = f"build {tag}"
             _save(log)
             if _run(["build"], label_env) != 0:
                 print(f"构建失败: {tag}", flush=True)
                 continue
+        elif reuse:
+            label_env["ZT_ML_DATA"] = reuse
+            print(f"[reuse] {tag} ← ml_tb_dataset.parquet", flush=True)
 
         print(f"[val] {tag} 训练/验证", flush=True)
         log["status"] = f"val train {tag}"
@@ -192,7 +214,8 @@ def main(plan_only: bool = False, rebuild: bool = False):
             m = _pick(_read(tag))
             daily = m.get("daily_mean_ret")
             dd = m.get("max_drawdown")
-            row = dict(round=rounds, label=tag, **cfg, daily_mean_ret=daily,
+            row = dict(round=rounds, label=tag, data=reuse, **cfg,
+                       daily_mean_ret=daily,
                        max_drawdown=dd,
                        annual_return=m.get("annual_return"),
                        win_rate=m.get("win_rate"), trades=m.get("trades"),
@@ -231,6 +254,8 @@ def main(plan_only: bool = False, rebuild: bool = False):
     log["status"] = "final judge"
     _save(log)
     final_env = _env_for(lb, ZT_ML_PHASE="holdout")
+    if best.get("data"):
+        final_env["ZT_ML_DATA"] = best["data"]
     if _run(["holdout"], final_env) != 0:
         log["status"] = "failed"
         log["message"] = "终判训练失败"

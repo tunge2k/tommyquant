@@ -51,7 +51,8 @@ VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
 
 _SFX = f"_{TAG}" if TAG else ""
-DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset{_SFX}.parquet"
+DATA_PARQ = (os.environ.get("ZT_ML_DATA")
+             or f"{OUT_DIR}/ml_tb_dataset{_SFX}.parquet")   # 可指定外部数据集复用
 OOS_PARQ = f"{OUT_DIR}/ml_tb_oos{_SFX}.parquet"
 RESULT = f"{OUT_DIR}/ml_tb_result{_SFX}.json"
 ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll{_SFX}.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
