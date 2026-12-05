@@ -32,13 +32,28 @@ import pandas as pd
 
 DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
 OUT_DIR = os.path.dirname(DB)
-DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset.parquet"
-OOS_PARQ = f"{OUT_DIR}/ml_tb_oos.parquet"
-RESULT = f"{OUT_DIR}/ml_tb_result.json"
-ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
-CV_RESULT = f"{OUT_DIR}/ml_cv_result.json"   # 训练集内部 Purged 滚动 K 折, 独立落盘
-STATUS = f"{OUT_DIR}/ml_tb_status.json"
-EQUITY = f"{OUT_DIR}/ml_tb_equity.csv"
+
+# ---- 实验参数（环境变量可覆盖, 用于标签/窗口/执行的对照实验）----
+TAG = os.environ.get("ZT_ML_TAG", "")                    # 输出后缀, 如 w10_cont
+WINDOW = int(os.environ.get("ZT_ML_WINDOW", "5"))        # 预测/持有窗口（交易日）
+LABEL_MODE = os.environ.get("ZT_ML_LABEL", "cont")       # cont=连续max_ret; triple=三重障碍
+UP_PCT = float(os.environ.get("ZT_ML_UP", "0.10"))       # 止盈阈值
+DN_PCT = float(os.environ.get("ZT_ML_DN", "0.06"))       # 止损阈值
+TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
+MIN_HOLD = int(os.environ.get("ZT_ML_MINHOLD", "3"))     # 排名轮换最短持有（交易日）
+RANK_BUFFER = int(os.environ.get("ZT_ML_BUFFER", "2"))   # 排名缓冲（新标的需高出几名）
+MONO = os.environ.get("ZT_ML_MONO", "0") == "1"          # 位置因子是否加单调约束
+
+_SFX = f"_{TAG}" if TAG else ""
+DATA_PARQ = f"{OUT_DIR}/ml_tb_dataset{_SFX}.parquet"
+OOS_PARQ = f"{OUT_DIR}/ml_tb_oos{_SFX}.parquet"
+RESULT = f"{OUT_DIR}/ml_tb_result{_SFX}.json"
+ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll{_SFX}.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
+CV_RESULT = f"{OUT_DIR}/ml_cv_result{_SFX}.json"   # 训练集内部 Purged 滚动 K 折, 独立落盘
+STATUS = f"{OUT_DIR}/ml_tb_status.json"            # 进度文件共用, 界面实时观察
+EQUITY = f"{OUT_DIR}/ml_tb_equity{_SFX}.csv"
+MODEL = f"{OUT_DIR}/ml_tb_model{_SFX}.txt"
+META = f"{OUT_DIR}/ml_tb_meta{_SFX}.json"
 
 START_DATE = "2005-01-01"     # 数据起点（早期市场结构差异过大）
 FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式）
@@ -51,6 +66,7 @@ MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 GATE = 0.90                   # 市场宽度门槛: env_up_ratio 低于该值则暂停开新仓
 
 # 与引擎对齐的可得特征（训练/推理同口径）
+# 预筛(§6.6): 已剔除 is_star（is_main==1 后恒 0）与 log_close（与 ma*_dev 共线）。
 FEATURES = [
     "pct", "pct_lag", "ret_5", "ret_10", "ret_20", "ret_60", "ret_120", "ret_250",
     "amp", "amp5", "amp20", "amp_ratio",
@@ -61,12 +77,20 @@ FEATURES = [
     "volume_ratio", "vol_ma5_ratio",
     "high60_dist", "low60_dist", "pos60", "range20",
     "up_days20", "limit20", "limit60",
-    "log_close", "log_cap", "is_star",
+    "log_cap",
     # ---- 量价行为/形态因子（2026-12 新增, 参考 Alpha101 子集与公开研报方向）----
     "close_pos", "upper_shadow", "lower_shadow", "gap", "vwap_dev",
     "amount_ratio5", "log_amount20", "turn_cv20",
     "big_up20", "limit_fail20", "down_vol20", "ret_skew20",
     "ma5_ma20_spread", "new_high20_dist",
+    # ---- 低位启动特征（§6.5: 低位 / 缩量 / 均线粘合 / 首次放量 / 底部抬高）----
+    "pos120", "ma_spread", "higher_low20", "first_surge",
+]
+
+# 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
+MONO_DOWN = [
+    "pos60", "pos120", "high60_dist", "low60_dist", "new_high20_dist",
+    "ma60_dev", "ma120_dev", "ret_60", "ret_120", "ret_250",
 ]
 
 
@@ -206,9 +230,7 @@ def build():
     df["limit60"] = g["limit_up"].transform(
         lambda s: s.rolling(60, min_periods=10).sum())
 
-    df["log_close"] = np.log(close.clip(lower=0.01)).astype("float32")
     df["log_cap"] = np.log((df["circ_mv"] / 1e4).clip(lower=1.0)).astype("float32")
-    df["is_star"] = df["symbol"].str[2:5].isin(("688", "689")).astype("int8")
     df["is_main"] = _is_main(df["symbol"]).astype("int8")
     df["listed_n"] = g.cumcount()
 
@@ -239,56 +261,76 @@ def build():
     df["ma5_ma20_spread"] = df["_ma5"] / df["_ma20"].replace(0, np.nan) - 1
     df["new_high20_dist"] = close / rmax20.replace(0, np.nan) - 1
 
-    print("计算三重障碍标签...", flush=True)
+    # ---- 低位启动特征（§6.5）----
+    high120 = g["high"].transform(lambda s: s.rolling(120, min_periods=40).max())
+    low120 = g["low"].transform(lambda s: s.rolling(120, min_periods=40).min())
+    df["pos120"] = (close - low120) / (high120 - low120).replace(0, np.nan)
+    _ma = df[["_ma5", "_ma10", "_ma20", "_ma60"]]
+    df["ma_spread"] = _ma.std(axis=1) / df["_ma20"].replace(0, np.nan)
+    low20 = g["low"].transform(lambda s: s.rolling(20, min_periods=5).min())
+    low20_prev = g["low"].transform(
+        lambda s: s.shift(20).rolling(20, min_periods=5).min())
+    df["higher_low20"] = low20 / low20_prev.replace(0, np.nan) - 1
+    df["first_surge"] = df["volume_ratio"] / df["vol_ma5_ratio"].replace(0, np.nan)
+
+    print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
     g = df.groupby("symbol", sort=False)
+    W = WINDOW
     entry = g["open"].shift(-1)
-    up = entry * 1.05
-    dn = entry * 0.97
+    E = entry.to_numpy(dtype="float64")
+    up = entry * (1 + UP_PCT)
+    dn = entry * (1 - DN_PCT)
     n = len(df)
     UP = np.full(n, 9, dtype="int8")
     DN = np.full(n, 9, dtype="int8")
     OP = np.full(n, np.nan, dtype="float32")
-    CL5 = np.full(n, np.nan, dtype="float32")
     LIMF = np.zeros(n, dtype="int8")
     BAD = (np.abs(df["pct"].to_numpy(dtype="float64")) > 11.5)
-    for k in range(5, 0, -1):
+    hi_max = np.full(n, np.nan, dtype="float64")   # 连续标签: 窗口内最高价
+    for k in range(1, W + 1):
         hi = g["high"].shift(-k).to_numpy(dtype="float64")
         lo = g["low"].shift(-k).to_numpy(dtype="float64")
         op = g["open"].shift(-k).to_numpy(dtype="float64")
-        e = entry.to_numpy(dtype="float64")
-        up_hit = (hi >= up.to_numpy(dtype="float64")) & ~np.isnan(e)
-        dn_hit = (lo <= dn.to_numpy(dtype="float64")) & ~np.isnan(e)
+        up_hit = (hi >= up.to_numpy(dtype="float64")) & ~np.isnan(E)
+        dn_hit = (lo <= dn.to_numpy(dtype="float64")) & ~np.isnan(E)
         UP[up_hit] = k
         DN[dn_hit] = k
         OP[dn_hit] = op[dn_hit]
         LIMF |= g["limit_up"].shift(-k).fillna(0).to_numpy(dtype="int8")
         # 主板单日涨跌不可能超过 11.5%, 超出即为拆股/复权异常, 丢弃该样本
         BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
+        hi_max = np.where(np.isnan(hi_max), hi, np.maximum(hi_max, hi))
     df["bad_adj"] = BAD.astype("int8")
-    CL5 = g["close"].shift(-5).to_numpy(dtype="float32")
-    E = entry.to_numpy(dtype="float64")
+    CL = g["close"].shift(-W).to_numpy(dtype="float64")   # 窗口末收盘（到期价）
 
-    ret_tb = np.where(UP < DN, 0.05,
-              np.where((DN < UP) | ((UP == DN) & (UP < 9)), -0.03,
-                       CL5 / E - 1))
+    ret_tb = np.where(UP < DN, UP_PCT,
+              np.where((DN < UP) | ((UP == DN) & (UP < 9)), -DN_PCT,
+                       CL / E - 1))
     # 止损跳空低开: 按开盘价成交更保守
     dn_mask = ((DN < UP) | ((UP == DN) & (UP < 9)))
-    stop_px = np.minimum(OP, E * 0.97)
+    stop_px = np.minimum(OP, E * (1 - DN_PCT))
     ret_tb = np.where(dn_mask & ~np.isnan(stop_px), stop_px / E - 1, ret_tb)
+    max_ret = hi_max / E - 1
 
     df["entry_open"] = E
-    df["ret_tb"] = ret_tb
-    df["days_held"] = np.where(np.minimum(UP, DN) < 9, np.minimum(UP, DN), 5)
+    df["ret_tb"] = ret_tb            # 可交易结果（模拟出场用）
+    df["max_ret"] = max_ret          # 连续标签（训练排序用）
+    df["label_ret"] = max_ret if LABEL_MODE == "cont" else ret_tb
+    df["days_held"] = np.where(np.minimum(UP, DN) < 9, np.minimum(UP, DN), W)
     df["fut_limit"] = LIMF
-    df["exit_price"] = np.where(UP < DN, E * 1.05,
-                        np.where(dn_mask, stop_px, CL5))
+    exit_price = np.where(UP < DN, E * (1 + UP_PCT),
+                  np.where(dn_mask, stop_px, CL))
+    # 止损日开盘价缺失(停牌等): 用止损价保守成交, 与 ret_tb 口径保持一致
+    exit_price = np.where(dn_mask & np.isnan(stop_px), E * (1 - DN_PCT), exit_price)
+    df["exit_price"] = exit_price
     df["entry_date"] = g["date"].shift(-1)
-    df["exit_date"] = g["date"].shift(-5)
+    df["exit_date"] = g["date"].shift(-W)
     # 到期/障碍的实际离场日
-    for k in range(1, 6):
+    for k in range(1, W + 1):
         m = (np.minimum(UP, DN) == k)
         df.loc[m, "exit_date"] = g["date"].shift(-k)[m]
     df["t1_one_price"] = g["is_one_price"].shift(-1).fillna(0)
+    df["t1_gap"] = entry / df["close"] - 1   # T+1 开盘相对 T 日收盘涨幅（可执行性过滤）
 
     del g
     print("过滤训练/交易域...", flush=True)
@@ -303,19 +345,22 @@ def build():
         & (df["close"] >= 2.0)
         & (df["entry_open"] > 0)
         & (df["t1_one_price"] != 1)
+        & (df["t1_gap"] < 0.09)          # T+1 高开≥9% 买不进/追高, 剔除假正例
         & (df["bad_adj"] == 0)
         & np.isfinite(df["ret_tb"])
+        & np.isfinite(df["max_ret"])
         & df["ma60_dev"].notna()
         & df["ret_60"].notna()
     )
     keep = (["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
-             "days_held", "ret_tb", "fut_limit", "close", "amount_ma20",
-             "limit_up", "env_up_ma5", "env_up_ratio"] + FEATURES)
+             "days_held", "ret_tb", "max_ret", "label_ret", "fut_limit", "close",
+             "amount_ma20", "limit_up", "env_up_ma5", "env_up_ratio", "t1_gap"]
+            + FEATURES)
     out = df.loc[mask, keep].copy()
     for col in FEATURES:
         out[col] = out[col].astype("float32")
-    for col in ("entry_open", "exit_price", "ret_tb", "close", "amount_ma20",
-                "env_up_ma5", "env_up_ratio"):
+    for col in ("entry_open", "exit_price", "ret_tb", "max_ret", "label_ret", "close",
+                "amount_ma20", "env_up_ma5", "env_up_ratio", "t1_gap"):
         out[col] = out[col].astype("float32")
     out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
     out.to_parquet(DATA_PARQ, index=False)
@@ -324,22 +369,30 @@ def build():
     print(f"  日期 {out['date'].min()} ~ {out['date'].max()}, "
           f"标的 {out['symbol'].nunique()}", flush=True)
     print(f"  正收益 {float((out['ret_tb'] > 0).mean()):.2%}, "
-          f"止盈 {float((out['ret_tb'] >= 0.049).mean()):.2%}, "
-          f"止损 {float((out['ret_tb'] <= -0.029).mean()):.2%}", flush=True)
-    print(f"  未来5日出现涨停 {float(out['fut_limit'].mean()):.2%}", flush=True)
+          f"止盈 {float((out['ret_tb'] >= UP_PCT - 0.001).mean()):.2%}, "
+          f"止损 {float((out['ret_tb'] <= -DN_PCT + 0.001).mean()):.2%}", flush=True)
+    print(f"  连续标签 max_ret 均值 {float(out['max_ret'].mean()):+.2%}, "
+          f"≥10% 占比 {float((out['max_ret'] >= 0.10).mean()):.2%}", flush=True)
+    print(f"  未来{W}日出现涨停 {float(out['fut_limit'].mean()):.2%}", flush=True)
     print(f"完成, 用时 {time.time()-t0:.0f}s", flush=True)
     _status(running=False, stage="build_done", progress=100,
             message=f"数据集 {len(out)} 行 / {out['symbol'].nunique()} 标的",
+            mode=dict(tag=TAG, window=WINDOW, label=LABEL_MODE,
+                      up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS),
             dataset=dict(rows=int(len(out)), start=str(out["date"].min()),
                          end=str(out["date"].max()),
                          symbols=int(out["symbol"].nunique())))
 
 
 def _lgb_params():
-    return dict(objective="regression", metric="rmse", learning_rate=0.03,
-                num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
-                bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
-                max_bin=127, num_threads=8, verbose=-1)
+    p = dict(objective="regression", metric="rmse", learning_rate=0.03,
+             num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
+             bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
+             max_bin=127, num_threads=8, verbose=-1)
+    if MONO:
+        p["monotone_constraints"] = [-1 if f in MONO_DOWN else 0 for f in FEATURES]
+        p["monotone_constraints_method"] = "advanced"
+    return p
 
 
 def _year_metrics(te, p):
@@ -353,12 +406,12 @@ def _year_metrics(te, p):
             continue
         ics.append(g_["score"].rank().corr(g_["ret_tb"].rank()))
         univ.append(g_["ret_tb"].mean())
-        u_hit.append(float((g_["ret_tb"] >= 0.049).mean()))
+        u_hit.append(float((g_["ret_tb"] >= UP_PCT - 0.001).mean()))
         u_lim.append(float(g_["fut_limit"].mean()))
         if len(g_) >= 5:
             top = g_.nlargest(5, "score")
             t5.append(top["ret_tb"].mean())
-            t5_hit.append(float((top["ret_tb"] >= 0.049).mean()))
+            t5_hit.append(float((top["ret_tb"] >= UP_PCT - 0.001).mean()))
             t5_lim.append(float(top["fut_limit"].mean()))
         if len(g_) >= 10:
             t10.append(g_.nlargest(10, "score")["ret_tb"].mean())
@@ -403,8 +456,9 @@ def train():
     import lightgbm as lgb
     df = pd.read_parquet(DATA_PARQ)
     df["year"] = df["date"].str[:4].astype(int)
-    # 排序目标 = 当日超额障碍收益。截面常数（大盘情绪）被剔除, 模型专注选股而非择时。
-    df["target"] = df["ret_tb"] - df.groupby("date")["ret_tb"].transform("mean")
+    # 排序目标 = 当日截面超额收益（训练标签: 连续 max_ret 或三重障碍）。
+    # 截面常数（大盘情绪）被剔除, 模型专注选股而非择时。
+    df["target"] = df["label_ret"] - df.groupby("date")["label_ret"].transform("mean")
     print(f"数据集 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
 
     event = _event_study(df)
@@ -448,11 +502,13 @@ def train():
         print(f"  {x['name']:<18} {x['gain']:.3f}")
 
     res = dict(cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+               tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                dataset=dict(rows=int(len(df)),
                             start=str(df["date"].min()), end=str(df["date"].max()),
                             pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),
-                            hit_up=round(float((df["ret_tb"] >= 0.049).mean()), 4),
-                            hit_dn=round(float((df["ret_tb"] <= -0.029).mean()), 4),
+                            hit_up=round(float((df["ret_tb"] >= UP_PCT - 0.001).mean()), 4),
+                            hit_dn=round(float((df["ret_tb"] <= -DN_PCT + 0.001).mean()), 4),
+                            max_ret_mean=round(float(df["max_ret"].mean()), 4),
                             fut_limit=round(float(df["fut_limit"].mean()), 4)),
                event_study=event, importance=importance, years={str(k): v for k, v in years.items()})
     with open(RESULT, "w", encoding="utf-8") as f:
@@ -470,7 +526,7 @@ def holdout():
     cut, purge = dates[i_cut], dates[max(0, i_cut - 12)]
     tr = df[df["date"] <= purge].copy()
     te = df[df["date"] >= cut].copy()
-    tr["target"] = tr["ret_tb"] - tr.groupby("date")["ret_tb"].transform("mean")
+    tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
     print(f"训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut})", flush=True)
     _status(stage="holdout", progress=15,
             message=f"训练 {len(tr)} 行 / 回测 {len(te)} 行",
@@ -505,19 +561,24 @@ def holdout():
 
     pd.DataFrame({"date": te["date"].to_numpy(), "symbol": te["symbol"].to_numpy(),
                   "score": p.astype("float32")}).to_parquet(OOS_PARQ, index=False)
-    model.save_model(f"{OUT_DIR}/ml_tb_model.txt")
-    with open(f"{OUT_DIR}/ml_tb_meta.json", "w", encoding="utf-8") as f:
+    model.save_model(MODEL)
+    with open(META, "w", encoding="utf-8") as f:
         json.dump(dict(features=FEATURES, params=params,
                        best_iter=model.best_iteration, train_end=purge, test_start=cut,
-                       train_rows=int(len(tr)), cost=COST, top_n=TOP_N), f,
+                       train_rows=int(len(tr)), cost=COST, top_n=TOP_N,
+                       tag=TAG, window=WINDOW, label=LABEL_MODE,
+                       up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS), f,
                   ensure_ascii=False, indent=1)
 
     res = dict(mode="holdout_75_25", cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+               tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
+               target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,
                dataset=dict(rows=int(len(df)), start=str(df["date"].min()),
                             end=str(df["date"].max()),
                             pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),
-                            hit_up=round(float((df["ret_tb"] >= 0.049).mean()), 4),
-                            hit_dn=round(float((df["ret_tb"] <= -0.029).mean()), 4),
+                            hit_up=round(float((df["ret_tb"] >= UP_PCT - 0.001).mean()), 4),
+                            hit_dn=round(float((df["ret_tb"] <= -DN_PCT + 0.001).mean()), 4),
+                            max_ret_mean=round(float(df["max_ret"].mean()), 4),
                             fut_limit=round(float(df["fut_limit"].mean()), 4)),
                split=dict(train_end=str(purge), test_start=str(cut),
                           train_rows=int(len(tr)), test_rows=int(len(te))),
@@ -564,14 +625,25 @@ def _benchmark(d0: str, d1: str) -> pd.Series:
     return b.groupby("date")["p"].mean()
 
 
-def sim(gate: bool = True):
-    _status(running=True, stage="sim", progress=5, message="加载样本外打分")
+def _sim_once(gate: bool, cost: float):
+    """单次组合模拟（指定单边成本）。
+
+    执行口径:
+      - 目标仓位 TARGET_POS（75%）, 每个槽位 = 总权益 * TARGET_POS / TOP_N
+      - T 日收盘打分 → T+1 开盘买入（entry_open）
+      - 障碍/到期按预计算 exit_date/exit_price 离场
+      - 排名轮换: 持有 ≥ MIN_HOLD 且当日排名跌出 TOP_N + RANK_BUFFER → 收盘卖出
+    """
     df = pd.read_parquet(DATA_PARQ)
     oos = pd.read_parquet(OOS_PARQ)
     df = df.merge(oos, on=["date", "symbol"], how="inner")
-    df["year"] = df["date"].str[:4].astype(int)
+    if not len(df):
+        raise RuntimeError("样本外打分为空: 请先运行 holdout 生成 OOS")
     print(f"模拟样本 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
     env = df.groupby("date")["env_up_ratio"].first().to_dict()
+    # 当日横截面排名（分数越高排名越靠前）, 用于排名轮换
+    df["rank"] = df.groupby("date")["score"].rank(ascending=False, method="min")
+    rank_map = df.set_index(["date", "symbol"])["rank"].to_dict()
 
     dates = np.array(sorted(
         set(df["date"]) | set(df["entry_date"].dropna()) | set(df["exit_date"].dropna())))
@@ -579,10 +651,11 @@ def sim(gate: bool = True):
                                 aggfunc="last").sort_index()
     close_wide = close_wide.reindex(dates).ffill()
 
-    # 每日候选（按分数降序）
+    # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）
+    pool_n = TOP_N + RANK_BUFFER + 5
     cand = {}
     for d, g_ in df.groupby("date", sort=False):
-        top = g_.nlargest(TOP_N, "score")
+        top = g_.nlargest(pool_n, "score")
         cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
                            top["entry_date"], top["exit_date"], top["exit_price"]))
 
@@ -594,40 +667,60 @@ def sim(gate: bool = True):
 
     pos, cash, trades = {}, 1e6, []
     equity_dates, equity = [], []
+    bought_notional = 0.0
     for d in dates:
-        # 市场宽度不足时只管理存量、不铺新仓（低回撤约束）
         allow_new = True
         if gate:
             r = env.get(d, np.nan)
             allow_new = (not np.isfinite(r)) or (r >= GATE)
-        # 1) 进场（开盘价成交；当日先买后卖，属正常 T+0 障碍触发）
+        # 1) 进场（开盘价成交）
         if allow_new:
             for sc, sym, ep, xd, xp in sorted(pending.get(d, []), reverse=True):
                 if len(pos) >= TOP_N:
                     break
-                if sym in pos or ep <= 0:
+                if sym in pos or not np.isfinite(ep) or ep <= 0:
                     continue
-                slot = equity[-1] / TOP_N if equity else cash / TOP_N
+                slot = (equity[-1] if equity else cash) * TARGET_POS / TOP_N
                 notional = min(cash, slot)
                 if notional < 1000:
                     continue
-                shares = notional / (ep * (1 + COST))
-                cash -= shares * ep * (1 + COST)
-                hold = max(1, int(np.busday_count(d[:10], xd[:10]))) if d < xd else 1
+                shares = notional / (ep * (1 + cost))
+                cash -= shares * ep * (1 + cost)
+                bought_notional += shares * ep
+                hold = max(1, int(np.busday_count(str(d)[:10], str(xd)[:10]))) if d < xd else 1
                 pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
                                 exit_date=xd, exit_px=xp, hold=hold)
-
-        # 2) 离场（按预计算离场日；同日进场当日触发的，也在这一步卖出）
+        # 2) 障碍/到期离场（预计算离场价）
         for sym in [s for s, p in pos.items() if p["exit_date"] == d]:
             p = pos.pop(sym)
-            sell_px = p["exit_px"] * (1 - COST)
-            proceeds = p["shares"] * sell_px
-            cash += proceeds
-            net = sell_px / (p["entry_px"] * (1 + COST)) - 1
+            xpx = p["exit_px"]
+            if not np.isfinite(xpx):
+                xpx = p["entry_px"] * (1 - DN_PCT)
+            sell_px = xpx * (1 - cost)
+            cash += p["shares"] * sell_px
+            net = sell_px / (p["entry_px"] * (1 + cost)) - 1
             trades.append(dict(sym=sym, entry=p["entry_date"], exit=d,
                                hold=p["hold"], ret=float(net)))
-
-        # 3) 收盘估值
+        # 3) 排名轮换: 持有≥MIN_HOLD 且排名跌出 TOP_N+RANK_BUFFER → 收盘卖出
+        if allow_new:
+            row = close_wide.loc[d] if d in close_wide.index else None
+            for sym in list(pos):
+                p = pos[sym]
+                hd = max(1, int(np.busday_count(str(p["entry_date"])[:10], str(d)[:10])))
+                rk = rank_map.get((d, sym))
+                if rk is None:            # 当日无打分（如停牌/涨停被筛掉）→ 不动
+                    continue
+                if hd >= MIN_HOLD and rk > TOP_N + RANK_BUFFER:
+                    px = row[sym] if (row is not None and sym in row.index) else np.nan
+                    if not np.isfinite(px):
+                        px = p["entry_px"]
+                    sell_px = px * (1 - cost)
+                    cash += p["shares"] * sell_px
+                    net = sell_px / (p["entry_px"] * (1 + cost)) - 1
+                    trades.append(dict(sym=sym, entry=p["entry_date"], exit=d,
+                                       hold=hd, ret=float(net)))
+                    pos.pop(sym)
+        # 4) 收盘估值
         row = close_wide.loc[d] if d in close_wide.index else None
         mv = 0.0
         for sym, p in pos.items():
@@ -643,11 +736,14 @@ def sim(gate: bool = True):
     # 收尾平仓（正常不应有）
     if pos:
         for sym, p in list(pos.items()):
-            cash += p["shares"] * p["exit_px"] * (1 - COST)
+            xpx = p["exit_px"]
+            if not np.isfinite(xpx):
+                xpx = p["entry_px"] * (1 - DN_PCT)
+            cash += p["shares"] * xpx * (1 - cost)
             trades.append(dict(sym=sym, entry=p["entry_date"], exit=p["exit_date"],
                                hold=p["hold"],
-                               ret=float(p["exit_px"] * (1 - COST) /
-                                         (p["entry_px"] * (1 + COST)) - 1)))
+                               ret=float(xpx * (1 - cost) /
+                                         (p["entry_px"] * (1 + cost)) - 1)))
             pos.pop(sym)
         equity[-1] = cash
 
@@ -662,11 +758,14 @@ def sim(gate: bool = True):
     avg_w = float(tr.loc[tr["ret"] > 0, "ret"].mean()) if (tr["ret"] > 0).any() else float("nan")
     avg_l = float(tr.loc[tr["ret"] <= 0, "ret"].mean()) if (tr["ret"] <= 0).any() else float("nan")
     payoff = abs(avg_w / avg_l) if avg_l and np.isfinite(avg_l) else float("nan")
+    years_n = max(n_days / 252, 1e-9)
+    turnover = bought_notional / max(float(eq.mean()), 1.0) / years_n
 
-    # 基准: 全市场等权（主板非 ST、成交额≥5000 万, 不剔除涨停日; 见 _benchmark）
     bmk = _benchmark(min(equity_dates), max(equity_dates))
     bmk = bmk.reindex(equity_dates).fillna(0)
     bmk_eq = (1 + bmk).cumprod()
+    bmk_total = float(bmk_eq.iloc[-1] - 1)
+    bmk_ann = float((1 + bmk_total) ** (252 / max(n_days, 1)) - 1)
 
     per_year = {}
     eqs = pd.Series(eq, index=pd.to_datetime(equity_dates))
@@ -674,15 +773,15 @@ def sim(gate: bool = True):
         r = float(s.iloc[-1] / s.iloc[0] - 1)
         per_year[str(y)] = dict(ret=round(r, 4), mdd=round(_max_dd(s.to_numpy()), 4))
 
-    bmk_total = float(bmk_eq.iloc[-1] - 1)
-    bmk_ann = float((1 + bmk_total) ** (252 / max(n_days, 1)) - 1)
     out = dict(
+        cost=round(cost, 4),
         total_return=round(float(total), 4),
         annual_return=round(float(ann), 4),
         max_drawdown=round(_max_dd(eq), 4),
         sharpe=round(sharpe, 3),
         days=int(n_days),
         trades=int(len(tr)),
+        turnover_annual=round(float(turnover), 2),
         win_rate=round(win, 4),
         avg_win=round(avg_w, 4) if np.isfinite(avg_w) else None,
         avg_loss=round(avg_l, 4) if np.isfinite(avg_l) else None,
@@ -695,12 +794,36 @@ def sim(gate: bool = True):
         gate=(GATE if gate else None),
         per_year=per_year,
     )
-    print("\n=== 组合模拟（Top%d, 5日三重障碍, 双边 %.1f%%%s）==="
-          % (TOP_N, COST * 100, ", 宽度门控" if gate else ""))
+    return out, eq, equity_dates
+
+
+def sim(gate: bool = True):
+    _status(running=True, stage="sim", progress=5, message="加载样本外打分")
+    net, eq, equity_dates = _sim_once(gate, COST)
+    gross, _, _ = _sim_once(gate, 0.0)
+    out = dict(net)
+    out["gross_annual_return"] = gross["annual_return"]
+    out["gross_total_return"] = gross["total_return"]
+    out["gross_per_trade_avg"] = gross["per_trade_avg"]
+    out["gross_win_rate"] = gross["win_rate"]
+    out["gross_payoff"] = gross["payoff"]
+    out["gross_trades"] = gross["trades"]
+    out["window"] = WINDOW
+    out["label"] = LABEL_MODE
+    out["up"] = UP_PCT
+    out["dn"] = DN_PCT
+    out["target_pos"] = TARGET_POS
+    out["min_hold"] = MIN_HOLD
+    out["rank_buffer"] = RANK_BUFFER
+    out["tag"] = TAG
+
+    print("\n=== 组合模拟（Top%d, %s, 窗口%d日, 止盈%.0f%%/止损%.0f%%, 仓位%.0f%%%s）==="
+          % (TOP_N, LABEL_MODE, WINDOW, UP_PCT * 100, DN_PCT * 100, TARGET_POS * 100,
+             ", 宽度门控" if gate else ""))
     for k, v in out.items():
         if k != "per_year":
-            print(f"  {k:<16} {v}")
-    print("  分年:", json.dumps(per_year, ensure_ascii=False))
+            print(f"  {k:<22} {v}")
+    print("  分年:", json.dumps(out["per_year"], ensure_ascii=False))
 
     eq_path = EQUITY.replace(".csv", "_gated.csv" if gate else ".csv")
     pd.DataFrame({"date": equity_dates, "equity": eq.astype("float64")}).to_csv(
@@ -741,7 +864,7 @@ def roll(step_months: int = 6):
         te = df[(df["ym"] >= m0) & (df["ym"] <= m1)].copy()
         if len(tr) < 200000 or len(te) < 5000:
             continue
-        tr["target"] = tr["ret_tb"] - tr.groupby("date")["ret_tb"].transform("mean")
+        tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
         model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
                           num_boost_round=400)
         p = model.predict(te[FEATURES], num_threads=8)
@@ -790,8 +913,9 @@ def cv(k: int = CV_FOLDS):
     i_cut = int(len(dates) * TRAIN_RATIO)
     cut = dates[i_cut]                       # 25% 留出起点, CV 阶段完全不碰
     tr_all = df[df["date"] < cut].copy()
-    # 目标 = 当日截面超额障碍收益（每个日期完整落在同一折, 截面均值不受折切换影响）
-    tr_all["target"] = tr_all["ret_tb"] - tr_all.groupby("date")["ret_tb"].transform("mean")
+    # 目标 = 当日截面超额收益（训练标签: 连续 max_ret 或三重障碍）
+    tr_all["target"] = (tr_all["label_ret"]
+                        - tr_all.groupby("date")["label_ret"].transform("mean"))
     tdates = np.sort(tr_all["date"].unique())
     print(f"CV 训练域 {len(tr_all)} 行 / {tdates[0]}~{tdates[-1]}（留出起点 {cut} 不参与）",
           flush=True)
