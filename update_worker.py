@@ -187,9 +187,11 @@ def after_close(fundamentals: bool = False):
 
     每一步都限时(单步卡住不阻塞后续步骤)。外部接口不可用时只是本次跳过,
     已落库的部分保留, 下次运行按缺口续补。
+    返回首个步骤(result)供调用方判断本次是否真的覆盖到当日。
     """
     logger.info("=== 盘后补全开始 ===")
     r = _run_step("盘后补全", lambda: data_manager.after_close_sync(fundamentals=fundamentals), 1800)
+    first = r          # 仅这个结果决定「本次是否覆盖到当日」, 供调用方判断是否允许重试
     if r is not None:
         logger.info(f"盘后补全完成: {r}")
     # ETF 清单同步: 次日新上市的 ETF 自动纳入并按缺口补历史
@@ -238,6 +240,15 @@ def after_close(fundamentals: bool = False):
     except Exception as e:
         logger.error(f"清理实时快照失败: {e}")
     logger.info("=== 盘后补全结束 ===")
+    return first
+
+
+def _covered_today(r) -> bool:
+    """盘后补全结果是否覆盖到当日 (trade_date=今天); 用于决定是否撤销「今日已补」占位"""
+    try:
+        return bool(r) and str(r.get("trade_date")) == datetime.now().strftime("%Y-%m-%d")
+    except Exception:
+        return False
 
 
 def run_task(t: dict):
@@ -409,11 +420,19 @@ def main():
             last_close_date = datetime.now().date()   # 占位, 避免主循环当日重复补全
 
             def _bg_catchup():
+                nonlocal last_close_date
+                ok = False
                 try:
-                    after_close()
+                    ok = _covered_today(after_close())
+                    if not ok:
+                        logger.warning("启动补全只补到前一交易日, 撤销占位以便 15:35 收盘任务重试")
                 except Exception as e:
                     logger.error(f"启动补全失败: {e}")
                 finally:
+                    if not ok:
+                        # 盘中重启时补偿只会补到昨天, 若不撤销占位, 当日 15:35 任务会被跳过,
+                        # 日线就永久滞后一天
+                        last_close_date = None
                     close_busy.clear()
 
             close_busy.set()
@@ -514,7 +533,8 @@ def main():
     # 盘后补全线程体: 多步外部同步, 每步限时 (见 after_close)
     def _bg_after_close(fundamentals: bool = False):
         try:
-            after_close(fundamentals=fundamentals)
+            if not _covered_today(after_close(fundamentals=fundamentals)):
+                logger.warning("盘后补全未覆盖当日K线, 需人工检查数据源")
         except Exception as e:
             logger.error(f"盘后补全线程异常: {e}")
         finally:

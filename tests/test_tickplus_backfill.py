@@ -9,7 +9,9 @@
 运行: py -3.13 -m unittest discover -s tests -p "test_tickplus_backfill.py"
 """
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -196,6 +198,54 @@ class TestEnsureBarsBulk(unittest.TestCase):
         self.assertEqual(r["rows"], 7)
         self.assertEqual(r["downloaded"], 1)
         m_dl.assert_called_once()
+
+
+class TestPlanBarsListingClamp(unittest.TestCase):
+    """plan_bars 不能把「单日快照」的首根K线当上市日, 否则历史缺口永久跳过"""
+
+    def test_single_bar_snapshot_does_not_clip_history(self):
+        with mock.patch.object(ds, "get_all_coverage",
+                               return_value={"sh600000": ("2026-12-01", "2026-12-01")}), \
+                mock.patch.object(ds, "get_all_bar_ranges",
+                                  return_value={"sh600000": ("2026-12-01", "2026-12-01", 1)}):
+            p = dm.plan_bars(["sh600000"], "2013-01-01", "2026-12-01")
+        self.assertIn(("2013-01-01", "2026-11-30"), p["plan"])
+        self.assertIn("sh600000", p["plan"][("2013-01-01", "2026-11-30")])
+
+    def test_long_history_still_clipped_to_listing(self):
+        with mock.patch.object(ds, "get_all_coverage",
+                               return_value={"sh600000": ("2013-01-04", "2026-12-01")}), \
+                mock.patch.object(ds, "get_all_bar_ranges",
+                                  return_value={"sh600000": ("2015-06-01", "2026-12-01", 2800)}):
+            p = dm.plan_bars(["sh600000"], "2013-01-01", "2026-12-01")
+        self.assertEqual(p["skipped"], 1)
+        self.assertEqual(p["plan"], {})
+
+
+class TestFilterMissingBars(unittest.TestCase):
+    """已存在行必须按 (symbol, date) 隔离, 不能按日期并集把别的标的一起丢掉"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._p = mock.patch.object(ds, "DB_PATH", os.path.join(self.tmp, "t.db"))
+        self._p.start()
+        ds.init_db()
+
+    def tearDown(self):
+        self._p.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_same_date_other_symbol_does_not_drop_row(self):
+        conn = ds.get_conn()
+        conn.execute("INSERT INTO daily_bar (symbol,date,open,high,low,close,volume,amount) "
+                     "VALUES ('sh600000','2026-12-01',1,1,1,1,1,1)")
+        conn.commit()
+        conn.close()
+        buckets = {"sh600000": [{"date": "2026-12-01", "open": 1}],
+                   "sz000001": [{"date": "2026-12-01", "open": 1}]}
+        out = ds._filter_missing_bars(buckets)
+        self.assertNotIn("sh600000", out)      # 自己已有 → 剔除
+        self.assertIn("sz000001", out)         # 同一天但不同标的 → 必须保留
 
 
 if __name__ == "__main__":

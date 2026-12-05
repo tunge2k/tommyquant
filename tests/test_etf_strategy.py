@@ -190,6 +190,21 @@ class TestFundSplitAdjust(unittest.TestCase):
         out = be._adjust_fund_splits(df)
         self.assertAlmostEqual(out["close"].iloc[0], close[0], places=9)
 
+    def test_large_cash_dividend_not_double_counted(self):
+        """大额现金分红(跌>25%)不能被当成份额折算以后再叠一次分红因子
+
+        实测 sh512690 2021-12-31: 1.323 → 0.965 (-27%), 分红 0.358。
+        旧顺序(先折算后分红)会复权出 +57% 的假涨; 新顺序应保持连续。
+        """
+        dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2021-12-01", periods=40)]
+        close = [1.323] * 30 + [0.965] * 10
+        df = pd.DataFrame({"date": dates, "open": close, "high": close, "low": close,
+                           "close": close, "volume": [1e6] * 40})
+        out = be._adjust_fund_dividends(df, [(dates[30], 0.358)])
+        out = be._adjust_fund_splits(out)   # 与 add_factors 同顺序
+        pct = out["close"].pct_change().dropna()
+        self.assertLess(float(pct.abs().max()), 0.05)
+
 
 class TestMa30ExitConfirm(unittest.TestCase):
     """v15: 趋势止损确认周数 (默认 2, 1=原单周口径)"""

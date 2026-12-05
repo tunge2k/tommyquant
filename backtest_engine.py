@@ -132,8 +132,9 @@ def _adjust_fund_splits(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _adjust_fund_dividends(df: pd.DataFrame, events) -> pd.DataFrame:
-    """ETF 分红后复权 (除息日价差抹平, 与份额折算复权叠加)
+    """ETF 分红后复权 (除息日价差抹平)
 
+    必须在原始(不复权)价上调用, 且先于 _adjust_fund_splits (见 add_factors)。
     新浪 ETF 日线是不复权价, 除息日会凭空掉一个「分红额」的缺口, 回测会把它当成
     真实下跌 (误触发补仓/止损)。这里按后复权口径构造乘法因子 (交易所除权因子):
         f(t) = Π_{除息日 ≤ t} 前收 / (前收 - 每份分红)
@@ -180,11 +181,14 @@ def add_factors(df: pd.DataFrame, code: str = None, div_events=None) -> pd.DataF
     """
     if df is None or len(df) < 120:
         return None
-    # 场内基金先做份额折算复权, 再叠加分红后复权, 否则折算/除息日会被当成暴跌
+    # 场内基金复权顺序很重要: 必须先按原始价抹平现金分红缺口, 再用残差跳变
+    # 识别份额折算。反过来会把「跌超 20% 的大额现金分红」先当成份额折算,
+    # 分红因子再在已折算的价格上叠加 → 同一次分红被算两遍, 除息日出现假涨
+    # (实测 sh512690 2021-12-31 原始 -27% 被复权成 +57%)。
     if code and price_limits.is_etf(code):
-        df = _adjust_fund_splits(df)
         if div_events:
             df = _adjust_fund_dividends(df, div_events)
+        df = _adjust_fund_splits(df)
     df = df.copy()
     for c in ["open", "close", "high", "low", "volume", "turnover", "outstanding_share"]:
         if c in df.columns:

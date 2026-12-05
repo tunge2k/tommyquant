@@ -236,7 +236,7 @@ def backfill_coverage() -> int:
     ranges = data_store.get_all_bar_ranges()
     cov = data_store.get_all_coverage("daily_bar")
     n = 0
-    for sym, (s, e) in ranges.items():
+    for sym, (s, e, _n) in ranges.items():
         if not s or not e:
             continue
         cur = cov.get(sym)
@@ -247,6 +247,10 @@ def backfill_coverage() -> int:
     return n
 
 
+# 首根K线可当上市日的门槛: 少于该行数的标的视为「单日快照」, 不据此裁掉历史缺口
+_MIN_BARS_FOR_LISTING = 5
+
+
 def plan_bars(symbols: list[str], start: str, end: str) -> dict:
     """规划下载任务: {(start,end): [symbol,...]}, 已完整的标的自动跳过"""
     start, end = _norm_day(start), _norm_day(end)
@@ -255,10 +259,12 @@ def plan_bars(symbols: list[str], start: str, end: str) -> dict:
     plan = {}
     skipped = 0
     for s in symbols:
-        # 已有K线: 上市前的区间不可能有数据, 不要把 [start, 首根K线] 当成缺口反复下载
+        # 已有K线: 上市前的区间不可能有数据, 不要把 [start, 首根K线] 当成缺口反复下载。
+        # 但首根K线只有可信到「确实接近上市日」时才能用: 单日全市场快照(TickPlus)会给
+        # 新标的只写一根, 若把那天当上市日, 之前十几年历史就永远进不了下载计划。
         actual = bars.get(s)
         s_start = start
-        if actual and actual[0] and actual[0] > start:
+        if actual and actual[0] and actual[0] > start and (actual[2] or 0) >= _MIN_BARS_FOR_LISTING:
             s_start = actual[0]
         gaps = _missing_ranges(ranges.get(s), s_start, end)
         if not gaps:
@@ -1953,10 +1959,12 @@ def after_close_sync(progress_cb=None, fundamentals: bool = False) -> dict:
     if not symbols:
         return {"error": "库内无标的"}
     today = last_trading_day()
-    # 只有过了收盘采集时点 (默认 15:35), 当天才算有完整K线; 盘中/重启时终点退到前一交易日
+    # 只有到了收盘采集时点 (默认 15:35) 当天才算有完整K线; 盘中/重启时终点退到前一交易日。
+    # 必须与 worker 的触发条件 (>=) 同口径: 用 > 时 15:35:00~15:59:59 触发会误判为未收盘,
+    # 当天K线永远补不到, 日线固定滞后一个交易日。
     close_hm = int(os.environ.get("CLOSE_HOUR", "15")) * 100 + int(os.environ.get("CLOSE_MINUTE", "35"))
     now_hm = datetime.now().hour * 100 + datetime.now().minute
-    end = today if now_hm > close_hm else prev_trading_day(today)
+    end = today if now_hm >= close_hm else prev_trading_day(today)
     last = data_store.db_stats().get("coverage_last_date")
     if last and last >= end:
         return {"bars": {"downloaded": 0, "skipped": len(symbols)}, "trade_date": end,

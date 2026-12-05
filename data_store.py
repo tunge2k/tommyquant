@@ -1739,11 +1739,14 @@ def gm_update_bars(symbols: list[str], kind: str, start: str, end: str) -> dict[
 
 
 def _filter_missing_bars(buckets: dict) -> dict:
-    """剔除库内已存在的 (symbol, date), 只保留缺口行"""
+    """剔除库内已存在的 (symbol, date), 只保留缺口行
+
+    existing 必须按 (标的, 日期) 组合隔离: 只按日期去重会让「批次里任一标的已有
+    某天」把其它标的同一天的行一起丢掉, 批量补数会成批漏写。
+    """
     syms = list(buckets.keys())
     if not syms:
         return {}
-    marks = ",".join("?" * len(syms))
     conn = get_conn()
     try:
         existing = set()
@@ -1755,12 +1758,12 @@ def _filter_missing_bars(buckets: dict) -> dict:
             rows = conn.execute(
                 f"SELECT date FROM daily_bar WHERE symbol=? AND date IN ({dmarks})",
                 [sym] + dates).fetchall()
-            existing.update(r[0] for r in rows)
+            existing.update((sym, r[0]) for r in rows)
     finally:
         conn.close()
     out = {}
     for sym, recs in buckets.items():
-        left = [r for r in recs if r["date"] not in existing]
+        left = [r for r in recs if (sym, r["date"]) not in existing]
         if left:
             out[sym] = left
     return out
@@ -2377,8 +2380,9 @@ def load_all_bars() -> dict[str, pd.DataFrame]:
 
 # ==================== 因子缓存 (磁盘, 避免每次重启重算 80 秒) ====================
 FEAT_CACHE_PATH = os.path.join(DATA_DIR, "feat_cache.pkl")
-FEAT_CACHE_VERSION = 6      # 因子口径变更时 +1 (v3: ETF 份额折算复权; v4: max_dd_250 改单层rolling,
-                            # v5: ETF 改后复权 (叠加分红除息事件); v6: 新增 ret_120/ret_250)
+FEAT_CACHE_VERSION = 7      # 因子口径变更时 +1 (v3: ETF 份额折算复权; v4: max_dd_250 改单层rolling,
+                            # v5: ETF 改后复权 (叠加分红除息事件); v6: 新增 ret_120/ret_250;
+                            # v7: ETF 先分红后折算, 修大额分红被双算的假涨)
 
 # 进程级 feat 常驻 memo: feat_cache.pkl 在 NAS 上约 1.2GB / 6476 标的, 冷读约 6~9s,
 # 重算 (load_all_bars 38s + compute_factors 97s) 约 2 分钟。
@@ -2763,12 +2767,16 @@ def get_latest_closes(symbols: list[str]) -> dict[str, tuple[str, float]]:
 
 
 def get_all_bar_ranges() -> dict:
-    """{symbol: (min_date, max_date)} 一次查询全部, 避免 N 次往返"""
+    """{symbol: (min_date, max_date, rows)} 一次查询全部, 避免 N 次往返
+
+    rows 用于判断「首根K线能否当上市日」: 只有 1~2 根的标的往往只是某天的
+    全市场快照, 不能当作上市起点 (否则 plan_bars 会把历史缺口永久跳过)。
+    """
     conn = get_conn()
     rows = conn.execute(
-        "SELECT symbol, MIN(date), MAX(date) FROM daily_bar GROUP BY symbol").fetchall()
+        "SELECT symbol, MIN(date), MAX(date), COUNT(*) FROM daily_bar GROUP BY symbol").fetchall()
     conn.close()
-    return {r[0]: (r[1], r[2]) for r in rows}
+    return {r[0]: (r[1], r[2], r[3]) for r in rows}
 
 
 def get_all_coverage(dataset: str = "daily_bar") -> dict:
