@@ -6641,6 +6641,15 @@ elif page == "data":
         except Exception:
             return []
 
+    def _zt_running(last_at):
+        """进度是否仍在推进: 最近 10 分钟内有写入才算"补拉中", 否则视为已停止。
+        仅凭 p<100% 判断会让停掉的任务永远显示进度条并触发页面无限轮询。"""
+        try:
+            return (datetime.now() - datetime.strptime(
+                str(last_at), "%Y-%m-%d %H:%M:%S")).total_seconds() < 600
+        except Exception:
+            return False
+
     zt_rows = _read_zt_rows()
     lft, rgt = st.columns([3, 2])
     with lft:
@@ -6661,8 +6670,13 @@ elif page == "data":
             zt_ph[ds] = ph
             if tot:
                 p = min(n / tot, 1.0)
-                mark_s = "✅" if p >= 1 else "🔄"
-                ph.progress(p, text=f"{mark_s} {cn} {n}/{tot} ({p:.1%})")
+                if p >= 1.0:
+                    # 已补齐: 不渲染进度条, 避免"100% 进度条常驻"被误读为仍在下载
+                    ph.caption(f"✅ {cn} 已完成 {n} 只 · 至 {last_day}")
+                elif _zt_running(last_at):
+                    ph.progress(p, text=f"🔄 {cn} {n}/{tot} ({p:.1%})")
+                else:
+                    ph.caption(f"⏸ {cn} {n}/{tot} ({p:.1%}) · 已停止 · 最后 {last_at}")
             else:
                 ph.caption(f"✅ {cn} {n} 只 · 至 {last_day}")
         zt_foot = st.empty()
@@ -6929,10 +6943,17 @@ elif page == "data":
                     ph.caption(f"✅ {zt_cn.get(ds, ds)} {n} 只 · 至 {last_day}")
                     continue
                 p = min(n / tot, 1.0)
-                mark_s = "✅" if p >= 1 else "🔄"
-                ph.progress(p, text=f"{mark_s} {zt_cn.get(ds, ds)} {n}/{tot} ({p:.1%})")
-                if p < 1.0:
+                if p >= 1.0:
+                    # 补齐后把进度条替换为一行文字, 页面不残留"100% 却像在跑"的进度条
+                    ph.caption(f"✅ {zt_cn.get(ds, ds)} 已完成 {n} 只 · 至 {last_day}")
+                    continue
+                if _zt_running(last_at):
+                    ph.progress(p, text=f"🔄 {zt_cn.get(ds, ds)} {n}/{tot} ({p:.1%})")
                     any_running = True
+                else:
+                    # 进度长时间无更新 = 补拉已停止: 收起进度条, 避免页面每 2 秒无限轮询
+                    ph.caption(f"⏸ {zt_cn.get(ds, ds)} {n}/{tot} ({p:.1%}) · "
+                               f"已停止 · 最后 {last_at}")
             if rows_now:
                 zt_foot.caption(
                     f"最后更新 {max((r[3] or '') for r in rows_now)} · 数据源 zt_research.db")
