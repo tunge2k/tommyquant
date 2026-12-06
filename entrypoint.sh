@@ -29,6 +29,23 @@ if [ -f /app/data/zt_research/run_all.sh ]; then
   echo "涨停补拉守护已启动"
 fi
 
+# 1.7 ML 自动研究循环 (常驻): 自动扩展标签/特征直到日均净收益达标
+#     达标后写 ml_tb_target_reached.json, 守护不再拉起; 单实例锁由脚本自身保证。
+if [ "${ZT_ML_AUTO_DAEMON:-1}" = "1" ]; then
+  (
+    while true; do
+      if [ -f /app/data/zt_research/ml_tb_target_reached.json ]; then
+        echo "[entrypoint] ML 目标已达成, 研究循环停止"
+        break
+      fi
+      python -X utf8 zt_ml_auto.py || true
+      echo "[entrypoint] zt_ml_auto 退出, 10 秒后重启"
+      sleep 10
+    done
+  ) &
+  echo "ML 研究循环守护已启动 (pid=$!)"
+fi
+
 # 2. 前台启动 Streamlit (主进程)
 exec streamlit run streamlit_app.py \
     --server.port=8501 \

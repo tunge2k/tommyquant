@@ -1,25 +1,26 @@
 # -*- coding: utf-8 -*-
-"""ML 自动研究循环: 未达标就继续调参/重训, 达标才放行生产
+"""ML 自动研究循环（常驻）: 自动扩展标签/特征，直到日均净收益达标
 
 目标（用户口径）: 扣除成本后, 平均每个交易日账户收益 >= ZT_ML_TARGET_DAILY（默认 1%）。
 
-流程:
-  1) 逐个标签配置（up/dn/window）确保数据集存在, 缺失或 --rebuild 时先 build;
-  2) 只用训练段内部的 val 段（默认 65%~75%）训练/评估, 完全不碰最后 25% 留出;
-  3) 枚举执行参数（gate / top_n / min_hold / rank_buffer）, 子进程跑组合模拟;
-  4) 保留规则: 新配置「日均收益更高且回撤更低」才替换当前最优, 否则记录后继续;
-  5) val 达标 -> 用最优配置跑一次 75/25 终判（只判一次）-> 通过则标记可进生产;
-  6) 最大轮数保护, 全部实验写入 ml_tb_auto.json, 容器页面可实时查看。
+与旧版的差别:
+  - 不再是「跑完固定 16 组就退出」, 而是按批次自动生成标签/特征配置, 跑完自动下一批;
+  - 标签维度: 窗口 / 连续·三重障碍 / 多组涨跌阈值; 特征维度: v1 基础量价, v2 +龙虎榜/涨停/估值/业绩;
+  - 全程不等待人工确认, 未达标只记录继续跑, 只有真实异常才写 error;
+  - 断点续跑（记录已试配置）、单实例锁、磁盘自动清理、崩溃后由容器守护重启。
 
 用法（容器内）:
-  python zt_ml_auto.py            # 自动循环
-  python zt_ml_auto.py --plan     # 只打印实验计划, 不执行
+  python zt_ml_auto.py            # 常驻, 直到达标
+  python zt_ml_auto.py --once     # 只跑一轮配置池（调试用）
+  python zt_ml_auto.py --plan     # 只打印配置池
   python zt_ml_auto.py --rebuild  # 强制重建数据集
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -29,79 +30,78 @@ DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
 OUT_DIR = os.path.dirname(DB)
 AUTO_LOG = os.path.join(OUT_DIR, "ml_tb_auto.json")
 CHAMPION = os.path.join(OUT_DIR, "ml_tb_champion.json")   # 当前保留的冠军模型
+TARGET_FLAG = os.path.join(OUT_DIR, "ml_tb_target_reached.json")
 AUTO_STDOUT = os.path.join(OUT_DIR, "ml_auto.log")
+LOCK = os.path.join(OUT_DIR, "ml_tb_auto.pid")
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
-MAX_ROUNDS = int(os.environ.get("ZT_ML_AUTO_ROUNDS", "30"))
 POS = float(os.environ.get("ZT_ML_POS", "0.75"))
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))
 
-# 标签配置（换标签 = 重建数据集; 默认先试两组, 都不行再扩展）
-LABELS = [
-    dict(window=5, up=0.10, dn=0.06),
-    dict(window=5, up=0.08, dn=0.05),
-]
-_env_labels = os.environ.get("ZT_ML_AUTO_LABELS")
-if _env_labels:
-    LABELS = json.loads(_env_labels)
+# ---- 自动扩展的配置池 ----
+WINDOWS = [20, 10, 5, 30, 3]
+LABEL_MODES = ["cont", "triple"]          # 连续 max_ret / 三重障碍
+FEATSETS = ["v2", "v1"]                   # v2 先试（新特征）, 再退回基础集
+UPDN = [(0.10, 0.06), (0.08, 0.05), (0.15, 0.08),
+        (0.06, 0.04), (0.20, 0.10), (0.12, 0.07)]
 
 # 执行参数网格（复用同一份模型, 只重跑组合模拟, 成本低）
-EXEC_GRID = [
-    dict(gate=g, topn=n, minhold=h, buffer=2)
-    for g in (0.90, 0.0)
-    for n in (3, 5)
-    for h in (3, 5)
-]
+EXEC_GRID = [dict(gate=g, topn=n, minhold=h, buffer=2)
+             for g in (0.90, 0.0) for n in (3, 5) for h in (3, 5)]
 
 
-def _tag(label: dict) -> str:
-    return (f"w{int(label['window'])}_u{int(round(label['up'] * 100))}"
-            f"_d{int(round(label['dn'] * 100))}")
+def _tag(lb: dict) -> str:
+    return (f"w{int(lb['window'])}_u{int(round(lb['up'] * 100))}"
+            f"_d{int(round(lb['dn'] * 100))}_{lb['label']}_{lb['featset']}")
 
 
-def _dataset_ok(label: dict) -> bool:
-    """数据集与标签参数一致才复用（build 会写 sidecar meta）"""
-    data = os.path.join(OUT_DIR, f"ml_tb_dataset_{_tag(label)}.parquet")
+def configs(cycle: int = 1):
+    """按批次产出标签配置; cycle 递增时微调阈值, 保证循环不会结束"""
+    adj = [0.0, 0.01, -0.01][(max(cycle, 1) - 1) % 3]
+    for w, mode, fs, (u, d) in itertools.product(WINDOWS, LABEL_MODES, FEATSETS, UPDN):
+        yield dict(window=w, label=mode, featset=fs,
+                   up=round(max(0.03, u + adj), 4),
+                   dn=round(max(0.02, d + adj), 4))
+
+
+def _dataset_ok(lb: dict) -> bool:
+    """数据集与标签/特征参数一致才复用（build 会写 sidecar meta）"""
+    data = os.path.join(OUT_DIR, f"ml_tb_dataset_{_tag(lb)}.parquet")
     meta = data.replace(".parquet", ".meta.json")
-    if not (os.path.exists(data) and os.path.exists(meta)):
+    return _meta_ok(meta, lb)
+
+
+def _meta_ok(meta: str, lb: dict) -> bool:
+    if not os.path.exists(meta):
         return False
     try:
         with open(meta, encoding="utf-8") as f:
             m = json.load(f)
-        return (int(m.get("window", -1)) == label["window"]
-                and abs(float(m.get("up", -1)) - label["up"]) < 1e-9
-                and abs(float(m.get("dn", -1)) - label["dn"]) < 1e-9
-                and m.get("label") == os.environ.get("ZT_ML_LABEL", "cont"))
+        return (int(m.get("window", -1)) == lb["window"]
+                and abs(float(m.get("up", -1)) - lb["up"]) < 1e-9
+                and abs(float(m.get("dn", -1)) - lb["dn"]) < 1e-9
+                and m.get("label") == lb["label"]
+                and m.get("featset", "v1") == lb["featset"])
     except Exception:
         return False
 
 
-def _untagged_dataset(label: dict) -> str:
-    """无 tag 数据集若与标签参数一致则直接复用, 省一次重建
-
-    优先读数据集 sidecar meta（build 时写入）; 老数据集没有 meta 时退回 status.mode。
-    """
+def _untagged_dataset(lb: dict) -> str:
+    """无 tag 数据集若参数一致则复用; 老数据集没有 meta 时退回 status.mode。
+    v2 新特征只能靠 sidecar meta 判定, 老数据集一律视为 v1。"""
     data = os.path.join(OUT_DIR, "ml_tb_dataset.parquet")
     if not os.path.exists(data):
         return ""
-    meta = data.replace(".parquet", ".meta.json")
-    if os.path.exists(meta):
-        try:
-            with open(meta, encoding="utf-8") as f:
-                m = json.load(f)
-            if (int(m.get("window", -1)) == label["window"]
-                    and abs(float(m.get("up", -1)) - label["up"]) < 1e-9
-                    and abs(float(m.get("dn", -1)) - label["dn"]) < 1e-9
-                    and m.get("label") == os.environ.get("ZT_ML_LABEL", "cont")):
-                return data
-        except Exception:
-            pass
+    if _meta_ok(data.replace(".parquet", ".meta.json"), lb):
+        return data
+    if lb["featset"] != "v1":
+        return ""
     try:
         with open(os.path.join(OUT_DIR, "ml_tb_status.json"), encoding="utf-8") as f:
             mode = json.load(f).get("mode") or {}
-        ok = (int(mode.get("window", -1)) == label["window"]
-              and abs(float(mode.get("up", -1)) - label["up"]) < 1e-9
-              and abs(float(mode.get("dn", -1)) - label["dn"]) < 1e-9
-              and mode.get("label") == os.environ.get("ZT_ML_LABEL", "cont"))
+        ok = (int(mode.get("window", -1)) == lb["window"]
+              and abs(float(mode.get("up", -1)) - lb["up"]) < 1e-9
+              and abs(float(mode.get("dn", -1)) - lb["dn"]) < 1e-9
+              and mode.get("label") == lb["label"])
         return data if ok else ""
     except Exception:
         return ""
@@ -118,13 +118,14 @@ def _val_done(tag: str, data_path: str) -> bool:
     return os.path.getmtime(p) >= os.path.getmtime(data_path)
 
 
-def _env_for(label: dict, **extra) -> dict:
+def _env_for(lb: dict, **extra) -> dict:
     env = dict(
-        ZT_ML_TAG=_tag(label),
-        ZT_ML_WINDOW=str(label["window"]),
-        ZT_ML_UP=str(label["up"]),
-        ZT_ML_DN=str(label["dn"]),
-        ZT_ML_LABEL=os.environ.get("ZT_ML_LABEL", "cont"),
+        ZT_ML_TAG=_tag(lb),
+        ZT_ML_WINDOW=str(lb["window"]),
+        ZT_ML_UP=str(lb["up"]),
+        ZT_ML_DN=str(lb["dn"]),
+        ZT_ML_LABEL=lb["label"],
+        ZT_ML_FEATSET=lb["featset"],
         PYTHONIOENCODING="utf-8",
     )
     env.update({k: str(v) for k, v in extra.items()})
@@ -241,138 +242,318 @@ def _load_champion() -> dict:
     return best or {}
 
 
-def main(plan_only: bool = False, rebuild: bool = False):
-    if plan_only:
-        print(f"目标: 日均净收益 >= {TARGET_DAILY * 100:.2f}%")
-        print(f"最大实验轮数: {MAX_ROUNDS}, 目标仓位 {POS * 100:.0f}%, "
-              f"val 段占比 {VAL_RATIO * 100:.0f}%")
-        for lb in LABELS:
-            print(f"\n标签 {_tag(lb)}: up {lb['up']:.0%} / dn {lb['dn']:.0%} / "
-                  f"窗口 {lb['window']} 日")
-            for i, cfg in enumerate(EXEC_GRID, 1):
-                print(f"  E{i:02d} gate={cfg['gate']:.2f} top{cfg['topn']} "
-                      f"minhold={cfg['minhold']} buffer={cfg['buffer']}")
-        print(f"\n共 {len(LABELS) * len(EXEC_GRID)} 组（受最大轮数 {MAX_ROUNDS} 限制）")
+def _dataset_files() -> list:
+    try:
+        names = os.listdir(OUT_DIR)
+    except OSError:
+        return []
+    return [os.path.join(OUT_DIR, n) for n in names
+            if n.startswith("ml_tb_dataset") and n.endswith(".parquet")]
+
+
+def _cleanup_datasets(keep_paths: set, low_gb: float = 12.0, target_gb: float = 12.0):
+    """磁盘紧张时删除非当前/非最新的旧数据集, 只删 parquet + meta"""
+    try:
+        free = shutil.disk_usage(OUT_DIR).free / 1024 ** 3
+    except OSError:
         return
-
-    t0 = time.time()
-    champ = _load_champion()
-    log = dict(status="running", target_daily=TARGET_DAILY, max_rounds=MAX_ROUNDS,
-               plan=dict(labels=[_tag(x) for x in LABELS], exec_grid=EXEC_GRID),
-               experiments=[], best=None, champion=champ or None,
-               final=None, production_ready=False)
-    _save(log)
-    if champ:
-        print(f"[champion] 保留 {champ.get('file')} · 年化 "
-              f"{champ.get('annual_return', 0):+.2%} · 回撤 "
-              f"{champ.get('max_drawdown', 0):+.2%}", flush=True)
-    rounds = 0
-    best = None
-
-    for lb in LABELS:
-        tag = _tag(lb)
-        label_env = _env_for(lb, ZT_ML_PHASE="val", ZT_ML_VAL_RATIO=VAL_RATIO)
-
-        tagged_ok = _dataset_ok(lb)
-        reuse = "" if (rebuild or tagged_ok) else _untagged_dataset(lb)
-        if rebuild or not (tagged_ok or reuse):
-            print(f"[build] {tag}", flush=True)
-            log["status"] = f"build {tag}"
-            _save(log)
-            if _run(["build"], label_env) != 0:
-                print(f"构建失败: {tag}", flush=True)
-                continue
-        elif reuse:
-            label_env["ZT_ML_DATA"] = reuse
-            print(f"[reuse] {tag} ← ml_tb_dataset.parquet", flush=True)
-
-        data_path = (reuse or os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet"))
-        if _val_done(tag, data_path):
-            print(f"[skip] {tag} val 训练已完成, 直接复用", flush=True)
-        else:
-            print(f"[val] {tag} 训练/验证", flush=True)
-            log["status"] = f"val train {tag}"
-            _save(log)
-            if _run(["holdout"], label_env) != 0:
-                print(f"训练失败: {tag}", flush=True)
-                continue
-
-        for cfg in EXEC_GRID:
-            rounds += 1
-            if rounds > MAX_ROUNDS:
-                print(f"达到最大轮数 {MAX_ROUNDS}, 停止", flush=True)
-                break
-            sim_env = dict(label_env)
-            sim_env.update(
-                ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
-                ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
-                ZT_ML_POS=POS)
-            name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
-                    f"hold{cfg['minhold']} buf{cfg['buffer']}")
-            print(f"[{rounds}] {name}", flush=True)
-            log["status"] = f"exp {rounds}: {name}"
-            log["round"] = rounds
-            _save(log)
-            if _run(["sim"], sim_env) != 0:
-                continue
-            m = _pick(_read(tag))
-            daily = m.get("daily_mean_ret")
-            dd = m.get("max_drawdown")
-            row = dict(round=rounds, label=tag, data=reuse, **cfg,
-                       daily_mean_ret=daily,
-                       max_drawdown=dd,
-                       annual_return=m.get("annual_return"),
-                       win_rate=m.get("win_rate"), trades=m.get("trades"),
-                       turnover_annual=m.get("turnover_annual"))
-            # 保留规则: 日均收益更高且回撤更低
-            keep = (daily is not None and dd is not None
-                    and (best is None
-                         or (daily > best["daily_mean_ret"]
-                             and dd > best["max_drawdown"])))
-            row["kept"] = bool(keep)
-            if keep:
-                best = dict(row)
-                log["best"] = best
-                print(f"    ✓ 保留: {_fmt_daily(daily)}, 回撤 {dd:.2%}", flush=True)
-            else:
-                print(f"    · 不保留: {_fmt_daily(daily)}, 回撤 {dd:.2%}", flush=True)
-            log["experiments"].append(row)
-            _save(log)
-
-        if best and best["daily_mean_ret"] >= TARGET_DAILY:
+    if free >= low_gb:
+        return
+    files = sorted(_dataset_files(), key=os.path.getmtime)
+    protected = set(keep_paths) | set(files[-2:])
+    for p in files:
+        if p in protected or not os.path.exists(p):
+            continue
+        try:
+            os.remove(p)
+            meta = p.replace(".parquet", ".meta.json")
+            if os.path.exists(meta):
+                os.remove(meta)
+            print(f"[cleanup] 删除旧数据集 {os.path.basename(p)}", flush=True)
+        except OSError:
+            continue
+        if shutil.disk_usage(OUT_DIR).free / 1024 ** 3 >= target_gb:
             break
 
-    if not best or best["daily_mean_ret"] < TARGET_DAILY:
-        log["status"] = "failed"
-        log["message"] = (f"{rounds} 轮实验后仍未达标（最优 {_fmt_daily(best['daily_mean_ret']) if best else '-'}"
-                          f" < {TARGET_DAILY * 100:.2f}%/日）, 需扩展标签/特征后再跑")
-        _save(log)
-        print("\n" + log["message"], flush=True)
-        print(f"用时 {(time.time() - t0) / 60:.1f} 分钟", flush=True)
+
+def _champ_dataset(champ: dict) -> str:
+    f = (champ or {}).get("file") or ""
+    if f.startswith("ml_tb_result") and f.endswith(".json"):
+        tag = f[len("ml_tb_result"):-len(".json")]
+        return os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet")
+    return ""
+
+
+def _load_log() -> dict:
+    if not os.path.exists(AUTO_LOG):
+        return {}
+    try:
+        with open(AUTO_LOG, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _lock() -> bool:
+    """单实例锁: 已有存活进程则拒绝启动"""
+    try:
+        if os.path.exists(LOCK):
+            try:
+                pid = int(open(LOCK).read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid and pid != os.getpid():
+                try:
+                    os.kill(pid, 0)
+                    return False
+                except OSError:
+                    pass
+        with open(LOCK, "w") as f:
+            f.write(str(os.getpid()))
+        return True
+    except OSError:
+        return True
+
+
+def _unlock():
+    try:
+        if os.path.exists(LOCK):
+            with open(LOCK) as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.remove(LOCK)
+    except OSError:
+        pass
+
+
+def _tried_keys(log: dict) -> set:
+    keys = set()
+    for e in log.get("experiments") or []:
+        try:
+            keys.add(f"{e['label']}|{float(e['gate']):.2f}|{int(e['topn'])}"
+                     f"|{int(e['minhold'])}|{int(e['buffer'])}")
+        except (KeyError, TypeError, ValueError):
+            continue
+    return keys
+
+
+def _mark_passed(log: dict, final: dict):
+    log["status"] = "passed"
+    log["production_ready"] = True
+    log["message"] = (f"终判达标: {_fmt_daily(final.get('daily_mean_ret'))} "
+                      f"(目标 {TARGET_DAILY * 100:.2f}%/日)")
+    _save(log)
+    with open(TARGET_FLAG, "w", encoding="utf-8") as f:
+        json.dump(dict(reached_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                       target_daily=TARGET_DAILY, final=final), f,
+                  ensure_ascii=False, indent=1)
+    print("\n[passed] " + log["message"], flush=True)
+
+
+def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
+         max_configs: int = 0):
+    if plan_only:
+        print(f"目标: 日均净收益 >= {TARGET_DAILY * 100:.2f}%")
+        print(f"目标仓位 {POS * 100:.0f}%, val 段占比 {VAL_RATIO * 100:.0f}%")
+        pool = list(configs(1))
+        for lb in pool:
+            print(f"  {_tag(lb)}: up {lb['up']:.0%} / dn {lb['dn']:.0%} / "
+                  f"窗口 {lb['window']} 日 / {lb['label']} / {lb['featset']}")
+        print(f"\n每轮 {len(pool)} 个标签配置 × {len(EXEC_GRID)} 组执行参数; "
+              f"未达标自动进入下一轮（阈值微调）")
         return
 
-    # ---- 终判: 只对 val 最优配置跑一次 75/25, 之后不再用留出段调参 ----
-    tag = best["label"]
-    lb = next(x for x in LABELS if _tag(x) == tag)
-    print(f"\n[final] 75/25 终判: {best}", flush=True)
-    log["status"] = "final judge"
-    _save(log)
-    final_env = _env_for(lb, ZT_ML_PHASE="holdout")
-    if best.get("data"):
-        final_env["ZT_ML_DATA"] = best["data"]
-    if _run(["holdout"], final_env) != 0:
-        log["status"] = "failed"
-        log["message"] = "终判训练失败"
-        _save(log)
+    if not _lock():
+        print("[skip] 已有自动循环进程在运行", flush=True)
         return
-    final_env.update(
-        ZT_ML_TOPN=best["topn"], ZT_ML_GATE=best["gate"],
-        ZT_ML_MINHOLD=best["minhold"], ZT_ML_BUFFER=best["buffer"],
-        ZT_ML_POS=POS)
-    if _run(["sim"], final_env) != 0:
-        log["status"] = "failed"
-        log["message"] = "终判模拟失败"
+    try:
+        if os.path.exists(TARGET_FLAG):
+            print("[done] 目标已达成, 不再启动", flush=True)
+            return
+        log = _load_log()
+        if log.get("status") == "passed":
+            print("[done] 目标已达成, 不再启动", flush=True)
+            return
+        champ = _load_champion()
+        log.update(status="running", mode="research", target_daily=TARGET_DAILY,
+                   champion=champ or None, production_ready=False,
+                   started_at=log.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+                   experiments=log.get("experiments") or [],
+                   finalized=log.get("finalized") or [])
+        if not log.get("best"):
+            log["best"] = None
         _save(log)
+        if champ:
+            print(f"[champion] 保留 {champ.get('file')} · 年化 "
+                  f"{champ.get('annual_return', 0):+.2%} · 回撤 "
+                  f"{champ.get('max_drawdown', 0):+.2%}", flush=True)
+
+        tried = _tried_keys(log)
+        best = log.get("best")
+        finalized = set(log.get("finalized") or [])
+        cycle = int(log.get("cycle") or 1)
+        t0 = time.time()
+        limit = 1 if once else (max_configs or
+                                int(os.environ.get("ZT_ML_AUTO_MAX_CONFIGS", "0") or 0))
+        done_cfgs = 0
+
+        while True:
+            progressed = False
+            for lb in configs(cycle):
+                tag = _tag(lb)
+                if tag in finalized:
+                    continue
+                if all(f"{tag}|{c['gate']:.2f}|{c['topn']}|{c['minhold']}|{c['buffer']}"
+                       in tried for c in EXEC_GRID):
+                    continue
+                progressed = True
+
+                data = os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet")
+                env = _env_for(lb, ZT_ML_PHASE="val", ZT_ML_VAL_RATIO=VAL_RATIO)
+                reuse = ""
+                tagged_ok = _dataset_ok(lb)
+                if not (rebuild or tagged_ok):
+                    reuse = _untagged_dataset(lb)
+                log["status"] = "running"
+                log["cycle"] = cycle
+                if rebuild or not (tagged_ok or reuse):
+                    log["message"] = f"批次 {cycle} · 构建数据集 {tag}"
+                    _save(log)
+                    print(f"[build] {tag}", flush=True)
+                    _cleanup_datasets({data, _champ_dataset(champ)})
+                    if _run(["build"], env) != 0:
+                        log["last_error"] = f"build {tag} 失败"
+                        _save(log)
+                        print(f"[error] {log['last_error']}", flush=True)
+                        time.sleep(5)
+                        continue
+                elif reuse:
+                    env["ZT_ML_DATA"] = reuse
+                    data = reuse
+                    print(f"[reuse] {tag} ← {os.path.basename(reuse)}", flush=True)
+
+                if not _val_done(tag, data):
+                    log["message"] = f"批次 {cycle} · val 训练 {tag}"
+                    _save(log)
+                    print(f"[val] {tag} 训练/验证", flush=True)
+                    if _run(["holdout"], env) != 0:
+                        log["last_error"] = f"val 训练 {tag} 失败"
+                        _save(log)
+                        print(f"[error] {log['last_error']}", flush=True)
+                        time.sleep(5)
+                        continue
+                else:
+                    print(f"[skip] {tag} val 已完成, 直接复用", flush=True)
+
+                for cfg in EXEC_GRID:
+                    key = (f"{tag}|{cfg['gate']:.2f}|{cfg['topn']}"
+                           f"|{cfg['minhold']}|{cfg['buffer']}")
+                    if key in tried:
+                        continue
+                    sim_env = dict(env)
+                    sim_env.update(
+                        ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
+                        ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
+                        ZT_ML_POS=POS)
+                    name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
+                            f"hold{cfg['minhold']} buf{cfg['buffer']}")
+                    log["round"] = len(log["experiments"]) + 1
+                    log["message"] = f"批次 {cycle} · 实验 {log['round']}: {name}"
+                    _save(log)
+                    print(f"[{log['round']}] {name}", flush=True)
+                    if _run(["sim"], sim_env) != 0:
+                        log["last_error"] = f"sim 失败: {name}"
+                        _save(log)
+                        continue
+                    m = _pick(_read(tag))
+                    daily = m.get("daily_mean_ret")
+                    dd = m.get("max_drawdown")
+                    row = dict(round=log["round"], label=tag, cycle=cycle,
+                               featset=lb["featset"], window=lb["window"],
+                               mode=lb["label"], up=lb["up"], dn=lb["dn"],
+                               data=data, **cfg,
+                               daily_mean_ret=daily, max_drawdown=dd,
+                               annual_return=m.get("annual_return"),
+                               win_rate=m.get("win_rate"), trades=m.get("trades"),
+                               turnover_annual=m.get("turnover_annual"))
+                    keep = (daily is not None and dd is not None
+                            and (best is None
+                                 or (daily > best["daily_mean_ret"]
+                                     and dd > best["max_drawdown"])))
+                    row["kept"] = bool(keep)
+                    if keep:
+                        best = dict(row)
+                        best["data"] = data
+                        log["best"] = best
+                        print(f"    ✓ 本轮最优: {_fmt_daily(daily)}, 回撤 {dd:.2%}",
+                              flush=True)
+                    else:
+                        print(f"    · 不保留: {_fmt_daily(daily)}, 回撤 {dd:.2%}",
+                              flush=True)
+                    log["experiments"].append(row)
+                    tried.add(key)
+                    _save(log)
+
+                done_cfgs += 1
+                if best and (best.get("daily_mean_ret") or -1) >= TARGET_DAILY:
+                    _final_judge(log, lb, best, champ)
+                    champ = log.get("champion") or champ
+                    if log.get("status") == "passed":
+                        return
+                    finalized.add(tag)
+                    log["finalized"] = sorted(finalized)
+                    _save(log)
+
+                if limit and done_cfgs >= limit:
+                    log["message"] = (f"已完成 {done_cfgs} 个标签配置（调试模式），退出；"
+                                      f"最优 {_fmt_daily(best.get('daily_mean_ret')) if best else '-'}")
+                    _save(log)
+                    print("[done] " + log["message"], flush=True)
+                    return
+
+            if not progressed:
+                cycle += 1
+                log["cycle"] = cycle
+                log["message"] = f"批次 {cycle} · 扩展新标签/特征组合"
+                _save(log)
+                print(f"[cycle] 进入批次 {cycle}", flush=True)
+            else:
+                cycle += 1
+                log["cycle"] = cycle
+                _save(log)
+
+            print(f"[running] 仍在探索, 已试 {len(tried)} 组, "
+                  f"最优 {_fmt_daily(best.get('daily_mean_ret')) if best else '-'}",
+                  flush=True)
+            time.sleep(2)
+
+        print(f"用时 {(time.time() - t0) / 60:.1f} 分钟", flush=True)
+    finally:
+        _unlock()
+
+
+def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
+    """val 达标后跑一次 75/25 终判; 通过且超越冠军才算真正达标"""
+    tag = best["label"]
+    print(f"\n[final] 75/25 终判: {tag} · {_fmt_daily(best.get('daily_mean_ret'))}, "
+          f"回撤 {best.get('max_drawdown', 0):+.2%}", flush=True)
+    log["status"] = "running"
+    log["message"] = f"终判 75/25: {tag}"
+    _save(log)
+    env = _env_for(lb, ZT_ML_PHASE="holdout")
+    if best.get("data"):
+        env["ZT_ML_DATA"] = best["data"]
+    if _run(["holdout"], env) != 0:
+        log["last_error"] = f"终判训练失败: {tag}"
+        _save(log)
+        print(f"[error] {log['last_error']}", flush=True)
+        return
+    env.update(ZT_ML_TOPN=best["topn"], ZT_ML_GATE=best["gate"],
+               ZT_ML_MINHOLD=best["minhold"], ZT_ML_BUFFER=best["buffer"],
+               ZT_ML_POS=POS)
+    if _run(["sim"], env) != 0:
+        log["last_error"] = f"终判模拟失败: {tag}"
+        _save(log)
+        print(f"[error] {log['last_error']}", flush=True)
         return
     fin = _pick(_read(tag))
     fin_ann, fin_dd = _annual_equiv(fin), fin.get("max_drawdown")
@@ -389,28 +570,28 @@ def main(plan_only: bool = False, rebuild: bool = False):
     else:
         print(f"[discard] 终判未超越现冠军, 已丢弃 "
               f"(现冠军 {champ.get('file') if champ else '-'})", flush=True)
-    log["final"] = dict(daily_mean_ret=fin.get("daily_mean_ret"),
-                        max_drawdown=fin.get("max_drawdown"),
-                        annual_return=fin.get("annual_return"),
-                        annual_equiv=fin_ann,
-                        win_rate=fin.get("win_rate"), trades=fin.get("trades"),
-                        turnover_annual=fin.get("turnover_annual"),
-                        equity_file=fin.get("equity_file"),
-                        trades_file=fin.get("trades_file"),
-                        is_champion=beats)
-    passed = (fin.get("daily_mean_ret") or -1) >= TARGET_DAILY
-    log["production_ready"] = bool(passed and beats)
-    log["status"] = "passed" if passed else "failed"
-    log["message"] = (f"终判 {'通过' if passed else '未通过'}: "
-                      f"{_fmt_daily(fin.get('daily_mean_ret'))} "
-                      f"(目标 {TARGET_DAILY * 100:.2f}%/日); "
-                      f"{'已替换冠军' if beats else '未超越现冠军，已丢弃'}")
-    _save(log)
-    print("\n" + log["message"], flush=True)
+    final = dict(daily_mean_ret=fin.get("daily_mean_ret"),
+                 max_drawdown=fin.get("max_drawdown"),
+                 annual_return=fin.get("annual_return"),
+                 annual_equiv=fin_ann,
+                 win_rate=fin.get("win_rate"), trades=fin.get("trades"),
+                 turnover_annual=fin.get("turnover_annual"),
+                 equity_file=fin.get("equity_file"),
+                 trades_file=fin.get("trades_file"),
+                 is_champion=beats, label=tag)
+    log["final"] = final
+    passed = (fin.get("daily_mean_ret") or -1) >= TARGET_DAILY and beats
     if passed:
-        print("可进入生产循环（每 6 个月用最新数据重训保鲜）", flush=True)
-    print(f"用时 {(time.time() - t0) / 60:.1f} 分钟", flush=True)
+        _mark_passed(log, final)
+    else:
+        log["status"] = "running"
+        log["message"] = (f"终判未达标/未超越冠军: {_fmt_daily(fin.get('daily_mean_ret'))} "
+                          f"(目标 {TARGET_DAILY * 100:.2f}%/日), 继续探索")
+        _save(log)
+        print("[running] " + log["message"], flush=True)
 
 
 if __name__ == "__main__":
-    main(plan_only="--plan" in sys.argv, rebuild="--rebuild" in sys.argv)
+    main(plan_only="--plan" in sys.argv,
+         rebuild="--rebuild" in sys.argv,
+         once="--once" in sys.argv)

@@ -118,16 +118,22 @@ def render(lang: str = "zh"):
         tgt = float(auto.get("target_daily", 0.01) or 0.01)
         bst = auto.get("best") or {}
         fin = auto.get("final") or {}
-        badge = {"passed": "✅", "failed": "❌"}.get(auto.get("status"), "⏳")
+        stt = auto.get("status", "-")
+        badge = {"passed": "✅", "failed": "❌", "error": "❌"}.get(stt, "⏳")
         st.caption(T(
-            f"{badge} 自动循环 {auto.get('status', '-')} · 轮次 {auto.get('round', '-')} · "
-            f"目标 {tgt * 100:.2f}%/日 · 本轮最优候选 {_pct(bst.get('daily_mean_ret'), 3)}/日 · "
-            f"终判 {_pct(fin.get('daily_mean_ret'), 3)}/日",
-            f"{badge} Auto loop {auto.get('status', '-')} · round {auto.get('round', '-')} · "
-            f"target {tgt * 100:.2f}%/day · best candidate {_pct(bst.get('daily_mean_ret'), 3)}/day · "
-            f"final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
+            f"{badge} 研究循环 {stt} · 批次 {auto.get('cycle', '-')} · "
+            f"已试 {auto.get('round', '-')} 组 · 目标 {tgt * 100:.2f}%/日 · "
+            f"当前最优 {_pct(bst.get('daily_mean_ret'), 3)}/日 "
+            f"({bst.get('label') or '-'}) · 终判 {_pct(fin.get('daily_mean_ret'), 3)}/日",
+            f"{badge} Research loop {stt} · cycle {auto.get('cycle', '-')} · "
+            f"tried {auto.get('round', '-')} · target {tgt * 100:.2f}%/day · "
+            f"best {_pct(bst.get('daily_mean_ret'), 3)}/day "
+            f"({bst.get('label') or '-'}) · final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
         if auto.get("message"):
             st.caption(auto["message"])
+        if auto.get("last_error"):
+            st.caption(T(f"最近一次异常: {auto['last_error']}（循环会自动重试）",
+                         f"Last error: {auto['last_error']} (auto retry)"))
 
     champ = _load("ml_tb_champion.json") or {}
     champ_file = champ.get("file") if champ else ""

@@ -38,6 +38,7 @@ OUT_DIR = os.path.dirname(DB)
 TAG = os.environ.get("ZT_ML_TAG", "")                    # 输出后缀, 如 w10_cont
 WINDOW = int(os.environ.get("ZT_ML_WINDOW", "5"))        # 预测/持有窗口（交易日）
 LABEL_MODE = os.environ.get("ZT_ML_LABEL", "cont")       # cont=连续max_ret; triple=三重障碍
+FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+龙虎榜/涨停事件/估值/业绩
 UP_PCT = float(os.environ.get("ZT_ML_UP", "0.10"))       # 止盈阈值
 DN_PCT = float(os.environ.get("ZT_ML_DN", "0.06"))       # 止损阈值
 TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
@@ -73,7 +74,7 @@ MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
 # 与引擎对齐的可得特征（训练/推理同口径）
 # 预筛(§6.6): 已剔除 is_star（is_main==1 后恒 0）与 log_close（与 ma*_dev 共线）。
-FEATURES = [
+FEATURES_V1 = [
     "pct", "pct_lag", "ret_5", "ret_10", "ret_20", "ret_60", "ret_120", "ret_250",
     "amp", "amp5", "amp20", "amp_ratio",
     "ma5_dev", "ma10_dev", "ma20_dev", "ma60_dev", "ma120_dev",
@@ -95,6 +96,15 @@ FEATURES = [
     # 已剔除: first_surge(与 vr5 代数等价)、turn_accel(IC≈0)、low_pos(与 pos120 共线)
     "vr5", "vp_state",
 ]
+
+# v2 扩展特征: 涨停事件强度 / 估值与换手分位 / 市场情绪
+# 注: zt_toplist / zt_express / zt_forecast 的代码字段在库中为空, 无法按股票关联, 暂不纳入
+FEATURES_V2 = [
+    "streak", "one_price20", "lu_cnt20", "lu_cnt60", "first_board20", "high_streak20",
+    "pe_rank", "pb_rank", "mv_rank", "turn_rank", "turn_z20",
+    "env_up_z20", "env_star_ratio",
+]
+FEATURES = FEATURES_V1 + (FEATURES_V2 if FEATSET == "v2" else [])
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [
@@ -138,6 +148,31 @@ def _is_main(sym: pd.Series) -> np.ndarray:
     return (~pure.str.startswith(("30", "688", "689", "8", "4", "92"))).to_numpy()
 
 
+def _add_v2_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v2 扩展特征: 涨停事件强度、估值/换手分位、市场情绪"""
+    df["streak"] = pd.to_numeric(df["streak"], errors="coerce").fillna(0).astype("float32")
+    one = (pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0) > 0)
+    df["_one"] = one.astype("float32")
+    df["_lu"] = (df["streak"] > 0).astype("float32")
+    df["_first"] = (df["streak"] == 1).astype("float32")
+    g = df.groupby("symbol", sort=False)
+    df["one_price20"] = g["_one"].transform(lambda s: s.rolling(20, min_periods=5).sum())
+    df["lu_cnt20"] = g["_lu"].transform(lambda s: s.rolling(20, min_periods=5).sum())
+    df["lu_cnt60"] = g["_lu"].transform(lambda s: s.rolling(60, min_periods=10).sum())
+    df["first_board20"] = g["_first"].transform(lambda s: s.rolling(20, min_periods=5).sum())
+    df["high_streak20"] = g["streak"].transform(lambda s: s.rolling(20, min_periods=5).max())
+    tma = g["turn"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    tsd = g["turn"].transform(lambda s: s.rolling(20, min_periods=5).std())
+    df["turn_z20"] = ((df["turn"] - tma) / tsd.replace(0, np.nan)).astype("float32")
+    df = df.drop(columns=["_one", "_lu", "_first"])
+
+    for src, dst in (("pe_ttm", "pe_rank"), ("pb", "pb_rank"),
+                     ("circ_mv", "mv_rank"), ("turnover_rate", "turn_rank")):
+        v = pd.to_numeric(df[src], errors="coerce")
+        df[dst] = v.groupby(df["date"]).rank(pct=True).astype("float32")
+    return df
+
+
 def build():
     t0 = time.time()
     _status(running=True, stage="build", progress=5, message="读取研究库行情")
@@ -151,14 +186,15 @@ def build():
     print(f"  {len(bars)} 行 / {bars.symbol.nunique()} 标的", flush=True)
 
     lim = pd.read_sql(
-        "SELECT symbol,date,is_one_price FROM zt_limit_up_events", c)
+        "SELECT symbol,date,is_one_price,streak FROM zt_limit_up_events", c)
     lim["date"] = lim["date"].astype(str)
     lim = lim.drop_duplicates(["symbol", "date"])
-    basic = pd.read_sql("SELECT symbol,date,circ_mv FROM zt_daily_basic", c)
+    basic = pd.read_sql(
+        "SELECT symbol,date,circ_mv,turnover_rate,pe_ttm,pb FROM zt_daily_basic", c)
     basic["date"] = basic["date"].astype(str)
     basic = basic.drop_duplicates(["symbol", "date"])
     env = pd.read_sql(
-        "SELECT date,up_count,max_streak FROM zt_market_daily", c)
+        "SELECT date,up_count,max_streak,star_count,st_count FROM zt_market_daily", c)
     env["date"] = env["date"].astype(str)
     c.close()
 
@@ -167,15 +203,21 @@ def build():
     env["env_up_ma5"] = env["up_count"].rolling(5, min_periods=2).mean()
     env["env_up_ma20"] = env["up_count"].rolling(20, min_periods=5).mean()
     env["env_up_ratio"] = env["up_count"] / env["env_up_ma20"].replace(0, np.nan)
+    env["env_up_z20"] = ((env["up_count"] - env["env_up_ma20"])
+                         / env["up_count"].rolling(20, min_periods=5).std()
+                         .replace(0, np.nan))
+    env["env_star_ratio"] = env["star_count"] / env["up_count"].replace(0, np.nan)
     env = env.rename(columns={"up_count": "env_up", "max_streak": "env_max_streak"})
-    env = env[["date", "env_up", "env_max_streak", "env_up_ma5", "env_up_ratio"]]
+    env = env[["date", "env_up", "env_max_streak", "env_up_ma5", "env_up_ratio",
+               "env_up_z20", "env_star_ratio"]]
     env = env.shift(1).assign(date=env["date"])
 
     print("合并事件/市值/情绪...", flush=True)
     df = bars.merge(lim, on=["symbol", "date"], how="left")
     df = df.merge(basic, on=["symbol", "date"], how="left")
     df = df.merge(env, on="date", how="left")
-    del bars, lim, basic
+    del bars, lim, basic, env
+
 
     df["is_one_price"] = pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0)
     df["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").fillna(0).astype("int8")
@@ -295,6 +337,11 @@ def build():
     vp[(_turn > 5) & (_vr < 2)] = -2.0                               # 规则4 陷阱
     df["vp_state"] = vp
 
+    if FEATSET == "v2":
+        print("计算扩展特征（涨停事件/估值分位/市场情绪）...", flush=True)
+        df = _add_v2_features(df)
+        g = df.groupby("symbol", sort=False)
+
     print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
     g = df.groupby("symbol", sort=False)
     W = WINDOW
@@ -387,7 +434,7 @@ def build():
     out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
     out.to_parquet(DATA_PARQ, index=False)
     with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
-        json.dump(dict(tag=TAG, window=WINDOW, label=LABEL_MODE,
+        json.dump(dict(tag=TAG, window=WINDOW, label=LABEL_MODE, featset=FEATSET,
                        up=UP_PCT, dn=DN_PCT, rows=int(len(out)),
                        start=str(out["date"].min()), end=str(out["date"].max())),
                   f, ensure_ascii=False, indent=1)
