@@ -521,9 +521,9 @@ env ZT_ML_TAG=w20_cont ZT_ML_WINDOW=20 ZT_ML_UP=0.10 ZT_ML_DN=0.06 python zt_ml_
 ### 18.1 配置池与批次
 
 - 标签维度：窗口 `3/5/10/20/30` × `cont`（连续 max_ret）/ `triple`（三重障碍）× 涨跌阈值 6 组。
-- 特征维度：`ZT_ML_FEATSET=v1`（基础量价）/ `v2`（扩展特征，见 18.2）。
+- 特征维度：`ZT_ML_FEATSET=v1`（基础量价）/ `v2`（扩展特征，见 18.2）/ `v3`（首板回调 + Alpha158 衍生 + 炸板率，见 18.2）。
 - 执行维度：gate × top_n × min_hold 共 8 组（复用同一模型，只重跑组合模拟）。
-- 每轮 120 个标签配置；一轮跑完自动进入下一轮并微调 up/dn，循环永不结束；已试配置写入 `ml_tb_auto.json` 支持断点续跑。
+- 每轮 180 个标签配置（5 窗口 × 2 标签 × 3 特征集 × 6 组阈值）；一轮跑完自动进入下一轮并微调 up/dn，循环永不结束；已试配置写入 `ml_tb_auto.json` 支持断点续跑。
 - 未达标状态保持 `running`（页面显示「研究循环运行中」），只有真实异常才写 `error` 并自动重试。
 
 ### 18.2 v2 扩展特征（均防未来函数）
@@ -535,6 +535,21 @@ env ZT_ML_TAG=w20_cont ZT_ML_WINDOW=20 ZT_ML_UP=0.10 ZT_ML_DN=0.06 python zt_ml_
 | 市场情绪 | `env_up_z20 / env_star_ratio` | 涨停家数 z-score、创业板涨停占比 |
 
 > 说明：`zt_toplist`（龙虎榜）、`zt_express`（快报）、`zt_forecast`（预告）三张表的 `ts_code` 字段在库中全为空，无法按股票关联，因此暂不纳入；待数据源修复后再加入（代码位置已预留说明）。
+
+#### v3 扩展特征（2026-12-06 联网调研后新增，`ZT_ML_FEATSET=v3`，含 v2 全部特征）
+
+调研来源：
+- 华安证券《涨停板背后的Alpha：首板回调策略的系统化探索与实证》(2026-03)：首板回调、炸板率、情绪周期五阶段；一字板排除、回调上限 +3%。
+- Qlib 官方 Alpha158 因子集（KBar / RSV / RSQR / CNTD / SUMD / VSUMD / WVMA 等）。
+- 公开实现参考：`py-alpha-lib`（GTJA Alpha191）、arXiv 2507.07107 的 Alpha101 A 股有效子集。
+
+| 组 | 特征 | 说明 |
+|---|---|---|
+| 首板回调 | `days_since_lu / lu_ret_since / lu_turn_ratio / lu_amt_ratio` | 距最近涨停天数、涨停后累计收益、涨停日换手/成交额相对 20 日均值（涨停质量） |
+| Alpha158 衍生 | `days_since_high20 / rsvr20 / sumd20 / vstd20` | 距 20 日最高点天数、RSV(20)、20 日涨跌强度差、成交量波动率 |
+| 市场情绪 | `env_fail_ratio / env_fail_ma5 / env_up_chg3` | 全市场炸板率、炸板率 5 日均、涨停家数 3 日变化（均 T-1 口径） |
+
+> 防未来函数：涨停事件来自 T 日收盘后数据（T+1 才入场）；市场级指标统一 `shift(1)`。安全验证见本地合成数据脚本。
 
 ### 18.3 常驻与运维
 

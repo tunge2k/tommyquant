@@ -40,7 +40,7 @@ VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]
 LABEL_MODES = ["cont", "triple"]          # 连续 max_ret / 三重障碍
-FEATSETS = ["v2", "v1"]                   # v2 先试（新特征）, 再退回基础集
+FEATSETS = ["v3", "v2", "v1"]            # v3 最新特征先试, 再退 v2/v1
 UPDN = [(0.10, 0.06), (0.08, 0.05), (0.15, 0.08),
         (0.06, 0.04), (0.20, 0.10), (0.12, 0.07)]
 

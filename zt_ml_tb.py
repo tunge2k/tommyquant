@@ -104,7 +104,18 @@ FEATURES_V2 = [
     "pe_rank", "pb_rank", "mv_rank", "turn_rank", "turn_z20",
     "env_up_z20", "env_star_ratio",
 ]
-FEATURES = FEATURES_V1 + (FEATURES_V2 if FEATSET == "v2" else [])
+
+# v3 扩展特征: 首板回调 / Alpha158 衍生 / 炸板率等情绪指标
+# 来源: 华安证券《涨停板背后的Alpha: 首板回调策略》(2026-03)、Qlib Alpha158 因子集
+FEATURES_V3 = [
+    "days_since_lu", "lu_ret_since", "lu_turn_ratio", "lu_amt_ratio",
+    "days_since_high20", "rsvr20", "sumd20", "vstd20",
+    "env_fail_ratio", "env_fail_ma5", "env_up_chg3",
+]
+_V2_SETS = ("v2", "v3")
+FEATURES = (FEATURES_V1
+            + (FEATURES_V2 if FEATSET in _V2_SETS else [])
+            + (FEATURES_V3 if FEATSET == "v3" else []))
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [
@@ -170,6 +181,63 @@ def _add_v2_features(df: pd.DataFrame) -> pd.DataFrame:
                      ("circ_mv", "mv_rank"), ("turnover_rate", "turn_rank")):
         v = pd.to_numeric(df[src], errors="coerce")
         df[dst] = v.groupby(df["date"]).rank(pct=True).astype("float32")
+    return df
+
+
+def _add_v3_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v3 扩展特征: 首板回调 / Alpha158 衍生 / 市场炸板率（均只用 T 日及以前数据）
+
+    来源: 华安证券《涨停板背后的Alpha: 首板回调策略》(2026-03)、Qlib Alpha158。
+    """
+    sym = df["symbol"].values
+    close = df["close"]
+    lu = (df["limit_up"] == 1).to_numpy()
+    idx = np.arange(len(df), dtype="float64")
+    g = df.groupby("symbol", sort=False)
+
+    # 距最近一次涨停天数 / 涨停后累计收益 / 涨停当日量能强度（首板回调核心变量）
+    lu_idx = pd.Series(np.where(lu, idx, np.nan)).groupby(sym, sort=False).ffill()
+    df["days_since_lu"] = (idx - lu_idx).clip(upper=60).astype("float32")
+    lu_close = close.where(lu).groupby(sym, sort=False).ffill()
+    df["lu_ret_since"] = (close / lu_close - 1).astype("float32")
+    amt20 = g["amount"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    lu_turn = df["turn"].where(lu).groupby(sym, sort=False).ffill()
+    df["lu_turn_ratio"] = (lu_turn / df["turn20"].replace(0, np.nan)).astype("float32")
+    lu_amt = df["amount"].where(lu).groupby(sym, sort=False).ffill()
+    df["lu_amt_ratio"] = (lu_amt / amt20.replace(0, np.nan)).astype("float32")
+
+    # 距 20 日最高点的交易日数（0=当日创新高，越大越久未创新高）
+    hmax = g["high"].transform(lambda s: s.rolling(20, min_periods=5).max())
+    dist = pd.Series(np.nan, index=df.index, dtype="float64")
+    for k in range(20):
+        m = dist.isna() & (g["high"].shift(k) >= hmax)
+        dist[m] = k
+    df["days_since_high20"] = (dist / 20.0).astype("float32")
+
+    # Alpha158 衍生: RSV20 / 涨跌强度差 / 成交量波动
+    lmin20 = g["low"].transform(lambda s: s.rolling(20, min_periods=5).min())
+    rmax20 = g["high"].transform(lambda s: s.rolling(20, min_periods=5).max())
+    df["rsvr20"] = ((close - lmin20) / (rmax20 - lmin20).replace(0, np.nan)).astype("float32")
+    up_gain = g["pct"].transform(
+        lambda s: s.clip(lower=0).rolling(20, min_periods=5).sum())
+    dn_loss = g["pct"].transform(
+        lambda s: (-s.clip(upper=0)).rolling(20, min_periods=5).sum())
+    df["sumd20"] = ((up_gain - dn_loss) / (up_gain + dn_loss).replace(0, np.nan)).astype("float32")
+    vma20 = g["volume"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    vstd20 = g["volume"].transform(lambda s: s.rolling(20, min_periods=5).std())
+    df["vstd20"] = (vstd20 / vma20.replace(0, np.nan)).astype("float32")
+
+    # 市场情绪（T-1 口径）: 炸板率 / 炸板率 5 日均 / 涨停家数 3 日变化
+    day = pd.DataFrame({"fail": df.groupby("date")["limit_fail"].sum(),
+                        "up": df.groupby("date")["limit_up"].sum()}).sort_index()
+    up = day["up"].astype("float64")
+    fr = day["fail"].astype("float64") / (day["fail"] + up).replace(0, np.nan)
+    day["env_fail_ratio"] = fr
+    day["env_fail_ma5"] = fr.rolling(5, min_periods=2).mean()
+    day["env_up_chg3"] = up / up.shift(3).replace(0, np.nan) - 1
+    day = day.shift(1)
+    for col in ("env_fail_ratio", "env_fail_ma5", "env_up_chg3"):
+        df[col] = df["date"].map(day[col]).astype("float32")
     return df
 
 
@@ -337,9 +405,13 @@ def build():
     vp[(_turn > 5) & (_vr < 2)] = -2.0                               # 规则4 陷阱
     df["vp_state"] = vp
 
-    if FEATSET == "v2":
+    if FEATSET in _V2_SETS:
         print("计算扩展特征（涨停事件/估值分位/市场情绪）...", flush=True)
         df = _add_v2_features(df)
+        g = df.groupby("symbol", sort=False)
+    if FEATSET == "v3":
+        print("计算 v3 扩展特征（首板回调/Alpha158/炸板率）...", flush=True)
+        df = _add_v3_features(df)
         g = df.groupby("symbol", sort=False)
 
     print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
