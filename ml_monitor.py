@@ -51,8 +51,30 @@ def _latest_file(prefix: str, suffix: str) -> str:
     return best
 
 
-def _latest_result_name() -> str:
-    return _latest_file("ml_tb_result", ".json") or "ml_tb_result.json"
+def _result_names() -> list:
+    """所有训练结果文件, 按 mtime 从新到旧"""
+    items = []
+    try:
+        for n in os.listdir(_research_dir()):
+            if n.startswith("ml_tb_result") and n.endswith(".json"):
+                items.append((os.path.getmtime(os.path.join(_research_dir(), n)), n))
+    except OSError:
+        pass
+    return [n for _, n in sorted(items, reverse=True)]
+
+
+def _has_sim(res: dict) -> bool:
+    """结果里是否已有完整组合回测（训练刚结束、sim 未跑时不完整）"""
+    m = (res or {}).get("sim_gated") or (res or {}).get("sim") or {}
+    return bool(m) and m.get("trades") is not None
+
+
+def _mtime(name: str) -> str:
+    try:
+        return datetime.fromtimestamp(
+            os.path.getmtime(os.path.join(_research_dir(), name))).strftime("%m-%d %H:%M")
+    except OSError:
+        return "-"
 
 
 def _pct(v, nd=2):
@@ -104,22 +126,42 @@ def render(lang: str = "zh"):
         if auto.get("message"):
             st.caption(auto["message"])
 
-    res_name = _latest_result_name()
+    names = _result_names()
+    res_name = names[0] if names else "ml_tb_result.json"
     res = _load(res_name) or {}
+    if names and not _has_sim(res):
+        # 最新训练已完成但 sim 还没跑完: 回退到最近一次完整回测, 避免整屏 "-" 像卡死
+        done = [n for n in names if _has_sim(_load(n) or {})]
+        if done:
+            st.info(T(
+                f"最新训练 {res_name}（{_mtime(res_name)}）已完成，组合模拟尚未结束；"
+                f"下方先显示最近一次完整回测 {done[0]}（{_mtime(done[0])}）。",
+                f"Latest run {res_name} ({_mtime(res_name)}) finished training, "
+                f"simulation still pending; showing the last completed result "
+                f"{done[0]} ({_mtime(done[0])})."))
+            res_name = done[0]
+            res = _load(res_name) or {}
+        else:
+            st.info(T("最新训练已完成，正在跑组合模拟，结果出来后本页自动更新。",
+                      "Training finished, simulation running. This page updates when done."))
     sim = res.get("sim_gated") or res.get("sim") or {}
     split = res.get("split", {})
     if res:
-        _mt = datetime.fromtimestamp(
-            os.path.getmtime(os.path.join(_research_dir(), res_name))).strftime("%m-%d %H:%M")
-        st.caption(T(f"结果文件: {res_name} · {_mt}", f"Result file: {res_name} · {_mt}"))
+        st.caption(T(f"结果文件: {res_name} · {_mtime(res_name)}",
+                     f"Result file: {res_name} · {_mtime(res_name)}"))
     if split:
-        st.caption(T(f"训练截止 {split.get('train_end')} / 回测起点 {split.get('test_start')}",
-                     f"train end {split.get('train_end')} / OOS start {split.get('test_start')}"))
+        _ph = split.get("phase") or "holdout"
+        st.caption(T(f"[{_ph}] 训练截止 {split.get('train_end')} / 回测起点 {split.get('test_start')}",
+                     f"[{_ph}] train end {split.get('train_end')} / OOS start {split.get('test_start')}"))
 
     if not res:
         st.warning(T("暂无训练结果。请先在容器内运行：",
                      "No result yet. Run inside the container:"))
         st.code("docker exec -it tommyquant python /app/zt_ml_tb.py all", language="bash")
+        return
+    if not sim:
+        st.warning(T("该结果还没有组合回测（sim）数据，请等待自动循环跑完或手动执行 sim。",
+                     "No simulation attached yet; wait for the auto loop or run sim."))
         return
 
     c = st.columns(5)

@@ -91,6 +91,17 @@ def _untagged_dataset(label: dict) -> str:
         return ""
 
 
+def _val_done(tag: str, data_path: str) -> bool:
+    """上次已在 val 段训练完（结果晚于数据集）则跳过重训, 便于中断后续跑"""
+    p = os.path.join(OUT_DIR, f"ml_tb_result_{tag}.json")
+    if not (os.path.exists(p) and data_path and os.path.exists(data_path)):
+        return False
+    res = _read(tag)
+    if res.get("phase") != "val" or not res.get("split"):
+        return False
+    return os.path.getmtime(p) >= os.path.getmtime(data_path)
+
+
 def _env_for(label: dict, **extra) -> dict:
     env = dict(
         ZT_ML_TAG=_tag(label),
@@ -116,7 +127,7 @@ def _save(log: dict):
 def _run(args: list, env_extra: dict) -> int:
     """子进程执行 zt_ml_tb.py, 输出追加到 ml_auto.log（容器页面可看）"""
     env = dict(os.environ)
-    env.update(env_extra)
+    env.update({k: str(v) for k, v in env_extra.items()})
     cmd = [sys.executable, "-X", "utf8", os.path.join(HERE, "zt_ml_tb.py")] + args
     with open(AUTO_STDOUT, "a", encoding="utf-8") as f:
         f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {' '.join(cmd)}\n")
@@ -186,12 +197,16 @@ def main(plan_only: bool = False, rebuild: bool = False):
             label_env["ZT_ML_DATA"] = reuse
             print(f"[reuse] {tag} ← ml_tb_dataset.parquet", flush=True)
 
-        print(f"[val] {tag} 训练/验证", flush=True)
-        log["status"] = f"val train {tag}"
-        _save(log)
-        if _run(["holdout"], label_env) != 0:
-            print(f"训练失败: {tag}", flush=True)
-            continue
+        data_path = (reuse or os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet"))
+        if _val_done(tag, data_path):
+            print(f"[skip] {tag} val 训练已完成, 直接复用", flush=True)
+        else:
+            print(f"[val] {tag} 训练/验证", flush=True)
+            log["status"] = f"val train {tag}"
+            _save(log)
+            if _run(["holdout"], label_env) != 0:
+                print(f"训练失败: {tag}", flush=True)
+                continue
 
         for cfg in EXEC_GRID:
             rounds += 1
