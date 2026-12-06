@@ -37,20 +37,6 @@ def _load(name):
         return None
 
 
-def _latest_file(prefix: str, suffix: str) -> str:
-    """按 mtime 取研究目录下最新的匹配文件, 兼容带 tag 后缀的实验结果"""
-    best, best_t = "", -1.0
-    try:
-        for n in os.listdir(_research_dir()):
-            if n.startswith(prefix) and n.endswith(suffix):
-                t = os.path.getmtime(os.path.join(_research_dir(), n))
-                if t > best_t:
-                    best, best_t = n, t
-    except OSError:
-        pass
-    return best
-
-
 def _result_names() -> list:
     """所有训练结果文件, 按 mtime 从新到旧"""
     items = []
@@ -75,6 +61,23 @@ def _mtime(name: str) -> str:
             os.path.getmtime(os.path.join(_research_dir(), name))).strftime("%m-%d %H:%M")
     except OSError:
         return "-"
+
+
+def _trades_for(res_name: str, sim: dict) -> str:
+    """只取当前结果自己的交易明细, 绝不回退到其它实验的文件"""
+    t = sim.get("trades_file")
+    if t and os.path.exists(os.path.join(_research_dir(), t)):
+        return t
+    tag = ""
+    if res_name.startswith("ml_tb_result") and res_name.endswith(".json"):
+        tag = res_name[len("ml_tb_result"):-len(".json")]
+    gated = sim.get("gate") is not None
+    cands = ([f"ml_tb_trades{tag}_gated.csv"] if gated else []) + \
+            [f"ml_tb_trades{tag}.csv", f"ml_tb_trades{tag}_gated.csv"]
+    for n in cands:
+        if os.path.exists(os.path.join(_research_dir(), n)):
+            return n
+    return ""
 
 
 def _pct(v, nd=2):
@@ -269,10 +272,13 @@ def render(lang: str = "zh"):
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
     with tab3:
-        tname = sim.get("trades_file") or _latest_file("ml_tb_trades", ".csv")
+        tname = _trades_for(res_name, sim)
         trd = _load(tname) if tname else None
         if trd is None or not len(trd):
-            st.info(T("尚未生成交易明细（先运行 sim）。", "Trades not generated yet."))
+            st.info(T("当前展示的结果没有逐笔交易明细（旧结果文件已清理，或尚未运行 sim）。",
+                      "No trade log for the displayed result (old artifacts removed or sim not run)."))
+            st.caption(T("为避免与上方指标混淆，不会拿其它实验的成交来充数。",
+                         "Trades from other experiments are not shown here."))
             st.code("docker exec -it tommyquant python /app/zt_ml_tb.py sim", language="bash")
         else:
             st.caption(T(f"逐笔明细: {tname}", f"Trade log: {tname}"))
