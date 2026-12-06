@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
 OUT_DIR = os.path.dirname(DB)
 AUTO_LOG = os.path.join(OUT_DIR, "ml_tb_auto.json")
+CHAMPION = os.path.join(OUT_DIR, "ml_tb_champion.json")   # 当前保留的冠军模型
 AUTO_STDOUT = os.path.join(OUT_DIR, "ml_auto.log")
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
 MAX_ROUNDS = int(os.environ.get("ZT_ML_AUTO_ROUNDS", "30"))
@@ -158,6 +159,73 @@ def _fmt_daily(v) -> str:
         return "-"
 
 
+def _annual_equiv(m: dict):
+    """统一成年化口径: 有日均收益则按复利折算, 否则用年化字段（旧结果）"""
+    d = m.get("daily_mean_ret")
+    if d is not None:
+        try:
+            return float((1.0 + float(d)) ** 252 - 1.0)
+        except (TypeError, ValueError):
+            pass
+    a = m.get("annual_return")
+    return float(a) if a is not None else None
+
+
+def _champ_from(m: dict, file: str, label: str = "") -> dict:
+    return dict(file=file, label=m.get("tag") or label, phase="holdout",
+                annual_return=m.get("annual_return"),
+                annual_equiv=_annual_equiv(m),
+                daily_mean_ret=m.get("daily_mean_ret"),
+                max_drawdown=m.get("max_drawdown"),
+                win_rate=m.get("win_rate"), trades=m.get("trades"),
+                turnover_annual=m.get("turnover_annual"),
+                equity_file=m.get("equity_file"), trades_file=m.get("trades_file"),
+                saved_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def _save_champion(champ: dict):
+    tmp = CHAMPION + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(champ, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, CHAMPION)
+
+
+def _load_champion() -> dict:
+    """读取冠军; 首次运行时从历史完整回测里挑最优（收益高、回撤浅）"""
+    if os.path.exists(CHAMPION):
+        try:
+            with open(CHAMPION, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    best = None
+    try:
+        names = [n for n in os.listdir(OUT_DIR)
+                 if n.startswith("ml_tb_result") and n.endswith(".json")]
+    except OSError:
+        return {}
+    for n in names:
+        path = os.path.join(OUT_DIR, n)
+        try:
+            with open(path, encoding="utf-8") as f:
+                r = json.load(f)
+        except Exception:
+            continue
+        if r.get("phase") == "val":          # val 段只用于调参, 不能当冠军
+            continue
+        m = _pick(r)
+        if not m or m.get("trades") is None:
+            continue
+        ann, dd = _annual_equiv(m), m.get("max_drawdown")
+        if ann is None or dd is None:
+            continue
+        if best is None or (ann, dd) > (best["annual_equiv"], best["max_drawdown"]):
+            best = _champ_from(m, n)
+    if best:
+        _save_champion(best)
+    return best or {}
+
+
 def main(plan_only: bool = False, rebuild: bool = False):
     if plan_only:
         print(f"目标: 日均净收益 >= {TARGET_DAILY * 100:.2f}%")
@@ -173,10 +241,16 @@ def main(plan_only: bool = False, rebuild: bool = False):
         return
 
     t0 = time.time()
+    champ = _load_champion()
     log = dict(status="running", target_daily=TARGET_DAILY, max_rounds=MAX_ROUNDS,
                plan=dict(labels=[_tag(x) for x in LABELS], exec_grid=EXEC_GRID),
-               experiments=[], best=None, final=None, production_ready=False)
+               experiments=[], best=None, champion=champ or None,
+               final=None, production_ready=False)
     _save(log)
+    if champ:
+        print(f"[champion] 保留 {champ.get('file')} · 年化 "
+              f"{champ.get('annual_return', 0):+.2%} · 回撤 "
+              f"{champ.get('max_drawdown', 0):+.2%}", flush=True)
     rounds = 0
     best = None
 
@@ -286,19 +360,36 @@ def main(plan_only: bool = False, rebuild: bool = False):
         _save(log)
         return
     fin = _pick(_read(tag))
+    fin_ann, fin_dd = _annual_equiv(fin), fin.get("max_drawdown")
+    beats = bool(fin_ann is not None and fin_dd is not None
+                 and (not champ
+                      or (fin_ann > champ["annual_equiv"]
+                          and fin_dd > champ["max_drawdown"])))
+    if beats:
+        champ = _champ_from(fin, f"ml_tb_result_{tag}.json", label=tag)
+        _save_champion(champ)
+        log["champion"] = champ
+        print(f"[champion] 新冠军 {tag}: 年化 {champ['annual_return']:+.2%} · "
+              f"回撤 {champ['max_drawdown']:+.2%}", flush=True)
+    else:
+        print(f"[discard] 终判未超越现冠军, 已丢弃 "
+              f"(现冠军 {champ.get('file') if champ else '-'})", flush=True)
     log["final"] = dict(daily_mean_ret=fin.get("daily_mean_ret"),
                         max_drawdown=fin.get("max_drawdown"),
                         annual_return=fin.get("annual_return"),
+                        annual_equiv=fin_ann,
                         win_rate=fin.get("win_rate"), trades=fin.get("trades"),
                         turnover_annual=fin.get("turnover_annual"),
                         equity_file=fin.get("equity_file"),
-                        trades_file=fin.get("trades_file"))
+                        trades_file=fin.get("trades_file"),
+                        is_champion=beats)
     passed = (fin.get("daily_mean_ret") or -1) >= TARGET_DAILY
-    log["production_ready"] = bool(passed)
+    log["production_ready"] = bool(passed and beats)
     log["status"] = "passed" if passed else "failed"
     log["message"] = (f"终判 {'通过' if passed else '未通过'}: "
                       f"{_fmt_daily(fin.get('daily_mean_ret'))} "
-                      f"(目标 {TARGET_DAILY * 100:.2f}%/日)")
+                      f"(目标 {TARGET_DAILY * 100:.2f}%/日); "
+                      f"{'已替换冠军' if beats else '未超越现冠军，已丢弃'}")
     _save(log)
     print("\n" + log["message"], flush=True)
     if passed:

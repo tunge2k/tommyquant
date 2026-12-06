@@ -118,37 +118,75 @@ def render(lang: str = "zh"):
         badge = {"passed": "✅", "failed": "❌"}.get(auto.get("status"), "⏳")
         st.caption(T(
             f"{badge} 自动循环 {auto.get('status', '-')} · 轮次 {auto.get('round', '-')} · "
-            f"目标 {tgt * 100:.2f}%/日 · val 最优 {_pct(bst.get('daily_mean_ret'), 3)}/日 · "
+            f"目标 {tgt * 100:.2f}%/日 · 本轮最优候选 {_pct(bst.get('daily_mean_ret'), 3)}/日 · "
             f"终判 {_pct(fin.get('daily_mean_ret'), 3)}/日",
             f"{badge} Auto loop {auto.get('status', '-')} · round {auto.get('round', '-')} · "
-            f"target {tgt * 100:.2f}%/day · best {_pct(bst.get('daily_mean_ret'), 3)}/day · "
+            f"target {tgt * 100:.2f}%/day · best candidate {_pct(bst.get('daily_mean_ret'), 3)}/day · "
             f"final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
         if auto.get("message"):
             st.caption(auto["message"])
 
+    champ = _load("ml_tb_champion.json") or {}
+    champ_file = champ.get("file") if champ else ""
     names = _result_names()
-    res_name = names[0] if names else "ml_tb_result.json"
-    res = _load(res_name) or {}
-    if names and not _has_sim(res):
-        # 最新训练已完成但 sim 还没跑完: 回退到最近一次完整回测, 避免整屏 "-" 像卡死
-        done = [n for n in names if _has_sim(_load(n) or {})]
-        if done:
-            st.info(T(
-                f"最新训练 {res_name}（{_mtime(res_name)}）已完成，组合模拟尚未结束；"
-                f"下方先显示最近一次完整回测 {done[0]}（{_mtime(done[0])}）。",
-                f"Latest run {res_name} ({_mtime(res_name)}) finished training, "
-                f"simulation still pending; showing the last completed result "
-                f"{done[0]} ({_mtime(done[0])})."))
-            res_name = done[0]
+    latest = names[0] if names else ""
+
+    if champ_file:
+        # 冠军模式: 页面主指标永远展示“已保留模型”, 差的新实验只作为对比信息
+        res_name = champ_file
+        res = _load(res_name) or {}
+        if not res:
+            res_name = latest or res_name
             res = _load(res_name) or {}
-        else:
-            st.info(T("最新训练已完成，正在跑组合模拟，结果出来后本页自动更新。",
-                      "Training finished, simulation running. This page updates when done."))
-    sim = res.get("sim_gated") or res.get("sim") or {}
+        sim = res.get("sim_gated") or res.get("sim") or {}
+        if champ.get("daily_mean_ret") is not None:
+            sim = dict(sim)
+            sim["daily_mean_ret"] = champ["daily_mean_ret"]
+        st.caption(T(
+            f"🏆 当前保留模型: {champ.get('label') or '-'} · {res_name} · "
+            f"{champ.get('saved_at') or _mtime(res_name)} · "
+            f"年化 {_pct(champ.get('annual_return'))} · "
+            f"回撤 {_pct(champ.get('max_drawdown'))}"
+            f"（只有收益更高且回撤更低的新模型才会替换）",
+            f"🏆 Champion: {champ.get('label') or '-'} · {res_name} · "
+            f"{champ.get('saved_at') or _mtime(res_name)} · "
+            f"annual {_pct(champ.get('annual_return'))} · "
+            f"DD {_pct(champ.get('max_drawdown'))} "
+            f"(replaced only by higher return + lower DD)"))
+        if latest and latest != res_name:
+            lres = _load(latest) or {}
+            lsim = lres.get("sim_gated") or lres.get("sim") or {}
+            if lsim:
+                st.caption(T(
+                    f"本轮最新实验: {latest} · {_mtime(latest)} · "
+                    f"日均 {_pct(lsim.get('daily_mean_ret'), 3)} · "
+                    f"回撤 {_pct(lsim.get('max_drawdown'))}（未超越冠军即丢弃）",
+                    f"Latest experiment: {latest} · {_mtime(latest)} · "
+                    f"daily {_pct(lsim.get('daily_mean_ret'), 3)} · "
+                    f"DD {_pct(lsim.get('max_drawdown'))} (discarded if not better)"))
+    else:
+        res_name = latest or "ml_tb_result.json"
+        res = _load(res_name) or {}
+        if names and not _has_sim(res):
+            # 最新训练已完成但 sim 还没跑完: 回退到最近一次完整回测, 避免整屏 "-" 像卡死
+            done = [n for n in names if _has_sim(_load(n) or {})]
+            if done:
+                st.info(T(
+                    f"最新训练 {res_name}（{_mtime(res_name)}）已完成，组合模拟尚未结束；"
+                    f"下方先显示最近一次完整回测 {done[0]}（{_mtime(done[0])}）。",
+                    f"Latest run {res_name} ({_mtime(res_name)}) finished training, "
+                    f"simulation still pending; showing the last completed result "
+                    f"{done[0]} ({_mtime(done[0])})."))
+                res_name = done[0]
+                res = _load(res_name) or {}
+            else:
+                st.info(T("最新训练已完成，正在跑组合模拟，结果出来后本页自动更新。",
+                          "Training finished, simulation running. This page updates when done."))
+        sim = res.get("sim_gated") or res.get("sim") or {}
+        if res:
+            st.caption(T(f"结果文件: {res_name} · {_mtime(res_name)}",
+                         f"Result file: {res_name} · {_mtime(res_name)}"))
     split = res.get("split", {})
-    if res:
-        st.caption(T(f"结果文件: {res_name} · {_mtime(res_name)}",
-                     f"Result file: {res_name} · {_mtime(res_name)}"))
     if split:
         _ph = split.get("phase") or "holdout"
         st.caption(T(f"[{_ph}] 训练截止 {split.get('train_end')} / 回测起点 {split.get('test_start')}",
