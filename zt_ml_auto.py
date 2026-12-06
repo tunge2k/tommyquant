@@ -76,10 +76,25 @@ def _dataset_ok(label: dict) -> bool:
 
 
 def _untagged_dataset(label: dict) -> str:
-    """无 tag 数据集若与标签参数一致（由 status.mode 记录）则直接复用, 省一次重建"""
+    """无 tag 数据集若与标签参数一致则直接复用, 省一次重建
+
+    优先读数据集 sidecar meta（build 时写入）; 老数据集没有 meta 时退回 status.mode。
+    """
     data = os.path.join(OUT_DIR, "ml_tb_dataset.parquet")
     if not os.path.exists(data):
         return ""
+    meta = data.replace(".parquet", ".meta.json")
+    if os.path.exists(meta):
+        try:
+            with open(meta, encoding="utf-8") as f:
+                m = json.load(f)
+            if (int(m.get("window", -1)) == label["window"]
+                    and abs(float(m.get("up", -1)) - label["up"]) < 1e-9
+                    and abs(float(m.get("dn", -1)) - label["dn"]) < 1e-9
+                    and m.get("label") == os.environ.get("ZT_ML_LABEL", "cont")):
+                return data
+        except Exception:
+            pass
     try:
         with open(os.path.join(OUT_DIR, "ml_tb_status.json"), encoding="utf-8") as f:
             mode = json.load(f).get("mode") or {}
