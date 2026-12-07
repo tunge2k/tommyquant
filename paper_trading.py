@@ -680,14 +680,19 @@ def _tick_grid(conn, acc, ts, intraday=None) -> None:
 
 def _rebalance_to_target(conn, aid, code, name, target_mv, px, total,
                          cm, reason_buy, reason_sell) -> None:
-    """把单只持仓调到目标市值; 碎单 (不足 100 股且低于 3000 元/0.5%) 不交易"""
+    """把单只持仓调到目标市值; 碎单 (不足 100 股且低于 dust_min 元/0.5%) 不交易
+    dust_min 可由账户参数覆盖 (默认 3000 元)"""
     pos = conn.execute(
         "SELECT qty,cost FROM paper_position WHERE account_id=? AND code=?",
         (aid, code)).fetchone()
     cur_qty = int(pos[0]) if pos else 0
     cur_mv = cur_qty * px
     diff = target_mv - cur_mv
-    min_mv = max(MIN_TRADE_AMOUNT, cur_mv * 0.005)
+    try:
+        dust_min = float(get_account(aid)["params"].get("dust_min", MIN_TRADE_AMOUNT))
+    except Exception:
+        dust_min = MIN_TRADE_AMOUNT
+    min_mv = max(dust_min, cur_mv * 0.005)
     if abs(diff) < px * LOT or abs(diff) < min_mv:
         return
     if diff > 0:
