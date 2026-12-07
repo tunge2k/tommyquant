@@ -68,8 +68,12 @@ START_DATE = "2005-01-01"     # 数据起点（早期市场结构差异过大）
 FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式）
 TRAIN_RATIO = 0.75            # 75% 时间训练 / 25% 回测（用户口径）
 CV_FOLDS = 5                  # 训练集内部 Purged 滚动 K 折的折数
-CV_PURGE = 12                 # 每折验证集前留 12 个交易日 purge, 防标签重叠泄漏
-PURGE_DAYS = max(12, WINDOW)  # 标签 horizon = WINDOW 日, purge 必须 ≥ WINDOW 防泄漏
+CV_PURGE = 12                 # purge 下限: 每折验证集前至少留 12 个交易日, 防标签重叠泄漏
+
+
+def _purge_days() -> int:
+    """purge 交易日数：必须 >= 标签 horizon (WINDOW)，否则训练集末尾标签会伸进测试段"""
+    return max(CV_PURGE, WINDOW)
 COST = 0.002                  # 单边成本（佣金+印花+滑点）
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
@@ -508,7 +512,7 @@ def build():
     out.to_parquet(DATA_PARQ, index=False)
     with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
         json.dump(dict(tag=TAG, window=WINDOW, label=LABEL_MODE, featset=FEATSET,
-                       up=UP_PCT, dn=DN_PCT, purge=PURGE_DAYS, rows=int(len(out)),
+                       up=UP_PCT, dn=DN_PCT, purge=_purge_days(), rows=int(len(out)),
                        start=str(out["date"].min()), end=str(out["date"].max())),
                   f, ensure_ascii=False, indent=1)
 
@@ -664,7 +668,7 @@ def train():
 
 
 def holdout():
-    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 PURGE_DAYS(≥WINDOW) 个交易日 purge
+    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 _purge_days()(≥WINDOW) 个交易日 purge
 
     ZT_ML_PHASE=val 时只用训练段内部：前 (75%-VAL_RATIO) 训练、val 段验证，
     完全不碰最后 25% 留出段（供自动循环调参）；默认 holdout 才是终判。
@@ -674,19 +678,22 @@ def holdout():
     df = pd.read_parquet(DATA_PARQ)
     dates = np.sort(df["date"].unique())
     i_out = int(len(dates) * TRAIN_RATIO)
+    purge_n = _purge_days()          # purge 交易日数(≥WINDOW), 防标签重叠泄漏
     if PHASE == "val":
         i_te0 = int(len(dates) * max(TRAIN_RATIO - VAL_RATIO, 0.1))
-        cut, purge = dates[i_te0], dates[max(0, i_te0 - PURGE_DAYS)]
+        cut, purge = dates[i_te0], dates[max(0, i_te0 - purge_n)]
         te = df[(df["date"] >= cut) & (df["date"] < dates[i_out])].copy()
     else:
-        cut, purge = dates[i_out], dates[max(0, i_out - PURGE_DAYS)]
+        cut, purge = dates[i_out], dates[max(0, i_out - purge_n)]
         te = df[df["date"] >= cut].copy()
     tr = df[df["date"] <= purge].copy()
     tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
-    print(f"[{PHASE}] 训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut})", flush=True)
+    print(f"[{PHASE}] 训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut}), "
+          f"purge {purge_n} 日 (purge_end {purge})", flush=True)
     _status(stage="holdout", progress=15,
             message=f"[{PHASE}] 训练 {len(tr)} 行 / 回测 {len(te)} 行",
             split=dict(train_end=purge, test_start=cut, phase=PHASE,
+                       purge_days=int(purge_n), purge_end_date=str(purge),
                        train_rows=int(len(tr)), test_rows=int(len(te))))
 
     vd = np.sort(tr["date"].unique())
@@ -724,7 +731,7 @@ def holdout():
                        train_rows=int(len(tr)), cost=COST, top_n=TOP_N,
                        tag=TAG, window=WINDOW, label=LABEL_MODE,
                        up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS,
-                       purge=PURGE_DAYS), f,
+                       purge=purge_n), f,
                   ensure_ascii=False, indent=1)
 
     res = dict(mode="holdout_75_25", phase=PHASE, cost=COST, top_n=TOP_N,
@@ -739,6 +746,7 @@ def holdout():
                             max_ret_mean=round(float(df["max_ret"].mean()), 4),
                             fut_limit=round(float(df["fut_limit"].mean()), 4)),
                split=dict(train_end=str(purge), test_start=str(cut),
+                          purge_days=int(purge_n), purge_end_date=str(purge),
                           train_rows=int(len(tr)), test_rows=int(len(te))),
                overall=overall, years=years, event_study=event, importance=importance)
     with open(RESULT, "w", encoding="utf-8") as f:
@@ -1033,7 +1041,8 @@ def roll(step_months: int = 6):
     for bi, blk in enumerate(blocks):
         m0, m1 = blk[0], blk[-1]
         first_idx = int(np.searchsorted(dates, m0 + "-01"))
-        purge = dates[max(0, first_idx - PURGE_DAYS)]
+        purge_n = _purge_days()
+        purge = dates[max(0, first_idx - purge_n)]
         tr = df[df["date"] <= purge].copy()
         te = df[(df["ym"] >= m0) & (df["ym"] <= m1)].copy()
         if len(tr) < 200000 or len(te) < 5000:
@@ -1043,7 +1052,7 @@ def roll(step_months: int = 6):
                           num_boost_round=400)
         p = model.predict(te[FEATURES], num_threads=8)
         mm = _year_metrics(te, p)
-        rows.append(dict(block=f"{m0}~{m1}", **mm))
+        rows.append(dict(block=f"{m0}~{m1}", purge_days=int(purge_n), **mm))
         oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
                                        "symbol": te["symbol"].to_numpy(),
                                        "score": p.astype("float32")}))
@@ -1076,7 +1085,7 @@ def cv(k: int = CV_FOLDS):
     目的: 给调参与稳健性评估一个时序正确的「K 折」, 而不是随机打乱。
     - 只用前 TRAIN_RATIO 的日期（与 75/25 的 25% 留出完全隔离, 不偷看）
     - 先预留 40% 作为初始训练段, 其余 60% 按日期切成 k 个连续验证块
-    - 每折只用「验证块起点前 CV_PURGE 个交易日」之前的数据训练, 去掉标签重叠
+    - 每折只用「验证块起点前 _purge_days()(≥WINDOW) 个交易日」之前的数据训练, 去掉标签重叠
     - 逐折记录 IC / Top5 / 全市场 / 涨停率, 最后给均值与标准差
     结果写 ml_cv_result.json, 不覆盖 75/25 主结果与 OOS 打分。
     """
@@ -1105,7 +1114,8 @@ def cv(k: int = CV_FOLDS):
             continue
         v_start, v_end = blk[0], blk[-1]
         vi = int(np.searchsorted(tdates, v_start))
-        train_end = tdates[max(0, vi - PURGE_DAYS)]
+        purge_n = _purge_days()
+        train_end = tdates[max(0, vi - purge_n)]
         tr = tr_all[tr_all["date"] <= train_end]
         va = tr_all[(tr_all["date"] >= v_start) & (tr_all["date"] <= v_end)]
         if len(tr) < 200000 or len(va) < 5000:
@@ -1119,7 +1129,8 @@ def cv(k: int = CV_FOLDS):
         p = model.predict(va[FEATURES], num_threads=8)
         m = _year_metrics(va, p)
         folds.append(dict(fold=f"F{j}", val=f"{v_start}~{v_end}",
-                          train_end=str(train_end), train_rows=int(len(tr)), **m))
+                          train_end=str(train_end), purge_days=int(purge_n),
+                          train_rows=int(len(tr)), **m))
         imp = model.feature_importance("gain")
         imp_acc.append(imp / imp.sum())
         print(f"[{j}/{k}] {v_start}~{v_end}: IC {m['ic']:+.3f} "
@@ -1145,7 +1156,7 @@ def cv(k: int = CV_FOLDS):
     importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
 
     out = dict(mode=f"purged_walkforward_cv_{k}", folds=folds, summary=summary,
-               importance=importance, cv_folds=k, cv_purge=CV_PURGE,
+               importance=importance, cv_folds=k, cv_purge=int(_purge_days()),
                train_domain=dict(start=str(tdates[0]), end=str(tdates[-1]),
                                  rows=int(len(tr_all)), holdout_start=str(cut)))
     with open(CV_RESULT, "w", encoding="utf-8") as f:
