@@ -88,6 +88,26 @@ class TestHelpers(unittest.TestCase):
         lb3 = dict(lb, label="triple")
         self.assertIn("u10_d6", auto._dataset_path(lb3))
 
+    def test_data_tag(self):
+        """数据标签: cont 不含 up/dn(共用), triple 含(独立), _tag 不受影响"""
+        lb = dict(window=20, up=0.10, dn=0.06, label="cont", featset="v2")
+        self.assertEqual(auto._data_tag(lb), "w20_cont_v2")
+        self.assertEqual(auto._tag(lb), "w20_u10_d6_cont_v2")  # 参数标签不变
+        lb2 = dict(lb, label="triple")
+        self.assertEqual(auto._data_tag(lb2), auto._tag(lb2))
+        lb3 = dict(lb, up=0.15, dn=0.08)
+        self.assertEqual(auto._data_tag(lb), auto._data_tag(lb3))
+        self.assertNotEqual(auto._data_tag(lb2),
+                            auto._data_tag(dict(lb2, up=0.15)))
+
+    def test_is_cont_redundant(self):
+        self.assertTrue(auto._is_cont_redundant(
+            "/x/ml_tb_dataset_w20_u10_d6_cont_v2.parquet"))
+        self.assertFalse(auto._is_cont_redundant(
+            "/x/ml_tb_dataset_w20_cont_v2.parquet"))
+        self.assertFalse(auto._is_cont_redundant(
+            "/x/ml_tb_dataset_w20_u10_d6_triple_v2.parquet"))
+
     def test_lb_from_tag(self):
         lb = auto._lb_from_tag("w20_u10_d6_cont_v2")
         self.assertEqual(lb["window"], 20)

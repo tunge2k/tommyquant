@@ -22,6 +22,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,8 @@ TARGET_FLAG = os.path.join(OUT_DIR, "ml_tb_target_reached.json")
 AUTO_STDOUT = os.path.join(OUT_DIR, "ml_auto.log")
 LOCK = os.path.join(OUT_DIR, "ml_tb_auto.pid")
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
+DISK_LOW_GB = float(os.environ.get("ZT_ML_DISK_LOW_GB", "6.0"))     # 低于此剩余空间触发清理
+DISK_TARGET_GB = float(os.environ.get("ZT_ML_DISK_TARGET_GB", "8.0"))  # 清理到此目标
 TARGET_MODE = os.environ.get("ZT_ML_TARGET_MODE", "benchmark_excess")
 TARGET_EXCESS = float(os.environ.get("ZT_ML_TARGET_EXCESS", "0.03"))   # 扣费后年化超额目标
 TARGET_IC = float(os.environ.get("ZT_ML_TARGET_IC", "0.02"))          # 留出段 Rank IC 均值目标
@@ -56,8 +59,20 @@ EXEC_GRID = [dict(gate=g, topn=n, minhold=h, buffer=2)
 
 
 def _tag(lb: dict) -> str:
+    """参数标签(结果文件名用, 多处依赖, 不可变更): 含 up/dn"""
     return (f"w{int(lb['window'])}_u{int(round(lb['up'] * 100))}"
             f"_d{int(round(lb['dn'] * 100))}_{lb['label']}_{lb['featset']}")
+
+
+def _data_tag(lb: dict) -> str:
+    """数据标签(数据集文件名/meta 比对用): 只由影响数据集内容的参数决定。
+    - cont: max_ret 与 up/dn 无关(涨跌阈值只作用于三重障碍), 6 组 up/dn 共用
+      同一份数据集 → 标识不含 up/dn, 消除 6 倍冗余构建;
+    - triple: up/dn 就是止盈/止损障碍, 直接改变标签内容 → 必须保持独立数据集,
+      标识含 up/dn, 不得合并。"""
+    if lb["label"] == "cont":
+        return f"w{int(lb['window'])}_{lb['label']}_{lb['featset']}"
+    return _tag(lb)
 
 
 def _lb_from_tag(tag: str) -> dict:
@@ -78,13 +93,9 @@ def configs(cycle: int = 1):
 
 
 def _dataset_path(lb: dict) -> str:
-    """数据集落盘路径: cont 模式下 up/dn 不影响内容(max_ret 与涨跌阈值无关),
-    6 组 up/dn 共用同一份数据集, 避免 6 倍冗余构建; triple 才按 up/dn 分文件"""
-    if lb["label"] == "cont":
-        return os.path.join(OUT_DIR,
-                           f"ml_tb_dataset_w{int(lb['window'])}_"
-                           f"{lb['label']}_{lb['featset']}.parquet")
-    return os.path.join(OUT_DIR, f"ml_tb_dataset_{_tag(lb)}.parquet")
+    """数据集落盘路径: 按 _data_tag 唯一。cont 不含 up/dn(6 组共用一份,
+    避免 6 倍冗余构建); triple 含 up/dn(障碍参数改变标签, 保持独立数据集)"""
+    return os.path.join(OUT_DIR, f"ml_tb_dataset_{_data_tag(lb)}.parquet")
 
 
 def _dataset_ok(lb: dict) -> bool:
@@ -93,19 +104,20 @@ def _dataset_ok(lb: dict) -> bool:
 
 
 def _meta_ok(meta: str, lb: dict) -> bool:
-    """meta 与当前标签配置一致(且 purge 口径正确)才复用, 否则重建。
-    cont 忽略 up/dn 差异; meta 缺 purge 字段 = 旧版泄漏数据集 → 一律重建"""
+    """meta 与当前【数据标签】一致(且 purge 口径正确)才复用, 否则重建。
+    一致性以 _data_tag 为准: cont 忽略 up/dn(6 组共用一份数据集),
+    triple 的 up/dn 是障碍参数、影响标签内容, 必须完全一致。
+    meta 缺 purge 字段 = 旧版泄漏数据集 → 一律重建"""
     if not os.path.exists(meta):
         return False
     try:
         with open(meta, encoding="utf-8") as f:
             m = json.load(f)
-        if (int(m.get("window", -1)) != lb["window"]
-                or m.get("label") != lb["label"]
-                or m.get("featset", "v1") != lb["featset"]):
-            return False
-        if lb["label"] != "cont" and (abs(float(m.get("up", -1)) - lb["up"]) > 1e-9
-                                     or abs(float(m.get("dn", -1)) - lb["dn"]) > 1e-9):
+        meta_lb = dict(window=int(m.get("window", -1)),
+                       label=m.get("label", ""),
+                       featset=m.get("featset", "v1"),
+                       up=float(m.get("up", -1)), dn=float(m.get("dn", -1)))
+        if _data_tag(meta_lb) != _data_tag(lb):
             return False
         if m.get("purge") is None or int(m["purge"]) != max(12, lb["window"]):
             return False
@@ -127,10 +139,12 @@ def _untagged_dataset(lb: dict) -> str:
     try:
         with open(os.path.join(OUT_DIR, "ml_tb_status.json"), encoding="utf-8") as f:
             mode = json.load(f).get("mode") or {}
+        # 与 _data_tag 同口径: cont 忽略 up/dn, triple 必须一致
         ok = (int(mode.get("window", -1)) == lb["window"]
-              and abs(float(mode.get("up", -1)) - lb["up"]) < 1e-9
-              and abs(float(mode.get("dn", -1)) - lb["dn"]) < 1e-9
-              and mode.get("label") == lb["label"])
+              and mode.get("label") == lb["label"]
+              and (lb["label"] == "cont"
+                   or (abs(float(mode.get("up", -1)) - lb["up"]) < 1e-9
+                       and abs(float(mode.get("dn", -1)) - lb["dn"]) < 1e-9)))
         return data if ok else ""
     except Exception:
         return ""
@@ -410,42 +424,65 @@ def _dataset_files() -> list:
             if n.startswith("ml_tb_dataset") and n.endswith(".parquet")]
 
 
-def _cleanup_datasets(keep_paths: set, low_gb: float = 4.0, target_gb: float = 3.0):
-    """磁盘紧张时删除非当前/非最新的旧数据集, 只删 parquet + meta
-    阈值须低于实际可用空间, 否则永远删不到 target 而卡住"""
+def _is_cont_redundant(path: str) -> bool:
+    """旧版 cont 数据集命名含 up/dn(ml_tb_dataset_w20_u10_d6_cont_v2.parquet),
+    内容与 canonical 版(w20_cont_v2)完全相同 → 属 6 倍冗余副本, 清理时优先删"""
+    base = os.path.basename(path)
+    return bool(re.match(r"ml_tb_dataset_w\d+_u\d+_d\d+_cont_", base))
+
+
+def _cleanup_datasets(keep_paths: set, low_gb: float = None, target_gb: float = None):
+    """磁盘紧张时清理旧数据集(只删 parquet + meta), 返回 (删除文件数, 释放GB)。
+    顺序: ① keep_paths 与最新 2 个永不删; ② 优先删 cont 模式的 up/dn 冗余副本
+    (内容与 canonical 相同, 删了零损失); ③ 其余按修改时间从旧到新删, 够 target_gb 即停。
+    阈值可由 ZT_ML_DISK_LOW_GB / ZT_ML_DISK_TARGET_GB 覆盖(默认 6/8 GB)"""
+    low_gb = DISK_LOW_GB if low_gb is None else low_gb
+    target_gb = DISK_TARGET_GB if target_gb is None else target_gb
     try:
         free = shutil.disk_usage(OUT_DIR).free / 1024 ** 3
     except OSError:
-        return
+        return 0, 0.0
     if free >= low_gb:
-        return
+        return 0, 0.0
     files = sorted(_dataset_files(), key=os.path.getmtime)
     protected = set(keep_paths) | set(files[-2:])
-    for p in files:
+    # 冗余副本优先(组内仍按时间旧→新), 其余其次
+    order = ([p for p in files if _is_cont_redundant(p)]
+             + [p for p in files if not _is_cont_redundant(p)])
+    deleted, freed = 0, 0.0
+    for p in order:
         if p in protected or not os.path.exists(p):
             continue
         try:
+            size = os.path.getsize(p)
             os.remove(p)
             meta = p.replace(".parquet", ".meta.json")
             if os.path.exists(meta):
                 os.remove(meta)
-            print(f"[cleanup] 删除旧数据集 {os.path.basename(p)}", flush=True)
+            deleted += 1
+            freed += size / 1024 ** 3
+            print(f"[cleanup] 删除{'冗余' if _is_cont_redundant(p) else '旧'}数据集 "
+                  f"{os.path.basename(p)} ({size / 1024 ** 3:.2f}GB)", flush=True)
         except OSError:
             continue
         if shutil.disk_usage(OUT_DIR).free / 1024 ** 3 >= target_gb:
             break
+    if deleted:
+        print(f"[cleanup] 共删 {deleted} 个文件, 释放 {freed:.2f}GB", flush=True)
+    return deleted, round(freed, 2)
 
 
 def _champ_dataset(champ: dict) -> str:
     f = (champ or {}).get("file") or ""
-    if f.startswith("ml_tb_result") and f.endswith(".json"):
-        tag = f[len("ml_tb_result"):-len(".json")]
-        if "_cont_" in tag:                 # cont 数据集按 (窗口,特征) 唯一
-            w, fs = tag.split("_")[0][1:], tag.rsplit("_", 1)[1]
-            return os.path.join(OUT_DIR,
-                               f"ml_tb_dataset_w{w}_cont_{fs}.parquet")
+    if not (f.startswith("ml_tb_result") and f.endswith(".json")):
+        return ""
+    tag = f[len("ml_tb_result"):-len(".json")].lstrip("_")
+    if not tag:
+        return os.path.join(OUT_DIR, "ml_tb_dataset.parquet")
+    try:
+        return _dataset_path(_lb_from_tag(tag))   # 按 _data_tag 映射:
+    except (IndexError, ValueError):              # cont 冠军 → canonical 路径
         return os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet")
-    return ""
 
 
 def _load_log() -> dict:
@@ -595,7 +632,14 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     log["message"] = f"批次 {cycle} · 构建数据集 {tag}"
                     _save(log)
                     print(f"[build] {tag}", flush=True)
-                    _cleanup_datasets({data, _champ_dataset(champ)})
+                    # build 前磁盘保护: 剩余 < DISK_LOW_GB 先清理(cont 冗余副本优先),
+                    # 清理统计写进 log
+                    n_del, gb_freed = _cleanup_datasets(
+                        {data, _champ_dataset(champ)})
+                    if n_del:
+                        log["disk_cleanup"] = dict(files=n_del, freed_gb=gb_freed,
+                                                   at=time.strftime("%Y-%m-%d %H:%M:%S"))
+                        _save(log)
                     if _run(["build"], env) != 0:
                         log["last_error"] = f"build {tag} 失败"
                         _save(log)
