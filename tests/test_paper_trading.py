@@ -207,7 +207,7 @@ class PaperTradingTest(unittest.TestCase):
     # ---------- 调仓 ----------
     def test_rebalance_trims_weight_deviation(self):
         params = {"top_n": 1, "weight_fraction": 0.9, "deviation_threshold": 0.05,
-                  "min_amount": 0.0, "min_history": 1}
+                  "price_trigger_pct": 10.0, "min_amount": 0.0, "min_history": 1}
         aid = pt.create_account("调仓", "ETF调仓策略", 1_000_000, params, fee=ZERO_FEE)
         with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
                 mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
@@ -228,7 +228,30 @@ class PaperTradingTest(unittest.TestCase):
                 pt.tick_account(aid)
         sells = [t for t in pt.get_trades(aid) if t["side"] == "sell"]
         self.assertTrue(sells)
-        self.assertEqual(sells[0]["reason"], "调仓卖出")
+        self.assertEqual(sells[0]["reason"], "偏离调仓卖出")
+
+    def test_rebalance_price_trigger_sells_after_4pct_gain(self):
+        """价格触发是主触发: 较上次成交价涨 ≥4% 且超配 → 兑现卖出"""
+        params = {"top_n": 1, "weight_fraction": 0.9, "deviation_threshold": 0.04,
+                  "min_amount": 0.0, "min_history": 1}
+        aid = pt.create_account("调仓", "ETF调仓策略", 1_000_000, params, fee=ZERO_FEE)
+        with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                mock.patch.object(pt, "_price_map",
+                                  side_effect=lambda codes, intraday=False, **kw:
+                                  {"sh513100": 1.0}):
+            pt.tick_account(aid)
+        # 持仓成本 1.0, 涨到 1.10 = +10% ≥ 4% → 超配 9000 元 > 碎单门槛 → 兑现卖出
+        for _ in range(2):
+            with mock.patch.object(pt, "_in_trading_hours", return_value=True), \
+                    mock.patch.object(pt, "_etf_rank", return_value=["sh513100"]), \
+                    mock.patch.object(pt, "_price_map",
+                                      side_effect=lambda codes, intraday=False, **kw:
+                                      {"sh513100": 1.10}):
+                pt.tick_account(aid)
+        sells = [t for t in pt.get_trades(aid) if t["side"] == "sell"]
+        self.assertTrue(sells)
+        self.assertEqual(sells[0]["reason"], "价格触发卖出")
 
     # ---------- 连续竞价时段 ----------
     def test_trading_hours_exclude_call_auction(self):

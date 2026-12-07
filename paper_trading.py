@@ -704,7 +704,6 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
     cm = CostModel(**acc["fee"])
     top_n = max(int(p.get("top_n", 2)), 1)
     weight = float(p.get("weight_fraction", 0.90))
-    th = float(p.get("deviation_threshold", 0.15))
     names = _etf_name_map()
     held = {r["code"]: r for r in get_positions(aid, conn)}
 
@@ -712,6 +711,7 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
                      min_history=int(p.get("min_history", 250)),
                      min_amount=float(p.get("min_amount", 0.01)))
     if not rank:
+        _mark_tick(aid, "未成交：ETF 排名数据未就绪（因子缓存重建中）")
         return
     if intraday is None:
         intraday = _in_trading_hours()
@@ -741,8 +741,12 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
                 int(target_mv / px // LOT) * LOT, px, "底仓建仓", cm, ts):
             missing -= 1
 
-    # 偏离度调仓: 单只市值相对目标偏离 ≥ 阈值 → 调回目标
+    # 调仓触发（低买高卖）: 价格触发是主触发, 权重偏离是补充触发
+    #   价格: 较上次成交价 涨≥px_thr 卖超配 / 跌≥px_thr 补仓
+    #   权重: 单只市值相对目标偏离 ≥ w_thr → 卖高买低回到目标
     # 去抖: 连续 SIGNAL_CONFIRM_ROUNDS 轮同向越阈才成交, 抑制瞬时波动误触发
+    px_thr = float(p.get("price_trigger_pct", p.get("deviation_threshold", 0.04)))
+    w_thr = float(p.get("weight_threshold", 0.05))
     for pos in get_positions(aid, conn):
         code = pos["code"]
         px = prices.get(code)
@@ -750,14 +754,27 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
             continue
         cur_mv = int(pos["qty"]) * px
         dev = (cur_mv - target_mv) / total
-        if abs(dev) < th:
+        direction, via_price = None, False
+        ref = float(pos.get("ref_price") or 0)
+        if ref > 0:
+            chg = px / ref - 1
+            if chg >= px_thr and dev > 0:
+                direction, via_price = "over", True     # 涨超阈值且超配 → 兑现
+            elif chg <= -px_thr and dev < 0:
+                direction, via_price = "under", True    # 跌超阈值且低配 → 补仓
+        if direction is None and abs(dev) >= w_thr:
+            direction = "over" if dev > 0 else "under"
+        if direction is None:
             _sig_state(conn, aid, code, "")
             continue
-        direction = "over" if dev > 0 else "under"
         if _sig_state(conn, aid, code, direction) < SIGNAL_CONFIRM_ROUNDS:
             continue
+        if via_price:
+            rs, rb = ("价格触发卖出", "价格触发买入")
+        else:
+            rs, rb = ("偏离调仓卖出", "偏离调仓买入")
         _rebalance_to_target(conn, aid, code, _name_of(code, names), target_mv, px,
-                             total, cm, "调仓买入", "调仓卖出")
+                             total, cm, rb, rs)
 
 
 def _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, reason) -> None:
