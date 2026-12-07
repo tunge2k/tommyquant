@@ -76,6 +76,36 @@ def _purge_days() -> int:
     return max(CV_PURGE, WINDOW)
 
 
+def _train_cutoff(dates, ty):
+    """逐年 walk-forward 的训练截止日: 取 ty-01-01 之前的交易日, 倒数第 WINDOW 个
+    作为 cutoff —— cutoff 行的标签恰好在 ty 年开始前结束, 中间留出隔离交易日。
+    WINDOW 大于可用历史时 max(0,...) 保护(早年样本不足由调用方跳过)。
+    返回 (cutoff 日期, 隔离交易日数)"""
+    prior = dates[dates < f"{ty}-01-01"]
+    if not len(prior):
+        return None, 0
+    idx = max(0, len(prior) - WINDOW)
+    return prior[idx], len(prior) - idx - 1
+
+
+def _lgb_train_valid(params, tr):
+    """统一早停训练: 训练集内部最后 8% 的交易日做验证集, 1200 轮 + early_stopping(80)。
+
+    取舍说明: 早停验证集从训练集尾部切出, 验证行自身的标签会伸进训练期内部
+    (验证行截至训练期末尾之后)——但真正要紧的是 train_end 与 test_start 的距离,
+    这一点由 purge(_purge_days) 保证; 验证集只用于选 best_iteration, 不参与评估,
+    因此内部少量标签重叠不影响样本外结论的干净程度。"""
+    import lightgbm as lgb
+    tdates = np.sort(tr["date"].unique())
+    vcut = tdates[int(len(tdates) * 0.92)]
+    fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
+    dtr = lgb.Dataset(fit[FEATURES], label=fit["target"])
+    dva = lgb.Dataset(val[FEATURES], label=val["target"], reference=dtr)
+    return lgb.train(params, dtr, num_boost_round=1200, valid_sets=[dva],
+                    callbacks=[lgb.early_stopping(80, verbose=False),
+                               lgb.log_evaluation(0)])
+
+
 COST = 0.002                  # 单边成本（佣金+印花+滑点）
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
@@ -606,7 +636,6 @@ def _event_study(df):
 
 
 def train():
-    import lightgbm as lgb
     df = pd.read_parquet(DATA_PARQ)
     df["year"] = df["date"].str[:4].astype(int)
     # 排序目标 = 当日截面超额收益（训练标签: 连续 max_ret 或三重障碍）。
@@ -620,30 +649,32 @@ def train():
         print(f"  {r['name']:<18} AUC {r['auc']:.3f}  SMD {r['smd']:+.2f}")
 
     params = _lgb_params()
+    dates = np.sort(df["date"].unique())
     years = {}
     oos_parts = []
     importances = []
     for ty in range(FIRST_TEST_YEAR, int(df["year"].max()) + 1):
-        cutoff = (pd.Timestamp(f"{ty}-01-01") - pd.Timedelta(days=20)).strftime("%Y-%m-%d")
+        cutoff, gap = _train_cutoff(dates, ty)
         tr = df[df["date"] <= cutoff]
         te = df[df["year"] == ty]
         if len(te) < 5000 or len(tr) < 200000:
             print(f"{ty}: 样本不足 (train {len(tr)}, test {len(te)}), 跳过", flush=True)
             continue
         t1 = time.time()
-        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
-                          num_boost_round=400)
+        model = _lgb_train_valid(params, tr)
         p = model.predict(te[FEATURES], num_threads=8)
         m = _year_metrics(te, p)
+        m["best_iter"] = int(model.best_iteration)
         years[ty] = m
         oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
                                        "symbol": te["symbol"].to_numpy(),
                                        "score": p.astype("float32")}))
         imp = model.feature_importance("gain")
         importances.append(imp / imp.sum())
-        print(f"{ty}: IC {m['ic']:+.3f} AUC胜率 {m['auc_win']:.3f} | "
-              f"Top5 {m['top5']:+.2%} Top10 {m['top10']:+.2%} 全市场 {m['univ']:+.2%} | "
-              f"{m['rows']} 行 [{time.time()-t1:.0f}s]", flush=True)
+        print(f"{ty}: cutoff {cutoff} (隔离 {gap} 交易日) | IC {m['ic']:+.3f} "
+              f"AUC胜率 {m['auc_win']:.3f} | Top5 {m['top5']:+.2%} "
+              f"Top10 {m['top10']:+.2%} 全市场 {m['univ']:+.2%} | "
+              f"best_iter {model.best_iteration} [{time.time()-t1:.0f}s]", flush=True)
 
     oos = pd.concat(oos_parts, ignore_index=True)
     oos.to_parquet(OOS_PARQ, index=False)
@@ -1029,7 +1060,6 @@ def roll(step_months: int = 6):
     对应「达不到目标就不断滚动训练」: 每次只前进一段, 用最新数据刷新模型,
     逐段写状态, 容器界面可看到进度与每段成绩。新数据入库后重跑本命令即可。
     """
-    import lightgbm as lgb
     _status(running=True, stage="roll", progress=2, message="加载数据集")
     df = pd.read_parquet(DATA_PARQ)
     df["ym"] = df["date"].str[:7]
@@ -1050,10 +1080,10 @@ def roll(step_months: int = 6):
         if len(tr) < 200000 or len(te) < 5000:
             continue
         tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
-        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
-                          num_boost_round=400)
+        model = _lgb_train_valid(params, tr)
         p = model.predict(te[FEATURES], num_threads=8)
         mm = _year_metrics(te, p)
+        mm["best_iter"] = int(model.best_iteration)
         rows.append(dict(block=f"{m0}~{m1}", purge_days=int(purge_n), **mm))
         oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
                                        "symbol": te["symbol"].to_numpy(),
@@ -1091,7 +1121,6 @@ def cv(k: int = CV_FOLDS):
     - 逐折记录 IC / Top5 / 全市场 / 涨停率, 最后给均值与标准差
     结果写 ml_cv_result.json, 不覆盖 75/25 主结果与 OOS 打分。
     """
-    import lightgbm as lgb
     _status(running=True, stage="cv", progress=2, message="加载数据集")
     df = pd.read_parquet(DATA_PARQ)
     dates = np.sort(df["date"].unique())
@@ -1126,10 +1155,10 @@ def cv(k: int = CV_FOLDS):
             continue
         _status(stage="cv", progress=int(100 * j / (k + 1)),
                 message=f"第 {j}/{k} 折训练: {v_start}~{v_end}")
-        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["target"]),
-                          num_boost_round=400)
+        model = _lgb_train_valid(params, tr)
         p = model.predict(va[FEATURES], num_threads=8)
         m = _year_metrics(va, p)
+        m["best_iter"] = int(model.best_iteration)
         folds.append(dict(fold=f"F{j}", val=f"{v_start}~{v_end}",
                           train_end=str(train_end), purge_days=int(purge_n),
                           train_rows=int(len(tr)), **m))
