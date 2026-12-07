@@ -46,11 +46,54 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=10, up=0.08, dn=0.05,
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12,
                                label="triple", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb["featset"] = "v1"
             self.assertFalse(auto._meta_ok(meta, lb))
+            # 旧版 meta 无 purge 字段(泄漏数据集) → 一律重建
+            with open(meta, "w", encoding="utf-8") as f:
+                json.dump(dict(window=10, up=0.08, dn=0.05,
+                               label="triple", featset="v1"), f)
+            self.assertFalse(auto._meta_ok(meta, lb))
+            lb["featset"] = "v2"
+            with open(meta, "w", encoding="utf-8") as f:
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12,
+                               label="triple", featset="v2"), f)
+            self.assertTrue(auto._meta_ok(meta, lb))
+
+    def test_meta_ok_cont_ignores_updn(self):
+        """cont 模式下 up/dn 不影响数据集内容, 6 组共用同一份"""
+        lb = dict(window=20, up=0.10, dn=0.06, label="cont", featset="v2")
+        with tempfile.TemporaryDirectory() as d:
+            meta = os.path.join(d, "x.meta.json")
+            with open(meta, "w", encoding="utf-8") as f:
+                json.dump(dict(window=20, up=0.10, dn=0.06, purge=20,
+                               label="cont", featset="v2"), f)
+            self.assertTrue(auto._meta_ok(meta, lb))
+            lb2 = dict(lb, up=0.15, dn=0.08)
+            self.assertTrue(auto._meta_ok(meta, lb2),
+                           "cont 应忽略 up/dn 差异")
+            lb3 = dict(lb, window=10)
+            self.assertFalse(auto._meta_ok(meta, lb3))
+
+
+    def test_dataset_path_cont_canonical(self):
+        """cont 数据集按 (窗口,特征) 唯一, 不含 up/dn"""
+        lb = dict(window=20, up=0.10, dn=0.06, label="cont", featset="v2")
+        p = auto._dataset_path(lb)
+        self.assertEqual(os.path.basename(p), "ml_tb_dataset_w20_cont_v2.parquet")
+        lb2 = dict(lb, up=0.15, dn=0.08)
+        self.assertEqual(auto._dataset_path(lb), auto._dataset_path(lb2))
+        lb3 = dict(lb, label="triple")
+        self.assertIn("u10_d6", auto._dataset_path(lb3))
+
+    def test_lb_from_tag(self):
+        lb = auto._lb_from_tag("w20_u10_d6_cont_v2")
+        self.assertEqual(lb["window"], 20)
+        self.assertEqual(lb["label"], "cont")
+        self.assertEqual(lb["featset"], "v2")
+        self.assertAlmostEqual(lb["up"], 0.10)
 
 
 if __name__ == "__main__":

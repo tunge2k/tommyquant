@@ -69,6 +69,7 @@ FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式�
 TRAIN_RATIO = 0.75            # 75% 时间训练 / 25% 回测（用户口径）
 CV_FOLDS = 5                  # 训练集内部 Purged 滚动 K 折的折数
 CV_PURGE = 12                 # 每折验证集前留 12 个交易日 purge, 防标签重叠泄漏
+PURGE_DAYS = max(12, WINDOW)  # 标签 horizon = WINDOW 日, purge 必须 ≥ WINDOW 防泄漏
 COST = 0.002                  # 单边成本（佣金+印花+滑点）
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
@@ -507,7 +508,7 @@ def build():
     out.to_parquet(DATA_PARQ, index=False)
     with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
         json.dump(dict(tag=TAG, window=WINDOW, label=LABEL_MODE, featset=FEATSET,
-                       up=UP_PCT, dn=DN_PCT, rows=int(len(out)),
+                       up=UP_PCT, dn=DN_PCT, purge=PURGE_DAYS, rows=int(len(out)),
                        start=str(out["date"].min()), end=str(out["date"].max())),
                   f, ensure_ascii=False, indent=1)
 
@@ -663,7 +664,7 @@ def train():
 
 
 def holdout():
-    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 12 个交易日 purge
+    """按用户口径: 前 75% 时间训练, 后 25% 回测; 边界留 PURGE_DAYS(≥WINDOW) 个交易日 purge
 
     ZT_ML_PHASE=val 时只用训练段内部：前 (75%-VAL_RATIO) 训练、val 段验证，
     完全不碰最后 25% 留出段（供自动循环调参）；默认 holdout 才是终判。
@@ -675,10 +676,10 @@ def holdout():
     i_out = int(len(dates) * TRAIN_RATIO)
     if PHASE == "val":
         i_te0 = int(len(dates) * max(TRAIN_RATIO - VAL_RATIO, 0.1))
-        cut, purge = dates[i_te0], dates[max(0, i_te0 - 12)]
+        cut, purge = dates[i_te0], dates[max(0, i_te0 - PURGE_DAYS)]
         te = df[(df["date"] >= cut) & (df["date"] < dates[i_out])].copy()
     else:
-        cut, purge = dates[i_out], dates[max(0, i_out - 12)]
+        cut, purge = dates[i_out], dates[max(0, i_out - PURGE_DAYS)]
         te = df[df["date"] >= cut].copy()
     tr = df[df["date"] <= purge].copy()
     tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
@@ -722,7 +723,8 @@ def holdout():
                        best_iter=model.best_iteration, train_end=purge, test_start=cut,
                        train_rows=int(len(tr)), cost=COST, top_n=TOP_N,
                        tag=TAG, window=WINDOW, label=LABEL_MODE,
-                       up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS), f,
+                       up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS,
+                       purge=PURGE_DAYS), f,
                   ensure_ascii=False, indent=1)
 
     res = dict(mode="holdout_75_25", phase=PHASE, cost=COST, top_n=TOP_N,
@@ -1031,7 +1033,7 @@ def roll(step_months: int = 6):
     for bi, blk in enumerate(blocks):
         m0, m1 = blk[0], blk[-1]
         first_idx = int(np.searchsorted(dates, m0 + "-01"))
-        purge = dates[max(0, first_idx - 12)]
+        purge = dates[max(0, first_idx - PURGE_DAYS)]
         tr = df[df["date"] <= purge].copy()
         te = df[(df["ym"] >= m0) & (df["ym"] <= m1)].copy()
         if len(tr) < 200000 or len(te) < 5000:
@@ -1103,7 +1105,7 @@ def cv(k: int = CV_FOLDS):
             continue
         v_start, v_end = blk[0], blk[-1]
         vi = int(np.searchsorted(tdates, v_start))
-        train_end = tdates[max(0, vi - CV_PURGE)]
+        train_end = tdates[max(0, vi - PURGE_DAYS)]
         tr = tr_all[tr_all["date"] <= train_end]
         va = tr_all[(tr_all["date"] >= v_start) & (tr_all["date"] <= v_end)]
         if len(tr) < 200000 or len(va) < 5000:

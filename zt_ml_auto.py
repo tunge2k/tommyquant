@@ -54,6 +54,14 @@ def _tag(lb: dict) -> str:
             f"_d{int(round(lb['dn'] * 100))}_{lb['label']}_{lb['featset']}")
 
 
+def _lb_from_tag(tag: str) -> dict:
+    """从结果文件名反推标签配置（w20_u10_d6_cont_v2）"""
+    parts = tag.split("_")
+    return dict(window=int(parts[0][1:]),
+                up=int(parts[1][1:]) / 100, dn=int(parts[2][1:]) / 100,
+                label=parts[3], featset=parts[4])
+
+
 def configs(cycle: int = 1):
     """按批次产出标签配置; cycle 递增时微调阈值, 保证循环不会结束"""
     adj = [0.0, 0.01, -0.01][(max(cycle, 1) - 1) % 3]
@@ -63,24 +71,39 @@ def configs(cycle: int = 1):
                    dn=round(max(0.02, d + adj), 4))
 
 
+def _dataset_path(lb: dict) -> str:
+    """数据集落盘路径: cont 模式下 up/dn 不影响内容(max_ret 与涨跌阈值无关),
+    6 组 up/dn 共用同一份数据集, 避免 6 倍冗余构建; triple 才按 up/dn 分文件"""
+    if lb["label"] == "cont":
+        return os.path.join(OUT_DIR,
+                           f"ml_tb_dataset_w{int(lb['window'])}_"
+                           f"{lb['label']}_{lb['featset']}.parquet")
+    return os.path.join(OUT_DIR, f"ml_tb_dataset_{_tag(lb)}.parquet")
+
+
 def _dataset_ok(lb: dict) -> bool:
     """数据集与标签/特征参数一致才复用（build 会写 sidecar meta）"""
-    data = os.path.join(OUT_DIR, f"ml_tb_dataset_{_tag(lb)}.parquet")
-    meta = data.replace(".parquet", ".meta.json")
-    return _meta_ok(meta, lb)
+    return _meta_ok(_dataset_path(lb).replace(".parquet", ".meta.json"), lb)
 
 
 def _meta_ok(meta: str, lb: dict) -> bool:
+    """meta 与当前标签配置一致(且 purge 口径正确)才复用, 否则重建。
+    cont 忽略 up/dn 差异; meta 缺 purge 字段 = 旧版泄漏数据集 → 一律重建"""
     if not os.path.exists(meta):
         return False
     try:
         with open(meta, encoding="utf-8") as f:
             m = json.load(f)
-        return (int(m.get("window", -1)) == lb["window"]
-                and abs(float(m.get("up", -1)) - lb["up"]) < 1e-9
-                and abs(float(m.get("dn", -1)) - lb["dn"]) < 1e-9
-                and m.get("label") == lb["label"]
-                and m.get("featset", "v1") == lb["featset"])
+        if (int(m.get("window", -1)) != lb["window"]
+                or m.get("label") != lb["label"]
+                or m.get("featset", "v1") != lb["featset"]):
+            return False
+        if lb["label"] != "cont" and (abs(float(m.get("up", -1)) - lb["up"]) > 1e-9
+                                     or abs(float(m.get("dn", -1)) - lb["dn"]) > 1e-9):
+            return False
+        if m.get("purge") is None or int(m["purge"]) != max(12, lb["window"]):
+            return False
+        return True
     except Exception:
         return False
 
@@ -165,7 +188,8 @@ def _read(tag: str) -> dict:
 
 
 def _pick(res: dict) -> dict:
-    return res.get("sim_gated") or res.get("sim") or {}
+    """组合成绩: 优先未门控口径(门控是执行参数, 不参与冠军比较口径)"""
+    return res.get("sim") or res.get("sim_gated") or {}
 
 
 def _fmt_daily(v) -> str:
@@ -207,7 +231,9 @@ def _save_champion(champ: dict):
 
 
 def _load_champion() -> dict:
-    """读取冠军; 首次运行时从历史完整回测里挑最优（收益高、回撤浅）"""
+    """读取冠军; 首次运行时从 val 段历史结果里挑最优（收益高、回撤浅）。
+    冠军只能来自 val 段(训练区内)——留出段是只检验一次的终判对象,
+    从留出段结果里选冠军 = 用测试集选模型, 乐观偏差随轮次累积。"""
     if os.path.exists(CHAMPION):
         try:
             with open(CHAMPION, encoding="utf-8") as f:
@@ -227,7 +253,7 @@ def _load_champion() -> dict:
                 r = json.load(f)
         except Exception:
             continue
-        if r.get("phase") == "val":          # val 段只用于调参, 不能当冠军
+        if r.get("phase") != "val":        # 只有 val 段(训练区内)结果可当冠军
             continue
         m = _pick(r)
         if not m or m.get("trades") is None:
@@ -251,8 +277,9 @@ def _dataset_files() -> list:
             if n.startswith("ml_tb_dataset") and n.endswith(".parquet")]
 
 
-def _cleanup_datasets(keep_paths: set, low_gb: float = 12.0, target_gb: float = 12.0):
-    """磁盘紧张时删除非当前/非最新的旧数据集, 只删 parquet + meta"""
+def _cleanup_datasets(keep_paths: set, low_gb: float = 4.0, target_gb: float = 3.0):
+    """磁盘紧张时删除非当前/非最新的旧数据集, 只删 parquet + meta
+    阈值须低于实际可用空间, 否则永远删不到 target 而卡住"""
     try:
         free = shutil.disk_usage(OUT_DIR).free / 1024 ** 3
     except OSError:
@@ -280,6 +307,10 @@ def _champ_dataset(champ: dict) -> str:
     f = (champ or {}).get("file") or ""
     if f.startswith("ml_tb_result") and f.endswith(".json"):
         tag = f[len("ml_tb_result"):-len(".json")]
+        if "_cont_" in tag:                 # cont 数据集按 (窗口,特征) 唯一
+            w, fs = tag.split("_")[0][1:], tag.rsplit("_", 1)[1]
+            return os.path.join(OUT_DIR,
+                               f"ml_tb_dataset_w{w}_cont_{fs}.parquet")
         return os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet")
     return ""
 
@@ -407,12 +438,14 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     continue
                 progressed = True
 
-                data = os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet")
+                data = _dataset_path(lb)
                 env = _env_for(lb, ZT_ML_PHASE="val", ZT_ML_VAL_RATIO=VAL_RATIO)
+                if lb["label"] == "cont":
+                    env["ZT_ML_DATA"] = data   # cont 数据集按 (窗口,特征) 唯一, up/dn 共用
                 reuse = ""
                 tagged_ok = _dataset_ok(lb)
                 if not (rebuild or tagged_ok):
-                    reuse = _untagged_dataset(lb)
+                    reuse = "" if lb["label"] == "cont" else _untagged_dataset(lb)
                 log["status"] = "running"
                 log["cycle"] = cycle
                 if rebuild or not (tagged_ok or reuse):
@@ -511,6 +544,15 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     return
 
             if not progressed:
+                # 一轮配置池跑完: 对本轮最优做一次 75/25 终判(留出段只在此被检验,
+                # 不再以不可达的 1%/日 为唯一触发条件), 之后进入下一批
+                if best and best["label"] not in finalized:
+                    lb_best = _lb_from_tag(best["label"])
+                    _final_judge(log, lb_best, best, champ)
+                    champ = log.get("champion") or champ
+                    finalized.add(best["label"])
+                    log["finalized"] = sorted(finalized)
+                    _save(log)
                 cycle += 1
                 log["cycle"] = cycle
                 log["message"] = f"批次 {cycle} · 扩展新标签/特征组合"
