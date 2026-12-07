@@ -79,3 +79,56 @@
 | `update_worker.py` | 361 | 后台常驻：自举、盘后补全、实时采样、任务消费 | `main` |
 | `doh_patch.py` | 72 | DNS over HTTPS 兜底 | `install` |
 | `deploy_update.py` / `deploy_to_nas.py` / `push_run.py` | — | NAS 部署与远端执行 | `--check` 仅验证 |
+| `zt_ml_tb.py` | — | ML 涨停前择时：数据集构建 / walk-forward 训练 / 组合模拟 | `build` `train` `sim` `cv` `feat` `all` |
+| `zt_ml_auto.py` | — | ML 研究自动循环：批次化标签配置、断点续跑、磁盘清理 | `--forever` `--once` |
+
+---
+
+## 7. ML 策略流程（涨停前择时 · 研究循环）
+
+> 纯文本流程（不用流程图，避免 MD 渲染问题）。完整方案与实验结论见仓库根目录 `ML策略重整方案.md`。
+
+### 7.1 数据 → 训练 → 模拟 主链
+
+```
+研究库 zt_research.db
+  ├─ zt_daily_bar        日线行情（不复权价, 与回测引擎同口径）
+  ├─ zt_limit_up_events  涨停事件（连板天数/是否一字板）
+  ├─ zt_daily_basic      估值/换手/流通市值
+  └─ zt_market_daily     市场情绪（涨停家数/连板高度, T-1 口径）
+        │
+        ▼  ① build（zt_ml_tb.py build）
+   特征工程 v1/v2/v3（量价行为 + 低位启动 + 涨停事件强度/估值分位/市场情绪）
+   标签：连续 max_ret_w 或三重障碍（止盈 up% / 止损 dn% / w 日到期）
+        ▼  ② train（zt_ml_tb.py train）
+   LightGBM 回归 · walk-forward 滚动重训 · 75% 训练 / 25% 留出(12 日 purge)
+        ▼  ③ sim（zt_ml_tb.py sim）
+   组合模拟：TopK 选股 + 障碍离场 + 排名缓冲换股 + 双边 0.2% 成本
+   产出：日均净收益 / 年化 / 最大回撤 / 胜率 / 年换手
+        ▼
+   评估：日均净收益 ≥ 1%（目标）→ 75/25 终判
+        ▼
+   冠军规则：年化更高 且 回撤更低 才替换 ml_tb_champion.json
+```
+
+### 7.2 自动研究循环（zt_ml_auto.py）
+
+1. **批次化标签配置**：窗口 3/5/10/20/30 × cont/triple × up/dn 阈值 × featset v1/v2/v3，每轮自动扩展，跑完自动微调阈值进入下一轮；
+2. **执行参数扫描**：gate(宽度门槛) × topn × minhold × buffer，每组实验独立落盘；
+3. **断点续跑**：已完成的标签配置跳过，崩溃自动重试，`last_error` 记录原因；
+4. **磁盘清理**：free < 12GB 时删除旧数据集（保留当前/冠军/最新 2 个）；
+5. **守护重启**：entrypoint 1.7 段常驻拉起，容器重启自动恢复；达标写 `ml_tb_target_reached.json` 后停止拉起；
+6. **监控**：页面「🧪 ML 训练监控」读 `ml_tb_auto.json`（批次/轮次/当前最优/终判状态）。
+
+### 7.3 关键环境变量（ML 实验）
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `ZT_ML_TAG` | 空 | 输出后缀（数据集/结果文件隔离） |
+| `ZT_ML_WINDOW` | 5 | 预测/持有窗口（交易日） |
+| `ZT_ML_LABEL` | cont | cont=连续 max_ret；triple=三重障碍 |
+| `ZT_ML_UP` / `ZT_ML_DN` | 0.10 / 0.06 | 止盈 / 止损阈值 |
+| `ZT_ML_FEATSET` | v1 | 特征集 v1/v2/v3 |
+| `ZT_ML_TARGET_DAILY` | 0.01 | 达标线：日均净收益 1% |
+
+> 约束：ML 策略遵守第 0 章低买高卖；ETF 策略仅作绩效对标（年化 19.68% / 回撤 −28.57%），不参与 ML 选品与执行。
