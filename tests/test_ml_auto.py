@@ -95,6 +95,65 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(lb["featset"], "v2")
         self.assertAlmostEqual(lb["up"], 0.10)
 
+    def test_pick_pair(self):
+        res = dict(sim=dict(excess_annual=0.05), sim_gated=dict(excess_annual=-0.01))
+        sim, gated = auto._pick_pair(res)
+        self.assertEqual(sim["excess_annual"], 0.05)
+        self.assertEqual(gated["excess_annual"], -0.01)
+
+    def test_metrics_three_modes(self):
+        res = dict(sim=dict(daily_mean_ret=0.001, excess_annual=0.05,
+                            max_drawdown=-0.2),
+                   sim_gated=dict(excess_annual=-0.01),
+                   years={2021: dict(ic=0.03), 2022: dict(ic=-0.01),
+                          2023: dict(ic=0.02), 2024: dict(ic=0.01)})
+        m = auto._metrics(res)
+        self.assertAlmostEqual(m["daily_mean_ret"], 0.001)
+        self.assertAlmostEqual(m["excess_annual"], 0.05)
+        self.assertAlmostEqual(m["excess_annual_ungated"], 0.05)
+        self.assertAlmostEqual(m["excess_annual_gated"], -0.01)
+        self.assertAlmostEqual(m["ic_mean"], 0.0125)
+        self.assertAlmostEqual(m["ic_pos_ratio"], 0.75)
+        self.assertEqual(m["ic_pos_years"], 3)
+
+    def test_judge_benchmark_excess(self):
+        m = dict(excess_annual=0.04, ic_mean=0.015, ic_pos_ratio=0.7,
+                 max_drawdown=-0.2)
+        self.assertTrue(auto._judge(m)[0])
+        m2 = dict(m, excess_annual=0.01)
+        passed, reasons = auto._judge(m2)
+        self.assertFalse(passed)
+        self.assertTrue(any("超额" in r for r in reasons))
+        m3 = dict(m, ic_mean=-0.01)
+        self.assertFalse(auto._judge(m3)[0])
+        m4 = dict(m, max_drawdown=-0.35)
+        self.assertFalse(auto._judge(m4)[0])
+
+    def test_judge_daily_mode(self):
+        old = auto.TARGET_MODE
+        try:
+            auto.TARGET_MODE = "daily"
+            self.assertTrue(auto._judge(dict(daily_mean_ret=0.02,
+                                           max_drawdown=-0.2))[0])
+            passed, reasons = auto._judge(dict(daily_mean_ret=0.001,
+                                             max_drawdown=-0.2))
+            self.assertFalse(passed)
+            self.assertTrue(any("日均" in r for r in reasons))
+        finally:
+            auto.TARGET_MODE = old
+
+    def test_judge_ic_mode_requires_ratio(self):
+        old = auto.TARGET_MODE
+        try:
+            auto.TARGET_MODE = "ic"
+            m = dict(excess_annual=0.04, ic_mean=0.03, ic_pos_ratio=0.5,
+                     max_drawdown=-0.2)
+            self.assertFalse(auto._judge(m)[0])
+            m["ic_pos_ratio"] = 0.7
+            self.assertTrue(auto._judge(m)[0])
+        finally:
+            auto.TARGET_MODE = old
+
 
 if __name__ == "__main__":
     unittest.main()

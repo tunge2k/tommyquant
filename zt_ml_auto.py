@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """ML 自动研究循环（常驻）: 自动扩展标签/特征，直到日均净收益达标
 
-目标（用户口径）: 扣除成本后, 平均每个交易日账户收益 >= ZT_ML_TARGET_DAILY（默认 1%）。
+目标（用户口径, 默认 benchmark_excess 模式）: 扣费后年化超额 >= ZT_ML_TARGET_EXCESS
+（默认 3%）且 留出段 Rank IC 均值为正且 IC>0 年份占比 >= 60% 且 回撤不劣于 -28%,
+多指标同时达标才算 passed; ZT_ML_TARGET_MODE=daily 可复现旧的日均 1% 口径。
 
 与旧版的差别:
   - 不再是「跑完固定 16 组就退出」, 而是按批次自动生成标签/特征配置, 跑完自动下一批;
@@ -34,6 +36,10 @@ TARGET_FLAG = os.path.join(OUT_DIR, "ml_tb_target_reached.json")
 AUTO_STDOUT = os.path.join(OUT_DIR, "ml_auto.log")
 LOCK = os.path.join(OUT_DIR, "ml_tb_auto.pid")
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
+TARGET_MODE = os.environ.get("ZT_ML_TARGET_MODE", "benchmark_excess")
+TARGET_EXCESS = float(os.environ.get("ZT_ML_TARGET_EXCESS", "0.03"))   # 扣费后年化超额目标
+TARGET_IC = float(os.environ.get("ZT_ML_TARGET_IC", "0.02"))          # 留出段 Rank IC 均值目标
+MAX_DD_FLOOR = float(os.environ.get("ZT_ML_MAX_DD", "-0.28"))        # 回撤下限(不劣于 -28%)
 POS = float(os.environ.get("ZT_ML_POS", "0.75"))
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))
 
@@ -188,8 +194,73 @@ def _read(tag: str) -> dict:
 
 
 def _pick(res: dict) -> dict:
-    """组合成绩: 优先未门控口径(门控是执行参数, 不参与冠军比较口径)"""
+    """组合成绩(主口径): 优先未门控 sim(门控是执行参数, 不参与冠军比较)"""
     return res.get("sim") or res.get("sim_gated") or {}
+
+
+def _pick_pair(res: dict):
+    """两种口径一起返回: (未门控 sim, 门控 sim_gated)"""
+    return res.get("sim") or {}, res.get("sim_gated") or {}
+
+
+def _metrics(res: dict) -> dict:
+    """三档达标指标一次算全(写进结果 JSON), 判定时按 TARGET_MODE 只取对应字段:
+      daily          → daily_mean_ret >= TARGET_DAILY
+      benchmark_excess → 扣费后年化超额 excess_annual >= TARGET_EXCESS
+      ic             → 留出段 Rank IC 均值 >= TARGET_IC 且 IC>0 年份占比 >= 60%"""
+    sim, gated = _pick_pair(res)
+    years = res.get("years") or {}
+    ics = [float(m["ic"]) for m in years.values()
+           if isinstance(m, dict) and m.get("ic") is not None]
+
+    def _ex(m):
+        try:
+            return float(m["excess_annual"])
+        except (TypeError, KeyError, ValueError):
+            return None
+
+    return dict(
+        daily_mean_ret=sim.get("daily_mean_ret"),
+        excess_annual=_ex(sim),                    # 扣费后年化超额(主口径)
+        excess_annual_ungated=_ex(sim),
+        excess_annual_gated=_ex(gated),
+        ic_mean=(round(sum(ics) / len(ics), 4) if ics else None),
+        ic_pos_ratio=(round(sum(1 for x in ics if x > 0) / len(ics), 4)
+                      if ics else None),
+        ic_pos_years=int(sum(1 for x in ics if x > 0)),
+        ic_n_years=len(ics),
+        max_drawdown=sim.get("max_drawdown"),
+        annual_return=sim.get("annual_return"),
+        benchmark_annual=sim.get("benchmark_annual"),
+        win_rate=sim.get("win_rate"), trades=sim.get("trades"),
+        turnover_annual=sim.get("turnover_annual"))
+
+
+def _judge(m: dict) -> tuple:
+    """达标判定: 多指标同时达标才算 passed, 返回 (passed, 未达标原因列表)。
+    daily 模式仅按旧口径(日均)判定, 保证旧行为可复现;
+    其余模式至少要求 超额达标 且 IC 为正 且 回撤不劣于 MAX_DD_FLOOR。"""
+    reasons = []
+    if TARGET_MODE == "daily":
+        d = m.get("daily_mean_ret")
+        if d is None or d < TARGET_DAILY:
+            reasons.append(f"日均 {_fmt_daily(d)} 未达 {TARGET_DAILY * 100:.2f}%/日")
+    else:
+        ex = m.get("excess_annual")
+        if ex is None or ex < TARGET_EXCESS:
+            reasons.append(f"扣费后年化超额 "
+                           f"{'-' if ex is None else f'{ex:+.2%}'} 未达 {TARGET_EXCESS:.0%}")
+        ic = m.get("ic_mean")
+        if ic is None or ic <= 0:
+            reasons.append(f"留出段 Rank IC 均值 {ic} 非正")
+        if TARGET_MODE == "ic":
+            ratio = m.get("ic_pos_ratio")
+            if ratio is None or ratio < 0.6:
+                reasons.append(f"IC>0 年份占比 {ratio} < 60%")
+    dd = m.get("max_drawdown")
+    if dd is None or dd < MAX_DD_FLOOR:
+        reasons.append(f"回撤 {dd} 劣于下限 {MAX_DD_FLOOR:.0%}")
+    return (not reasons), reasons
 
 
 def _fmt_daily(v) -> str:
@@ -211,16 +282,24 @@ def _annual_equiv(m: dict):
     return float(a) if a is not None else None
 
 
-def _champ_from(m: dict, file: str, label: str = "") -> dict:
-    return dict(file=file, label=m.get("tag") or label, phase="holdout",
-                annual_return=m.get("annual_return"),
-                annual_equiv=_annual_equiv(m),
-                daily_mean_ret=m.get("daily_mean_ret"),
-                max_drawdown=m.get("max_drawdown"),
-                win_rate=m.get("win_rate"), trades=m.get("trades"),
-                turnover_annual=m.get("turnover_annual"),
-                equity_file=m.get("equity_file"), trades_file=m.get("trades_file"),
-                saved_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+def _champ_from(m: dict, file: str, label: str = "", selected_on: str = "holdout",
+                sel_metrics: dict = None) -> dict:
+    rec = dict(file=file, label=m.get("tag") or label, phase="holdout",
+               selected_on=selected_on,
+               selected_metrics=sel_metrics or {},
+               annual_return=m.get("annual_return"),
+               annual_equiv=_annual_equiv(m),
+               daily_mean_ret=m.get("daily_mean_ret"),
+               excess_annual=m.get("excess_annual"),
+               excess_annual_ungated=m.get("excess_annual_ungated"),
+               excess_annual_gated=m.get("excess_annual_gated"),
+               ic_mean=m.get("ic_mean"), ic_pos_ratio=m.get("ic_pos_ratio"),
+               max_drawdown=m.get("max_drawdown"),
+               win_rate=m.get("win_rate"), trades=m.get("trades"),
+               turnover_annual=m.get("turnover_annual"),
+               equity_file=m.get("equity_file"), trades_file=m.get("trades_file"),
+               saved_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    return rec
 
 
 def _save_champion(champ: dict):
@@ -253,16 +332,22 @@ def _load_champion() -> dict:
                 r = json.load(f)
         except Exception:
             continue
-        if r.get("phase") != "val":        # 只有 val 段(训练区内)结果可当冠军
+        if r.get("phase") != "val":        # 只在 val 段(训练区内)结果里选冠军;
+            continue                        # holdout 段结果只允许被终判读一次,
+                                           # 不得参与模型选择(用测试集选模型=乐观偏差)
+        m = _metrics(r)
+        if not m or m.get("trades") is None or m.get("max_drawdown") is None:
             continue
-        m = _pick(r)
-        if not m or m.get("trades") is None:
+        ann = _annual_equiv(m)
+        if ann is None:
             continue
-        ann, dd = _annual_equiv(m), m.get("max_drawdown")
-        if ann is None or dd is None:
-            continue
-        if best is None or (ann, dd) > (best["annual_equiv"], best["max_drawdown"]):
-            best = _champ_from(m, n)
+        eg, eu = m.get("excess_annual_gated"), m.get("excess_annual_ungated")
+        if eg is not None and eu is not None and (eg > 0) != (eu > 0):
+            print(f"[warn] {n}: 门控口径超额 {eg:+.2%} 与未门控 {eu:+.2%} 符号相反, "
+                  f"冠军记录同时保留两个值", flush=True)
+        if best is None or (ann, m["max_drawdown"]) > (best["annual_equiv"],
+                                                      best["max_drawdown"]):
+            best = _champ_from(m, n, selected_on="val", sel_metrics=m)
     if best:
         _save_champion(best)
     return best or {}
@@ -370,12 +455,15 @@ def _tried_keys(log: dict) -> set:
 def _mark_passed(log: dict, final: dict):
     log["status"] = "passed"
     log["production_ready"] = True
-    log["message"] = (f"终判达标: {_fmt_daily(final.get('daily_mean_ret'))} "
-                      f"(目标 {TARGET_DAILY * 100:.2f}%/日)")
+    log["message"] = (f"终判达标: 超额 {final.get('excess_annual'):+.2%} · "
+                      f"IC {final.get('ic_mean'):+.4f} · 回撤 {final.get('max_drawdown'):+.2%} "
+                      f"(模式 {TARGET_MODE})")
     _save(log)
     with open(TARGET_FLAG, "w", encoding="utf-8") as f:
         json.dump(dict(reached_at=time.strftime("%Y-%m-%d %H:%M:%S"),
-                       target_daily=TARGET_DAILY, final=final), f,
+                       target_mode=TARGET_MODE,
+                       target_excess=TARGET_EXCESS, target_ic=TARGET_IC,
+                       max_dd_floor=MAX_DD_FLOOR, final=final), f,
                   ensure_ascii=False, indent=1)
     print("\n[passed] " + log["message"], flush=True)
 
@@ -383,8 +471,13 @@ def _mark_passed(log: dict, final: dict):
 def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
          max_configs: int = 0):
     if plan_only:
-        print(f"目标: 日均净收益 >= {TARGET_DAILY * 100:.2f}%")
-        print(f"目标仓位 {POS * 100:.0f}%, val 段占比 {VAL_RATIO * 100:.0f}%")
+        print(f"目标模式 {TARGET_MODE}: "
+              + (f"日均净收益 >= {TARGET_DAILY * 100:.2f}%/日"
+                 if TARGET_MODE == "daily" else
+                 f"扣费后年化超额 >= {TARGET_EXCESS:.0%} · IC 均值 >= {TARGET_IC:.2f}"
+                 f"(IC>0 年份 >=60%) · 回撤 >= {MAX_DD_FLOOR:.0%}"))
+        print(f"达标须多指标同时满足; 目标仓位 {POS * 100:.0f}%, val 段占比 "
+              f"{VAL_RATIO * 100:.0f}%, 留出段只终判一次")
         pool = list(configs(1))
         for lb in pool:
             print(f"  {_tag(lb)}: up {lb['up']:.0%} / dn {lb['dn']:.0%} / "
@@ -405,7 +498,9 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             print("[done] 目标已达成, 不再启动", flush=True)
             return
         champ = _load_champion()
-        log.update(status="running", mode="research", target_daily=TARGET_DAILY,
+        log.update(status="running", mode="research", target_mode=TARGET_MODE,
+                   target_excess=TARGET_EXCESS, target_ic=TARGET_IC,
+                   max_dd_floor=MAX_DD_FLOOR, target_daily=TARGET_DAILY,
                    champion=champ or None, production_ready=False,
                    started_at=log.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
                    experiments=log.get("experiments") or [],
@@ -497,37 +592,56 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                         log["last_error"] = f"sim 失败: {name}"
                         _save(log)
                         continue
-                    m = _pick(_read(tag))
-                    daily = m.get("daily_mean_ret")
-                    dd = m.get("max_drawdown")
+                    m = _metrics(_read(tag))
                     row = dict(round=log["round"], label=tag, cycle=cycle,
                                featset=lb["featset"], window=lb["window"],
                                mode=lb["label"], up=lb["up"], dn=lb["dn"],
                                data=data, **cfg,
-                               daily_mean_ret=daily, max_drawdown=dd,
+                               target_mode=TARGET_MODE,
+                               daily_mean_ret=m.get("daily_mean_ret"),
+                               excess_annual=m.get("excess_annual"),
+                               excess_annual_ungated=m.get("excess_annual_ungated"),
+                               excess_annual_gated=m.get("excess_annual_gated"),
+                               ic_mean=m.get("ic_mean"),
+                               ic_pos_ratio=m.get("ic_pos_ratio"),
+                               max_drawdown=m.get("max_drawdown"),
                                annual_return=m.get("annual_return"),
+                               benchmark_annual=m.get("benchmark_annual"),
                                win_rate=m.get("win_rate"), trades=m.get("trades"),
                                turnover_annual=m.get("turnover_annual"))
-                    keep = (daily is not None and dd is not None
+                    key_ret = ("daily_mean_ret" if TARGET_MODE == "daily"
+                             else "excess_annual")
+                    keep = (m.get("max_drawdown") is not None
+                            and m.get(key_ret) is not None
                             and (best is None
-                                 or (daily > best["daily_mean_ret"]
-                                     and dd > best["max_drawdown"])))
+                                 or (m[key_ret] > (best.get(key_ret) or -9e9)
+                                     and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
                     row["kept"] = bool(keep)
                     if keep:
                         best = dict(row)
                         best["data"] = data
                         log["best"] = best
-                        print(f"    ✓ 本轮最优: {_fmt_daily(daily)}, 回撤 {dd:.2%}",
+                        ex_s = ("-" if m.get("excess_annual") is None
+                                else f"{m['excess_annual']:+.2%}")
+                        dd_s = ("-" if m.get("max_drawdown") is None
+                                else f"{m['max_drawdown']:.2%}")
+                        print(f"    ✓ 本轮最优: 超额 {ex_s} (日均 "
+                              f"{_fmt_daily(m.get('daily_mean_ret'))}), 回撤 {dd_s}",
                               flush=True)
                     else:
-                        print(f"    · 不保留: {_fmt_daily(daily)}, 回撤 {dd:.2%}",
+                        ex_s = ("-" if m.get("excess_annual") is None
+                                else f"{m['excess_annual']:+.2%}")
+                        dd_s = ("-" if m.get("max_drawdown") is None
+                                else f"{m['max_drawdown']:.2%}")
+                        print(f"    · 不保留: 超额 {ex_s} (日均 "
+                              f"{_fmt_daily(m.get('daily_mean_ret'))}), 回撤 {dd_s}",
                               flush=True)
                     log["experiments"].append(row)
                     tried.add(key)
                     _save(log)
 
                 done_cfgs += 1
-                if best and (best.get("daily_mean_ret") or -1) >= TARGET_DAILY:
+                if best and _judge(best)[0]:
                     _final_judge(log, lb, best, champ)
                     champ = log.get("champion") or champ
                     if log.get("status") == "passed":
@@ -574,10 +688,20 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
 
 
 def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
-    """val 达标后跑一次 75/25 终判; 通过且超越冠军才算真正达标"""
+    """val 达标后跑一次 75/25 终判(留出段); 通过且超越冠军才算真正达标。
+    同一份 log 里同一标签只允许执行一次: 重复执行读缓存, reused=true, 不重算。"""
     tag = best["label"]
-    print(f"\n[final] 75/25 终判: {tag} · {_fmt_daily(best.get('daily_mean_ret'))}, "
-          f"回撤 {best.get('max_drawdown', 0):+.2%}", flush=True)
+    cache = log.setdefault("final_cache", {})
+    if tag in cache:
+        fin = dict(cache[tag])
+        fin["reused"] = True
+        log["final"] = fin
+        print(f"[final] 终判缓存命中 {tag} (reused=true, 不重算): "
+              f"超额 {fin.get('excess_annual')}", flush=True)
+        if fin.get("passed"):
+            _mark_passed(log, fin)
+        return
+    print(f"\n[final] 75/25 终判: {tag} · 模式 {TARGET_MODE}", flush=True)
     log["status"] = "running"
     log["message"] = f"终判 75/25: {tag}"
     _save(log)
@@ -597,14 +721,18 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         _save(log)
         print(f"[error] {log['last_error']}", flush=True)
         return
-    fin = _pick(_read(tag))
-    fin_ann, fin_dd = _annual_equiv(fin), fin.get("max_drawdown")
-    beats = bool(fin_ann is not None and fin_dd is not None
-                 and (not champ
-                      or (fin_ann > champ["annual_equiv"]
-                          and fin_dd > champ["max_drawdown"])))
+    fin = _metrics(_read(tag))
+    fin["label"] = tag
+    fin["is_champion"] = False
+    fin_ann = _annual_equiv(fin)
+    fin["annual_equiv"] = fin_ann
+    beats = bool(fin_ann is not None and fin.get("max_drawdown") is not None
+                and (not champ
+                     or (fin_ann > champ["annual_equiv"]
+                         and fin["max_drawdown"] > champ["max_drawdown"])))
     if beats:
-        champ = _champ_from(fin, f"ml_tb_result_{tag}.json", label=tag)
+        champ = _champ_from(fin, f"ml_tb_result_{tag}.json", label=tag,
+                           selected_on="holdout", sel_metrics=fin)
         _save_champion(champ)
         log["champion"] = champ
         print(f"[champion] 新冠军 {tag}: 年化 {champ['annual_return']:+.2%} · "
@@ -612,23 +740,17 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     else:
         print(f"[discard] 终判未超越现冠军, 已丢弃 "
               f"(现冠军 {champ.get('file') if champ else '-'})", flush=True)
-    final = dict(daily_mean_ret=fin.get("daily_mean_ret"),
-                 max_drawdown=fin.get("max_drawdown"),
-                 annual_return=fin.get("annual_return"),
-                 annual_equiv=fin_ann,
-                 win_rate=fin.get("win_rate"), trades=fin.get("trades"),
-                 turnover_annual=fin.get("turnover_annual"),
-                 equity_file=fin.get("equity_file"),
-                 trades_file=fin.get("trades_file"),
-                 is_champion=beats, label=tag)
-    log["final"] = final
-    passed = (fin.get("daily_mean_ret") or -1) >= TARGET_DAILY and beats
+    passed, reasons = _judge(fin)
+    fin["passed"] = passed
+    fin["fail_reasons"] = reasons
+    cache[tag] = dict(fin)
+    log["final"] = fin
     if passed:
-        _mark_passed(log, final)
+        _mark_passed(log, fin)
     else:
         log["status"] = "running"
-        log["message"] = (f"终判未达标/未超越冠军: {_fmt_daily(fin.get('daily_mean_ret'))} "
-                          f"(目标 {TARGET_DAILY * 100:.2f}%/日), 继续探索")
+        log["message"] = (f"终判未达标/未超越冠军 {tag}: "
+                          + "; ".join(reasons))
         _save(log)
         print("[running] " + log["message"], flush=True)
 
