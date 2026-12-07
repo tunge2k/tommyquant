@@ -74,6 +74,8 @@ CV_PURGE = 12                 # purge 下限: 每折验证集前至少留 12 个
 def _purge_days() -> int:
     """purge 交易日数：必须 >= 标签 horizon (WINDOW)，否则训练集末尾标签会伸进测试段"""
     return max(CV_PURGE, WINDOW)
+
+
 COST = 0.002                  # 单边成本（佣金+印花+滑点）
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
