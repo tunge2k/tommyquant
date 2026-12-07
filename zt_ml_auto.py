@@ -361,6 +361,17 @@ def _save_champion(champ: dict):
     os.replace(tmp, CHAMPION)
 
 
+def _consumed_tags() -> set:
+    """读取 ml_tb_auto.json 里 holdout_consumed —— 留出段已被消耗过的标签集合。
+    留出段是只检验一次的资源: 这些标签的结果不得再用于模型选择。"""
+    try:
+        with open(AUTO_LOG, encoding="utf-8") as f:
+            d = json.load(f)
+        return set(d.get("holdout_consumed") or [])
+    except Exception:
+        return set()
+
+
 def _load_champion() -> dict:
     """读取冠军; 首次运行时从 val 段历史结果里挑最优（收益高、回撤浅）。
     冠军只能来自 val 段(训练区内)——留出段是只检验一次的终判对象,
@@ -368,7 +379,14 @@ def _load_champion() -> dict:
     if os.path.exists(CHAMPION):
         try:
             with open(CHAMPION, encoding="utf-8") as f:
-                return json.load(f)
+                cached = json.load(f)
+            # 缓存来源必须是 val 段(训练区内)。holdout 段的冠军只允许被终判读一次,
+            # 不得作为「模型选择结果」被复用 —— 旧版在 purge 泄漏下从 holdout 取 max
+            # 产生的冠军(annual_equiv 虚高)会短路本函数, 让「只在 val 选冠军」失效。
+            if cached.get("selected_on") == "val" or cached.get("phase") == "val":
+                return cached
+            print("[champion] 旧冠军来源不合规(selected_on!=val), 已作废重选",
+                  flush=True)
         except Exception:
             pass
     best_alpha, best_fallback = None, None
@@ -387,6 +405,8 @@ def _load_champion() -> dict:
         if r.get("phase") != "val":        # 只在 val 段(训练区内)结果里选冠军;
             continue                        # holdout 段结果只允许被终判读一次,
                                            # 不得参与模型选择(用测试集选模型=乐观偏差)
+        if (r.get("tag") or "") in _consumed_tags():
+            continue                        # 留出段已被消耗过的标签, 不得再用于选冠军
         m = _metrics(r)
         if not m or m.get("trades") is None or m.get("max_drawdown") is None:
             continue
@@ -398,17 +418,22 @@ def _load_champion() -> dict:
             print(f"[warn] {n}: 门控口径超额 {eg:+.2%} 与未门控 {eu:+.2%} 符号相反, "
                   f"冠军记录同时保留两个值", flush=True)
         a = m.get("alpha_score")
+        # tag 从原始结果 r 取: m 是 _metrics(r) 的产物, 不含 tag 字段,
+        # 直接传 m 会让冠军记录的 label 变成空串
+        rtag = r.get("tag") or ""
         # 选择标准: 复合 alpha 分数优先(有 overall 段的新结果);
         # 旧结果没有 alpha_score 时退回 (年化, 回撤), 且只在没有 alpha 候选时启用
         if a is not None:
             if (best_alpha is None
                     or (a, m["max_drawdown"]) > (best_alpha["alpha_score"],
                                                  best_alpha["max_drawdown"])):
-                best_alpha = _champ_from(m, n, selected_on="val", sel_metrics=m)
+                best_alpha = _champ_from(m, n, label=rtag, selected_on="val",
+                                         sel_metrics=m)
         elif (best_fallback is None
               or (ann, m["max_drawdown"]) > (best_fallback["annual_equiv"],
                                              best_fallback["max_drawdown"])):
-            best_fallback = _champ_from(m, n, selected_on="val", sel_metrics=m)
+            best_fallback = _champ_from(m, n, label=rtag, selected_on="val",
+                                        sel_metrics=m)
     best = best_alpha or best_fallback
     if best:
         _save_champion(best)
@@ -798,9 +823,12 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
 
 def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     """val 达标后跑一次 75/25 终判(留出段); 通过且超越冠军才算真正达标。
-    同一份 log 里同一标签只允许执行一次: 重复执行读缓存, reused=true, 不重算。"""
+    同一份 log 里同一标签只允许执行一次: 重复执行读缓存, reused=true, 不重算。
+    留出段是"只检验一次"的资源: 已消耗过的标签记入 log['holdout_consumed'],
+    后续任何冠军选取逻辑都必须跳过这些标签。"""
     tag = best["label"]
     cache = log.setdefault("final_cache", {})
+    consumed = log.setdefault("holdout_consumed", [])
     if tag in cache:
         fin = dict(cache[tag])
         fin["reused"] = True
@@ -813,6 +841,9 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     print(f"\n[final] 75/25 终判: {tag} · 模式 {TARGET_MODE}", flush=True)
     log["status"] = "running"
     log["message"] = f"终判 75/25: {tag}"
+    # 标记留出段已被本标签消耗: 即使本次训练失败, 也不允许再用这个标签重跑终判
+    if tag not in consumed:
+        consumed.append(tag)
     _save(log)
     env = _env_for(lb, ZT_ML_PHASE="holdout")
     if best.get("data"):
@@ -835,8 +866,12 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     fin["is_champion"] = False
     fin_ann = _annual_equiv(fin)
     fin["annual_equiv"] = fin_ann
+    # 「超越现冠军」只在现冠军来自 val 段时才有意义 —— 两个留出段结果互相比,
+    # 等于把留出段用了两次。只有 val 冠军(annual_equiv 不含留出段污染)才能当基准。
+    # 无 champ 或 champ 非 val 来源 → 视为首次终判, 直接接受 fin(达标判定仍由 _judge 决定)。
+    champ_is_baseline = bool(champ) and champ.get("selected_on") == "val"
     beats = bool(fin_ann is not None and fin.get("max_drawdown") is not None
-                and (not champ
+                and (not champ_is_baseline
                      or (fin_ann > champ["annual_equiv"]
                          and fin["max_drawdown"] > champ["max_drawdown"])))
     if beats:
