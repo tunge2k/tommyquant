@@ -155,5 +155,81 @@ class TestHelpers(unittest.TestCase):
             auto.TARGET_MODE = old
 
 
+class TestAlphaScore(unittest.TestCase):
+    """复合 alpha 分数 = mean(top5_excess) × IC_IR × sqrt(有效天数)"""
+
+    def test_basic(self):
+        self.assertAlmostEqual(auto._alpha_score(0.002, 0.5, 100), 0.01, places=5)
+
+    def test_missing_returns_none(self):
+        self.assertIsNone(auto._alpha_score(None, 0.5, 100))
+        self.assertIsNone(auto._alpha_score(0.002, None, 100))
+        self.assertIsNone(auto._alpha_score(0.002, 0.5, 0))
+
+    def test_metrics_alpha_fields(self):
+        res = dict(
+            sim=dict(daily_mean_ret=0.001, excess_annual=0.05, max_drawdown=-0.2),
+            overall=dict(ic_mean=0.03, ic_std=0.06, ic_ir=0.5,
+                         ic_pos_ratio=0.55, decile_monotonic=0.9,
+                         top5_excess=0.004, ls_spread=0.008, days=500),
+            years={"2024": dict(ic=0.02, top5_excess=0.004),
+                   "2025": dict(ic=0.01, top5_excess=0.002)})
+        m = auto._metrics(res)
+        self.assertAlmostEqual(m["alpha_score"],
+                               auto._alpha_score(0.003, 0.5, 500), places=5)
+        self.assertAlmostEqual(m["alpha_ic_ir"], 0.5)
+        self.assertAlmostEqual(m["decile_monotonic"], 0.9)
+        self.assertAlmostEqual(m["ls_spread"], 0.008)
+        self.assertAlmostEqual(m["top5_excess_mean"], 0.003, places=5)
+        self.assertEqual(m["days"], 500)
+
+
+class TestTbAlphaMetrics(unittest.TestCase):
+    """zt_ml_tb._alpha_metrics: 合成数据上验证 IC/分层单调性/多空价差"""
+
+    @classmethod
+    def setUpClass(cls):
+        import zt_ml_tb as tb
+        cls.tb = tb
+
+    def _mk(self):
+        import numpy as np
+        import pandas as pd
+        rng = np.random.default_rng(7)
+        rows = []
+        for d in range(60):
+            date = f"2024-{(d // 28) + 1:02d}-{(d % 28) + 1:02d}"
+            n = 60
+            score = rng.normal(size=n)
+            # ret 与 score 强单调相关 + 微噪声 → 逐日 IC 接近 1, 分层单调
+            ret = score * 0.01 + rng.normal(scale=0.002, size=n)
+            for i in range(n):
+                rows.append(dict(date=date, symbol=f"sz{i:06d}",
+                                 score=score[i], ret_tb=ret[i]))
+        return pd.DataFrame(rows)
+
+    def test_alpha_metrics_values(self):
+        df = self._mk()
+        out = self.tb._alpha_metrics(df, df["score"].to_numpy())
+        self.assertGreater(out["ic_mean"], 0.5)
+        self.assertEqual(out["days"], 60)
+        self.assertGreater(out["ic_pos_ratio"], 0.9)
+        self.assertGreater(out["decile_monotonic"], 0.9)
+        self.assertGreater(out["top5_excess"], 0)
+        self.assertGreater(out["ls_spread"], 0)
+        # ic_ir/各分量均为 4 位舍入值, 用 2% 相对容差校验一致性
+        self.assertAlmostEqual(out["ic_ir"], out["ic_mean"] / out["ic_std"],
+                               delta=max(abs(out["ic_ir"]) * 0.02, 1e-6))
+
+    def test_alpha_metrics_no_nan(self):
+        """样本不足 → 全 None, 不返回 NaN 字面量(JSON 序列化安全)"""
+        df = self._mk().head(10)
+        out = self.tb._alpha_metrics(df, df["score"].to_numpy())
+        self.assertEqual(out["days"], 0)
+        for k in ("ic_mean", "ic_ir", "decile_monotonic",
+                  "top5_excess", "ls_spread"):
+            self.assertIsNone(out[k])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -106,7 +106,9 @@ def _lgb_train_valid(params, tr):
                                lgb.log_evaluation(0)])
 
 
-COST = 0.002                  # 单边成本（佣金+印花+滑点）
+COST = float(os.environ.get("ZT_ML_COST", "0.002"))   # 单边成本（佣金+印花+滑点）
+COST_SENS = [float(x) for x in os.environ.get("ZT_ML_COST_SENS", "").split(",")
+             if x.strip()]        # 成本敏感性扫描档位(单边), 如 ZT_ML_COST_SENS=0.0015,0.002,0.003
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
 # 与引擎对齐的可得特征（训练/推理同口径）
@@ -612,6 +614,70 @@ def _year_metrics(te, p):
                 univ_limit=round(float(np.nanmean(u_lim)) if u_lim else float("nan"), 4))
 
 
+def _rank_avg(x):
+    """平均秩(并列值取平均), 手写 Spearman 避免引入 scipy 依赖"""
+    x = np.asarray(x, dtype="float64")
+    r = x.argsort().argsort().astype("float64") + 1.0
+    for v in np.unique(x):
+        m = x == v
+        if m.sum() > 1:
+            r[m] = r[m].mean()
+    return r
+
+
+def _alpha_metrics(te, p):
+    """选股层面的 alpha 诊断(与成本、组合执行无关):
+      - ic_mean/ic_std/ic_ir: 逐日 Rank IC 的均值/标准差/信息比率
+      - ic_pos_ratio: IC > 0 的交易日占比
+      - decile_monotonic: 当日 score 分 5 档(Q1 最低~Q5 最高)后, 各档平均 ret_tb
+        与档位 1..5 的 Spearman 秩相关(越接近 1 分层越单调)
+      - top5_excess: mean(top5 - univ), 选股层面超额
+      - ls_spread: 多空价差 mean(top5 - bottom5)
+    全部返回 float, 缺失时返回 None(不返回 NaN 字面量, 便于 JSON 与自动循环判定)"""
+    te = te.assign(score=p)
+    ics, q_means, t5, b5, univ = [], [], [], [], []
+    for _, g_ in te.groupby("date", sort=False):
+        if len(g_) < 30:
+            continue
+        ics.append(g_["score"].rank().corr(g_["ret_tb"].rank()))
+        univ.append(float(g_["ret_tb"].mean()))
+        try:
+            q = pd.qcut(g_["score"], 5, labels=False, duplicates="drop")
+        except ValueError:
+            q = None
+        if q is not None and q.nunique() == 5:
+            q_means.append([float(g_.loc[q == qi, "ret_tb"].mean()) for qi in range(5)])
+        if len(g_) >= 5:
+            t5.append(float(g_.nlargest(5, "score")["ret_tb"].mean()))
+            b5.append(float(g_.nsmallest(5, "score")["ret_tb"].mean()))
+    if not ics:
+        return dict(ic_mean=None, ic_std=None, ic_ir=None, ic_pos_ratio=None,
+                    decile_monotonic=None, top5_excess=None, ls_spread=None,
+                    days=0)
+    ics = np.asarray(ics, dtype="float64")
+    ic_mean, ic_std = float(np.nanmean(ics)), float(np.nanstd(ics))
+    mono = None
+    if q_means:
+        qm = np.nanmean(np.asarray(q_means, dtype="float64"), axis=0)
+        if np.isfinite(qm).all() and float(np.std(qm)) > 0:
+            mono = float(np.corrcoef(_rank_avg(qm), np.arange(5.0))[0, 1])
+    t5m = float(np.nanmean(t5)) if t5 else None
+    b5m = float(np.nanmean(b5)) if b5 else None
+    unm = float(np.nanmean(univ))
+
+    def _r(v, n=5):
+        return round(float(v), n) if v is not None and np.isfinite(v) else None
+
+    return dict(ic_mean=_r(ic_mean, 4),
+                ic_std=_r(ic_std, 4),
+                ic_ir=_r(ic_mean / ic_std, 4) if ic_std > 0 else None,
+                ic_pos_ratio=_r(float((ics > 0).mean()), 4),
+                decile_monotonic=_r(mono, 4),
+                top5_excess=_r(t5m - unm, 5) if t5m is not None else None,
+                ls_spread=_r(t5m - b5m, 5) if (t5m is not None and b5m is not None) else None,
+                days=len(ics))
+
+
 def _event_study(df):
     """涨停前因子画像: 单特征区分「未来5日有涨停」的 AUC 与标准化均值差"""
     from sklearn.metrics import roc_auc_score
@@ -747,8 +813,9 @@ def holdout():
     years = {}
     for y in sorted(te["date"].str[:4].unique()):
         sub = te[te["date"].str[:4] == y]
-        years[y] = _year_metrics(sub, model.predict(sub[FEATURES], num_threads=8))
-    overall = _year_metrics(te, p)
+        ps = model.predict(sub[FEATURES], num_threads=8)
+        years[y] = {**_year_metrics(sub, ps), **_alpha_metrics(sub, ps)}
+    overall = {**_year_metrics(te, p), **_alpha_metrics(te, p)}
     event = _event_study(df)
     imp = model.feature_importance("gain")
     imp = imp / imp.sum()
@@ -822,6 +889,16 @@ def _benchmark(d0: str, d1: str) -> pd.Series:
     # 不复权价拆股会产生假暴跌, 单日涨跌幅裁剪到主板涨跌停附近
     b["p"] = pd.to_numeric(b["pct_chg"], errors="coerce").clip(-11, 11) / 100
     return b.groupby("date")["p"].mean()
+
+
+def _benchmark_etf(start: str, end: str):
+    """ETF 基准年化（项目文档 §11 口径, ETF 基准年化约 19.68%）。
+
+    TODO: 库内尚无现成的 ETF 基准行情表/实现（需宽基 ETF 复权收盘序列,
+    如 510300/510500, 按日期区间折算年化）。接入数据源前返回 None,
+    不编造数值。结果 JSON 的 benchmark_annual_etf 字段保持 None。
+    """
+    return None
 
 
 def _sim_once(gate: bool, cost: float):
@@ -1009,8 +1086,27 @@ def _sim_once(gate: bool, cost: float):
 def sim(gate: bool = True):
     _status(running=True, stage="sim", progress=5, message="加载样本外打分")
     net, eq, equity_dates, tr = _sim_once(gate, COST)
-    gross, _, _, _ = _sim_once(gate, 0.0)
+    gross, _, _, _ = _sim_once(gate, 0.0)          # 零成本(gross)只跑这一次, 敏感性档复用
     out = dict(net)
+    out["benchmark_annual_etf"] = _benchmark_etf(min(equity_dates), max(equity_dates))
+    # 成本敏感性: 每档各跑一遍 _sim_once; 主成本档与零成本档复用已有结果, 不重复跑
+    sens = []
+    for c in COST_SENS:
+        if c == COST:
+            m = net
+        elif c == 0.0:
+            m = gross
+        else:
+            m = _sim_once(gate, c)[0]
+        sens.append(dict(cost=round(c, 4),
+                         annual_return=m["annual_return"],
+                         excess_annual=m["excess_annual"],
+                         max_drawdown=m["max_drawdown"],
+                         sharpe=m["sharpe"],
+                         daily_mean_ret=m["daily_mean_ret"]))
+    if sens:
+        out["cost_sensitivity"] = sens
+    gross_excess = round(float(gross["annual_return"] - net["benchmark_annual"]), 4)
     out["gross_annual_return"] = gross["annual_return"]
     out["gross_total_return"] = gross["total_return"]
     out["gross_per_trade_avg"] = gross["per_trade_avg"]
@@ -1031,9 +1127,19 @@ def sim(gate: bool = True):
           % (TOP_N, LABEL_MODE, WINDOW, UP_PCT * 100, DN_PCT * 100, TARGET_POS * 100,
              ", 宽度门控" if gate else ""))
     for k, v in out.items():
-        if k != "per_year":
+        if k not in ("per_year", "cost_sensitivity"):
             print(f"  {k:<22} {v}")
     print("  分年:", json.dumps(out["per_year"], ensure_ascii=False))
+    print(f"  扣费超额(单边成本 {COST:.2%}): {net['excess_annual']:+.2%}/年")
+    print(f"  零成本超额(gross): {gross_excess:+.2%}/年 → 成本吃掉 "
+          f"{round(gross_excess - net['excess_annual'], 4):+.2%}/年 "
+          f"(换手 {net['turnover_annual']} 倍/年)")
+    if sens:
+        print("  成本敏感性(单边成本 → 年化/超额/回撤/夏普/日均):")
+        for s in sens:
+            print(f"    {s['cost']:.4f}: 年化 {s['annual_return']:+.2%} · 超额 "
+                  f"{s['excess_annual']:+.2%} · 回撤 {s['max_drawdown']:+.2%} · "
+                  f"夏普 {s['sharpe']} · 日均 {s['daily_mean_ret']}")
 
     eq_path = EQUITY.replace(".csv", "_gated.csv" if gate else ".csv")
     pd.DataFrame({"date": equity_dates, "equity": eq.astype("float64")}).to_csv(
@@ -1082,7 +1188,7 @@ def roll(step_months: int = 6):
         tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
         model = _lgb_train_valid(params, tr)
         p = model.predict(te[FEATURES], num_threads=8)
-        mm = _year_metrics(te, p)
+        mm = {**_year_metrics(te, p), **_alpha_metrics(te, p)}
         mm["best_iter"] = int(model.best_iteration)
         rows.append(dict(block=f"{m0}~{m1}", purge_days=int(purge_n), **mm))
         oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
@@ -1157,7 +1263,7 @@ def cv(k: int = CV_FOLDS):
                 message=f"第 {j}/{k} 折训练: {v_start}~{v_end}")
         model = _lgb_train_valid(params, tr)
         p = model.predict(va[FEATURES], num_threads=8)
-        m = _year_metrics(va, p)
+        m = {**_year_metrics(va, p), **_alpha_metrics(va, p)}
         m["best_iter"] = int(model.best_iteration)
         folds.append(dict(fold=f"F{j}", val=f"{v_start}~{v_end}",
                           train_end=str(train_end), purge_days=int(purge_n),
@@ -1177,7 +1283,9 @@ def cv(k: int = CV_FOLDS):
             if vals else (None, None)
 
     summary = {}
-    for key in ("ic", "top5", "univ", "top5_hit", "univ_hit", "top5_limit", "univ_limit"):
+    for key in ("ic", "top5", "univ", "top5_hit", "univ_hit", "top5_limit",
+                "univ_limit", "ic_mean", "ic_ir", "ic_pos_ratio",
+                "decile_monotonic", "top5_excess", "ls_spread"):
         mu, sd = _agg(key)
         summary[key] = dict(mean=mu, std=sd)
     ic_pos = int(sum(1 for f in folds if np.isfinite(f.get("ic", np.nan)) and f["ic"] > 0))

@@ -203,15 +203,35 @@ def _pick_pair(res: dict):
     return res.get("sim") or {}, res.get("sim_gated") or {}
 
 
+def _alpha_score(t5_mean, ic_ir, days):
+    """复合 alpha 分数 = mean(top5_excess) × IC_IR × sqrt(有效天数)。
+    选股层面(与成本无关)的超额 × IC 信息比率 × 信心权重(样本天数)。
+    任一因子缺失返回 None —— 缺失时调用方退回旧排序键, 不瞎猜。"""
+    if t5_mean is None or ic_ir is None or not days:
+        return None
+    try:
+        return round(float(t5_mean) * float(ic_ir) * (float(days) ** 0.5), 5)
+    except (TypeError, ValueError):
+        return None
+
+
 def _metrics(res: dict) -> dict:
     """三档达标指标一次算全(写进结果 JSON), 判定时按 TARGET_MODE 只取对应字段:
       daily          → daily_mean_ret >= TARGET_DAILY
       benchmark_excess → 扣费后年化超额 excess_annual >= TARGET_EXCESS
-      ic             → 留出段 Rank IC 均值 >= TARGET_IC 且 IC>0 年份占比 >= 60%"""
+      ic             → 留出段 Rank IC 均值 >= TARGET_IC 且 IC>0 年份占比 >= 60%
+    alpha 指标来自结果 JSON 的 overall 段(zt_ml_tb._alpha_metrics 产出):
+      alpha_ic_mean/std/ir(逐日 Rank IC)、alpha_day_pos_ratio(IC>0 交易日占比)、
+      decile_monotonic(5 档分层单调性)、top5_excess/ls_spread(与成本无关)。"""
     sim, gated = _pick_pair(res)
     years = res.get("years") or {}
     ics = [float(m["ic"]) for m in years.values()
            if isinstance(m, dict) and m.get("ic") is not None]
+    ov = res.get("overall") or {}
+    years_t5 = [float(v["top5_excess"]) for v in years.values()
+                if isinstance(v, dict) and v.get("top5_excess") is not None]
+    t5_mean = (sum(years_t5) / len(years_t5)) if years_t5 else ov.get("top5_excess")
+    days = ov.get("days")
 
     def _ex(m):
         try:
@@ -229,6 +249,16 @@ def _metrics(res: dict) -> dict:
                       if ics else None),
         ic_pos_years=int(sum(1 for x in ics if x > 0)),
         ic_n_years=len(ics),
+        alpha_score=_alpha_score(t5_mean, ov.get("ic_ir"), days),
+        alpha_ic_mean=ov.get("ic_mean"),
+        alpha_ic_std=ov.get("ic_std"),
+        alpha_ic_ir=ov.get("ic_ir"),
+        alpha_day_pos_ratio=ov.get("ic_pos_ratio"),
+        decile_monotonic=ov.get("decile_monotonic"),
+        top5_excess=ov.get("top5_excess"),
+        top5_excess_mean=(round(t5_mean, 5) if t5_mean is not None else None),
+        ls_spread=ov.get("ls_spread"),
+        days=days,
         max_drawdown=sim.get("max_drawdown"),
         annual_return=sim.get("annual_return"),
         benchmark_annual=sim.get("benchmark_annual"),
@@ -294,6 +324,14 @@ def _champ_from(m: dict, file: str, label: str = "", selected_on: str = "holdout
                excess_annual_ungated=m.get("excess_annual_ungated"),
                excess_annual_gated=m.get("excess_annual_gated"),
                ic_mean=m.get("ic_mean"), ic_pos_ratio=m.get("ic_pos_ratio"),
+               alpha_score=m.get("alpha_score"),
+               alpha_ic_mean=m.get("alpha_ic_mean"),
+               alpha_ic_ir=m.get("alpha_ic_ir"),
+               alpha_day_pos_ratio=m.get("alpha_day_pos_ratio"),
+               decile_monotonic=m.get("decile_monotonic"),
+               top5_excess=m.get("top5_excess"),
+               top5_excess_mean=m.get("top5_excess_mean"),
+               ls_spread=m.get("ls_spread"),
                max_drawdown=m.get("max_drawdown"),
                win_rate=m.get("win_rate"), trades=m.get("trades"),
                turnover_annual=m.get("turnover_annual"),
@@ -319,7 +357,7 @@ def _load_champion() -> dict:
                 return json.load(f)
         except Exception:
             pass
-    best = None
+    best_alpha, best_fallback = None, None
     try:
         names = [n for n in os.listdir(OUT_DIR)
                  if n.startswith("ml_tb_result") and n.endswith(".json")]
@@ -345,9 +383,19 @@ def _load_champion() -> dict:
         if eg is not None and eu is not None and (eg > 0) != (eu > 0):
             print(f"[warn] {n}: 门控口径超额 {eg:+.2%} 与未门控 {eu:+.2%} 符号相反, "
                   f"冠军记录同时保留两个值", flush=True)
-        if best is None or (ann, m["max_drawdown"]) > (best["annual_equiv"],
-                                                      best["max_drawdown"]):
-            best = _champ_from(m, n, selected_on="val", sel_metrics=m)
+        a = m.get("alpha_score")
+        # 选择标准: 复合 alpha 分数优先(有 overall 段的新结果);
+        # 旧结果没有 alpha_score 时退回 (年化, 回撤), 且只在没有 alpha 候选时启用
+        if a is not None:
+            if (best_alpha is None
+                    or (a, m["max_drawdown"]) > (best_alpha["alpha_score"],
+                                                 best_alpha["max_drawdown"])):
+                best_alpha = _champ_from(m, n, selected_on="val", sel_metrics=m)
+        elif (best_fallback is None
+              or (ann, m["max_drawdown"]) > (best_fallback["annual_equiv"],
+                                             best_fallback["max_drawdown"])):
+            best_fallback = _champ_from(m, n, selected_on="val", sel_metrics=m)
+    best = best_alpha or best_fallback
     if best:
         _save_champion(best)
     return best or {}
@@ -604,18 +652,35 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                                excess_annual_gated=m.get("excess_annual_gated"),
                                ic_mean=m.get("ic_mean"),
                                ic_pos_ratio=m.get("ic_pos_ratio"),
+                               alpha_score=m.get("alpha_score"),
+                               alpha_ic_ir=m.get("alpha_ic_ir"),
+                               alpha_ic_mean=m.get("alpha_ic_mean"),
+                               alpha_day_pos_ratio=m.get("alpha_day_pos_ratio"),
+                               decile_monotonic=m.get("decile_monotonic"),
+                               top5_excess=m.get("top5_excess"),
+                               ls_spread=m.get("ls_spread"),
                                max_drawdown=m.get("max_drawdown"),
                                annual_return=m.get("annual_return"),
                                benchmark_annual=m.get("benchmark_annual"),
                                win_rate=m.get("win_rate"), trades=m.get("trades"),
                                turnover_annual=m.get("turnover_annual"))
-                    key_ret = ("daily_mean_ret" if TARGET_MODE == "daily"
-                             else "excess_annual")
-                    keep = (m.get("max_drawdown") is not None
-                            and m.get(key_ret) is not None
-                            and (best is None
-                                 or (m[key_ret] > (best.get(key_ret) or -9e9)
-                                     and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
+                    # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
+                    # 5 仓组合靠几笔运气交易刷出的日均收益不再主导排序);
+                    # alpha_score 缺失(旧结果无 overall 段)时退回旧口径
+                    a = m.get("alpha_score")
+                    if a is not None:
+                        keep = (m.get("max_drawdown") is not None
+                                and (best is None
+                                     or (a > (best.get("alpha_score") or -9e9)
+                                         and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
+                    else:
+                        key_ret = ("daily_mean_ret" if TARGET_MODE == "daily"
+                                   else "excess_annual")
+                        keep = (m.get("max_drawdown") is not None
+                                and m.get(key_ret) is not None
+                                and (best is None
+                                     or (m[key_ret] > (best.get(key_ret) or -9e9)
+                                         and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
                     row["kept"] = bool(keep)
                     if keep:
                         best = dict(row)
@@ -625,17 +690,17 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                                 else f"{m['excess_annual']:+.2%}")
                         dd_s = ("-" if m.get("max_drawdown") is None
                                 else f"{m['max_drawdown']:.2%}")
-                        print(f"    ✓ 本轮最优: 超额 {ex_s} (日均 "
-                              f"{_fmt_daily(m.get('daily_mean_ret'))}), 回撤 {dd_s}",
-                              flush=True)
+                        print(f"    ✓ 本轮最优: alpha_score {a} · 超额 {ex_s} "
+                              f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
+                              f"回撤 {dd_s}", flush=True)
                     else:
                         ex_s = ("-" if m.get("excess_annual") is None
                                 else f"{m['excess_annual']:+.2%}")
                         dd_s = ("-" if m.get("max_drawdown") is None
                                 else f"{m['max_drawdown']:.2%}")
-                        print(f"    · 不保留: 超额 {ex_s} (日均 "
-                              f"{_fmt_daily(m.get('daily_mean_ret'))}), 回撤 {dd_s}",
-                              flush=True)
+                        print(f"    · 不保留: alpha_score {a} · 超额 {ex_s} "
+                              f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
+                              f"回撤 {dd_s}", flush=True)
                     log["experiments"].append(row)
                     tried.add(key)
                     _save(log)
