@@ -386,5 +386,144 @@ class TestSimExecSwitches(unittest.TestCase):
         del self.DATES
 
 
+class TestSimTrailExit(unittest.TestCase):
+    """P12 trail 模式: 移动止损状态机（合成数据集 + 合成日线, monkeypatch _load_bars）"""
+
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+        import pandas as pd
+        cls.np, cls.pd = np, pd
+        import zt_ml_tb as tb
+        cls.tb = tb
+        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+
+    DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
+             "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
+             "2024-01-12"]
+
+    def _mk(self, ohlc):
+        """ohlc: 每日 (open,high,low,close) 或 None(停牌: 日线无该行, 但数据集仍有行)。
+        主标的 day0 高分, day1 以 10.0 进场"""
+        pd, np = self.pd, self.np
+        dates = self.DATES
+        rows, oos = [], []
+        bd, bo, bh, bl, bc = [], [], [], [], []
+        for i, d in enumerate(dates):
+            o, h, l, c = ohlc[i] if ohlc[i] else (10.0, 10.0, 10.0, 10.0)
+            rows.append(dict(date=d, symbol="sz000001", close=c, high=h, low=l,
+                             open=o, entry_open=10.0, entry_date=dates[1],
+                             exit_date=dates[8], exit_price=10.0,
+                             ret_tb=0.0, max_ret=0.2, env_up_ratio=1.0))
+            oos.append(dict(date=d, symbol="sz000001",
+                            score=1.0 if i == 0 else 0.1))
+            if ohlc[i]:
+                bd.append(d)
+                bo.append(o)
+                bh.append(h)
+                bl.append(l)
+                bc.append(c)
+        bars = {"sz000001": (np.array(bd), np.array(bo, "float32"),
+                             np.array(bh, "float32"), np.array(bl, "float32"),
+                             np.array(bc, "float32"))}
+        return pd.DataFrame(rows), pd.DataFrame(oos), bars
+
+    def _run(self, df, oos, bars, max_hold=0):
+        tb = self.tb
+        old = (tb.EXIT_MODE, tb.TRAIL_TRIG, tb.TRAIL_PCT, tb.INIT_STOP,
+               tb.MAX_HOLD, tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER,
+               tb.TOP_N, tb.WINDOW, tb.GATE, tb.TP_PCT, tb.COOLDOWN,
+               tb.ENTRY_RANK, tb._load_bars)
+        tb.EXIT_MODE = "trail"
+        tb.TRAIL_TRIG, tb.TRAIL_PCT, tb.INIT_STOP = 0.10, 0.05, 0.06
+        tb.MAX_HOLD, tb.ROTATE, tb.MIN_HOLD = max_hold, False, 3
+        tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW = 0, 1, 5
+        tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, 0.0, 0, 0
+        tb._load_bars = lambda a, b: bars
+        try:
+            return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
+        finally:
+            (tb.EXIT_MODE, tb.TRAIL_TRIG, tb.TRAIL_PCT, tb.INIT_STOP,
+             tb.MAX_HOLD, tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER,
+             tb.TOP_N, tb.WINDOW, tb.GATE, tb.TP_PCT, tb.COOLDOWN,
+             tb.ENTRY_RANK, tb._load_bars) = old
+
+    def test_trail_activates_and_exits(self):
+        """day2 收盘 peak=11.3 启动(当日不生效), day3 盘中 low 10.6 ≤ 11.3*0.95=10.735
+        → 移动止损成交 min(open,10.735); 无"止盈"原因"""
+        ohlc = [(10.0, 10.0, 10.0, 10.0),
+                (10.0, 10.2, 9.9, 10.1),
+                (10.1, 11.3, 10.0, 11.2),
+                (11.2, 11.4, 10.6, 10.7),
+                (10.7, 10.8, 10.5, 10.6),
+                (10.6, 10.7, 10.4, 10.5),
+                (10.5, 10.6, 10.3, 10.4),
+                (10.4, 10.5, 10.2, 10.3),
+                (10.3, 10.4, 10.1, 10.2)]
+        df, oos, bars = self._mk(ohlc)
+        out, _, _, tr = self._run(df, oos, bars)
+        self.assertEqual(len(tr), 1)
+        t = tr.iloc[0]
+        self.assertEqual(t["reason"], "移动止损")
+        self.assertEqual(t["exit"], self.DATES[3])
+        self.assertAlmostEqual(t["exit_px"], 10.735, places=3)
+        self.assertEqual(t["hold"], 2)
+        self.assertGreater(t["ret"], 0.07)          # 盈利远超 +10% 封顶前的中位
+        self.assertNotIn("止盈", set(tr["reason"]))
+        self.assertEqual(out["exit_mode"], "trail")
+        self.assertEqual(out["max_hold"], 5)        # MAX_HOLD=0 → WINDOW
+
+    def test_initial_stop_before_activation(self):
+        """启动前保护止损: day2 low 9.3 ≤ 10*0.94 → 初始止损, 成交 min(open,9.4)"""
+        ohlc = [(10.0, 10.0, 10.0, 10.0),
+                (10.0, 10.1, 9.9, 10.0),
+                (9.5, 9.6, 9.3, 9.4),
+                (9.4, 9.5, 9.2, 9.3),
+                (9.3, 9.4, 9.1, 9.2),
+                (9.2, 9.3, 9.0, 9.1),
+                (9.1, 9.2, 9.0, 9.1),
+                (9.1, 9.2, 9.0, 9.1),
+                (9.1, 9.2, 9.0, 9.1)]
+        df, oos, bars = self._mk(ohlc)
+        _, _, _, tr = self._run(df, oos, bars)
+        self.assertEqual(len(tr), 1)
+        self.assertEqual(tr.iloc[0]["reason"], "初始止损")
+        self.assertAlmostEqual(tr.iloc[0]["exit_px"], 9.4, places=3)
+
+    def test_max_hold_expiry(self):
+        """从未启动/触发止损: held_days ≥ MAX_HOLD=3 → day4 按收盘离场, reason=到期"""
+        ohlc = [(10.0, 10.0, 10.0, 10.0)] + [
+            (10.0, 10.3, 9.95, 10.2)] * 8
+        df, oos, bars = self._mk(ohlc)
+        _, _, _, tr = self._run(df, oos, bars, max_hold=3)
+        self.assertEqual(len(tr), 1)
+        t = tr.iloc[0]
+        self.assertEqual(t["reason"], "到期")
+        self.assertEqual(t["exit"], self.DATES[4])
+        self.assertEqual(t["hold"], 3)
+        self.assertAlmostEqual(t["exit_px"], 10.2, places=3)
+
+    def test_suspended_day_skipped(self):
+        """停牌日(day2, 数据集有行但日线无): 不更新 peak 也不触发止损;
+        day3 恢复后 peak 才启动, day4 移动止损离场"""
+        ohlc = [(10.0, 10.0, 10.0, 10.0),
+                (10.0, 10.2, 9.9, 10.1),
+                None,                          # 停牌: 数据集行按 10.0 填充, bars 缺 day2
+                (10.1, 11.4, 10.0, 11.3),
+                (11.2, 11.3, 10.8, 11.0),
+                (10.9, 10.9, 10.2, 10.3),
+                (10.3, 10.4, 10.1, 10.2),
+                (10.2, 10.3, 10.0, 10.1),
+                (10.1, 10.2, 10.0, 10.1)]
+        # 停牌日数据集行用会触发止损的低价(8.8), 若 bars 误含该日则 day2 就离场
+        df, oos, bars = self._mk(ohlc)
+        df.loc[df["date"] == self.DATES[2], ["low", "close"]] = [8.8, 9.0]
+        _, _, _, tr = self._run(df, oos, bars)
+        self.assertEqual(len(tr), 1)
+        t = tr.iloc[0]
+        self.assertEqual(t["reason"], "移动止损")
+        self.assertEqual(t["exit"], self.DATES[4])   # day4 而非 day2
+
+
 if __name__ == "__main__":
     unittest.main()
