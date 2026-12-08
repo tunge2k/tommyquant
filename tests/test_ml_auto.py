@@ -252,7 +252,7 @@ class TestTbAlphaMetrics(unittest.TestCase):
 
 
 class TestSimExecSwitches(unittest.TestCase):
-    """执行层开关: ZT_ML_RANK_EXIT / ZT_ML_TP（合成数据, 不碰训练侧）"""
+    """执行层开关: ZT_ML_ROTATE / ZT_ML_TP / ZT_ML_COOLDOWN / ZT_ML_ENTRY_RANK（合成数据, 不碰训练侧）"""
 
     @classmethod
     def setUpClass(cls):
@@ -267,7 +267,7 @@ class TestSimExecSwitches(unittest.TestCase):
              "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
              "2024-01-12"]
 
-    def _mk(self, exit_idx, exit_price, px, with_rival=True):
+    def _mk(self, exit_idx, exit_price, px, with_rival=True, rival_score=0.9):
         """主标的 day0 高分进场; with_rival 时 day1+ 有备选股排名压过主标的"""
         pd = self.pd
         dates = self.DATES
@@ -288,31 +288,32 @@ class TestSimExecSwitches(unittest.TestCase):
                                  entry_open=20.0, entry_date=dates[2],
                                  exit_date=dates[8], exit_price=20.0,
                                  ret_tb=0.0, max_ret=0.0, env_up_ratio=1.0))
-                oos.append(dict(date=d, symbol="sz000002", score=0.9))
+                oos.append(dict(date=d, symbol="sz000002", score=rival_score))
         return (pd.DataFrame(rows), pd.DataFrame(oos))
 
-    def _run(self, df, oos, rank_exit, tp_pct, up_pct=0.10):
+    def _run(self, df, oos, rotate, tp_pct, up_pct=0.10, cooldown=0, entry_rank=0):
         tb = self.tb
-        old = (tb.RANK_EXIT, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
-               tb.TOP_N, tb.WINDOW, tb.GATE)
-        tb.RANK_EXIT, tb.TP_PCT, tb.UP_PCT = rank_exit, tp_pct, up_pct
+        old = (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
+               tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK)
+        tb.ROTATE, tb.TP_PCT, tb.UP_PCT = rotate, tp_pct, up_pct
         tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N = 3, 0, 1
         tb.WINDOW, tb.GATE = 5, 0.0
+        tb.COOLDOWN, tb.ENTRY_RANK = cooldown, entry_rank
         try:
             return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
         finally:
-            (tb.RANK_EXIT, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
-             tb.TOP_N, tb.WINDOW, tb.GATE) = old
+            (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
+             tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK) = old
 
     def _main_trades(self, tr):
         return [t for t in tr.itertuples() if t.sym == "sz000001"]
 
     def test_rank_exit_off(self):
-        """排名跌出后: 基线排名换出(10.9); RANK_EXIT=0 持有到止盈(11.0)"""
+        """排名跌出后: 基线排名换出(10.9); ROTATE=0 持有到止盈(11.0)"""
         px = [10.0, 10.5, 10.8, 11.0, 10.9, 10.8, 10.7, 10.6, 10.5]
         df, oos = self._mk(6, 11.0, px)
-        base = self._run(df, oos, rank_exit=True, tp_pct=0.0)
-        off = self._run(df, oos, rank_exit=False, tp_pct=0.0)
+        base = self._run(df, oos, rotate=True, tp_pct=0.0)
+        off = self._run(df, oos, rotate=False, tp_pct=0.0)
         bt = self._main_trades(base[3])
         ot = self._main_trades(off[3])
         self.assertEqual(len(bt), 1)
@@ -320,13 +321,15 @@ class TestSimExecSwitches(unittest.TestCase):
         self.assertEqual(len(ot), 1)
         self.assertEqual(ot[0].reason, "止盈")
         self.assertGreater(off[0]["total_return"], base[0]["total_return"])
+        # ROTATE=0 时全部离场原因不应出现"排名换出"
+        self.assertNotIn("排名换出", set(off[3]["reason"]))
 
     def test_tp_override(self):
         """TP_PCT=0.15: 止盈不封顶 10%, day5 日内 high 触及挂单价按 +15% 成交"""
         px = [10.0, 10.5, 10.8, 11.0, 11.2, 11.6, 11.5, 11.4, 11.3]
         df, oos = self._mk(3, 11.0, px, with_rival=False)
-        base = self._run(df, oos, rank_exit=True, tp_pct=0.0)
-        up = self._run(df, oos, rank_exit=True, tp_pct=0.15)
+        base = self._run(df, oos, rotate=True, tp_pct=0.0)
+        up = self._run(df, oos, rotate=True, tp_pct=0.15)
         self.assertEqual(self._main_trades(base[3])[0].reason, "止盈")
         ut = self._main_trades(up[3])
         self.assertEqual(ut[0].reason, "止盈放开")
@@ -337,10 +340,50 @@ class TestSimExecSwitches(unittest.TestCase):
         """TP 未触及: 宽限期满按收盘离场, 结果比基线差也如实"""
         px = [10.0, 10.5, 10.8, 11.0, 10.8, 10.8, 10.8, 10.8, 10.8]
         df, oos = self._mk(3, 11.0, px, with_rival=False)
-        out = self._run(df, oos, rank_exit=True, tp_pct=0.15)
+        out = self._run(df, oos, rotate=True, tp_pct=0.15)
         t = self._main_trades(out[3])[0]
         self.assertEqual(t.reason, "止盈放开到期")
         self.assertLess(out[0]["total_return"], 0.1)
+
+    def test_cooldown_blocks_reentry(self):
+        """COOLDOWN=1: 主标的 day1 止盈离场后, 备选股 day2 进场信号被冷静期丢弃;
+        COOLDOWN=0 时正常补位"""
+        px = [10.0, 11.0, 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7]
+        df, oos = self._mk(1, 11.0, px)
+        on = self._run(df, oos, rotate=False, tp_pct=0.0, cooldown=0)
+        cd = self._run(df, oos, rotate=False, tp_pct=0.0, cooldown=1)
+        self.assertEqual(len(on[3]), 2)          # 主标的 + 补位的备选股
+        self.assertEqual(len(cd[3]), 1)          # 冷静期内信号丢弃, 只剩主标的
+        self.assertEqual(cd[0]["rotate"], False)
+        self.assertEqual(cd[0]["cooldown"], 1)
+
+    def test_entry_rank_gate(self):
+        """ENTRY_RANK 门槛: 信号日排名超限的候选不进场; 0=等于 TOP_N"""
+        px = [10.0, 11.0, 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7]
+        # 备选股 score 低于主标的 → 信号日(day1)排名 2, 超过 TOP_N=1
+        df, oos = self._mk(1, 11.0, px, rival_score=0.05)
+        strict = self._run(df, oos, rotate=False, tp_pct=0.0, entry_rank=0)
+        loose = self._run(df, oos, rotate=False, tp_pct=0.0, entry_rank=2)
+        self.assertEqual(len(strict[3]), 1)      # rank 2 被拦
+        self.assertEqual(len(loose[3]), 2)       # 放宽到 rank<=2 可进场
+        self.assertEqual(strict[0]["entry_rank"], 1)
+        self.assertEqual(loose[0]["entry_rank"], 2)
+
+    def test_min_hold_uses_trading_days(self):
+        """MIN_HOLD 按真实交易日计数: 节假日(工作日但非交易日)不再虚增 hd。
+        进场 04-30(周二), 05-01 劳动节休市: busday_count 到 05-03 已算 3,
+        交易日索引到 05-03 只有 2 → 换出日应推迟到 05-06"""
+        self.DATES = ["2024-04-29", "2024-04-30", "2024-05-02", "2024-05-03",
+                      "2024-05-06", "2024-05-07", "2024-05-08", "2024-05-09",
+                      "2024-05-10"]
+        px = [10.0, 10.1, 10.2, 10.3, 10.4, 10.5, 10.6, 10.7, 10.8]
+        df, oos = self._mk(8, 10.8, px)
+        out = self._run(df, oos, rotate=True, tp_pct=0.0)
+        t = self._main_trades(out[3])[0]
+        self.assertEqual(t.reason, "排名换出")
+        self.assertEqual(t.hold, 3)
+        self.assertEqual(t.exit, "2024-05-06")
+        del self.DATES
 
 
 if __name__ == "__main__":

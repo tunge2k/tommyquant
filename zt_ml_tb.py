@@ -48,9 +48,12 @@ MONO = os.environ.get("ZT_ML_MONO", "0") == "1"          # 位置因子是否加
 TOP_N = int(os.environ.get("ZT_ML_TOPN", "5"))           # 组合持仓数
 GATE = float(os.environ.get("ZT_ML_GATE", "0.90"))       # 市场宽度门槛, <=0 表示关闭
 # ---- 执行层实验开关（2026-12-08 根因 B/C 修复, 只影响 sim 离场, 不碰训练/标签）----
-RANK_EXIT = os.environ.get("ZT_ML_RANK_EXIT", "1") == "1"  # =0 关闭排名换出离场
+ROTATE = os.environ.get("ZT_ML_ROTATE",
+                        os.environ.get("ZT_ML_RANK_EXIT", "1")) == "1"  # 排名换出总开关, 0=关闭
 TP_PCT = float(os.environ.get("ZT_ML_TP", "0"))            # >0 放开止盈: 忽略预计算止盈离场,
                                                            # 挂单跟踪 entry*(1+TP), 宽限 WINDOW 日
+COOLDOWN = int(os.environ.get("ZT_ML_COOLDOWN", "0"))      # 卖出后冷静期(交易日), 0=关闭
+ENTRY_RANK = int(os.environ.get("ZT_ML_ENTRY_RANK", "0"))  # 换入最高排名, 0=等于 TOP_N
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
@@ -928,6 +931,8 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
 
     dates = np.array(sorted(
         set(df["date"]) | set(df["entry_date"].dropna()) | set(df["exit_date"].dropna())))
+    # 真实交易日索引: MIN_HOLD / COOLDOWN 按交易日计数（busday_count 是工作日, 会高估约 4%）
+    date_idx = {d: i for i, d in enumerate(dates)}
     close_wide = df.pivot_table(index="date", columns="symbol", values="close",
                                 aggfunc="last").sort_index()
     close_wide = close_wide.reindex(dates).ffill()
@@ -940,19 +945,21 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
         open_wide = df.pivot_table(index="date", columns="symbol", values="open",
                                    aggfunc="last").sort_index().reindex(dates)
 
-    # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）
+    # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）; rank 用于换入门槛 ENTRY_RANK
     pool_n = TOP_N + RANK_BUFFER + 5
     cand = {}
     for d, g_ in df.groupby("date", sort=False):
         top = g_.nlargest(pool_n, "score")
         cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
-                           top["entry_date"], top["exit_date"], top["exit_price"]))
+                           top["entry_date"], top["exit_date"], top["exit_price"],
+                           top["rank"]))
 
-    pending = {}     # entry_date -> [(score, symbol, entry_px, exit_date, exit_px)]
+    pending = {}     # entry_date -> [(score, symbol, entry_px, exit_date, exit_px, rank)]
     for d, rows in cand.items():
-        for sym, sc, ep, ed, xd, xp in rows:
+        for sym, sc, ep, ed, xd, xp, rk in rows:
             if isinstance(ed, str) and isinstance(xd, str):
-                pending.setdefault(ed, []).append((float(sc), sym, float(ep), xd, float(xp)))
+                pending.setdefault(ed, []).append(
+                    (float(sc), sym, float(ep), xd, float(xp), int(rk)))
 
     pos, cash, trades = {}, 1e6, []
     equity_dates, equity = [], []
@@ -973,17 +980,25 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
             score=round(float(p.get("score", 0.0)), 6)))
         return float(p["shares"] * sell_px)
 
-    for d in dates:
+    last_exit_idx = -10 ** 9   # 最近一次离场的交易日索引（COOLDOWN 用）
+    for di, d in enumerate(dates):
+        n_before = len(trades)
         allow_new = True
         if gate:
             r = env.get(d, np.nan)
             allow_new = (not np.isfinite(r)) or (r >= GATE)
+        # 冷静期: 任何离场后 COOLDOWN 个交易日内不新开仓（只禁买入, 已有持仓照常离场）。
+        # 被跳过的候选信号直接丢弃——候选的 entry_date 固定为 T+1, 无法延后买入。
+        if COOLDOWN and di - last_exit_idx <= COOLDOWN:
+            allow_new = False
         # 1) 进场（开盘价成交）
         if allow_new:
-            for sc, sym, ep, xd, xp in sorted(pending.get(d, []), reverse=True):
+            for sc, sym, ep, xd, xp, rk in sorted(pending.get(d, []), reverse=True):
                 if len(pos) >= TOP_N:
                     break
                 if sym in pos or not np.isfinite(ep) or ep <= 0:
+                    continue
+                if rk > (ENTRY_RANK or TOP_N):   # 换入门槛: 边缘排名标的不买
                     continue
                 slot = (equity[-1] if equity else cash) * TARGET_POS / TOP_N
                 notional = min(cash, slot)
@@ -992,7 +1007,8 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                 shares = notional / (ep * (1 + cost))
                 cash -= shares * ep * (1 + cost)
                 bought_notional += shares * ep
-                hold = max(1, int(np.busday_count(str(d)[:10], str(xd)[:10]))) if d < xd else 1
+                hold = (max(1, date_idx[xd] - date_idx[d])
+                        if (xd in date_idx and xd > d) else 1)
                 pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
                                 exit_date=xd, exit_px=xp, hold=hold, score=float(sc))
         # 2) 障碍/到期离场（预计算离场价）
@@ -1025,7 +1041,7 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                     cl = close_wide.at[d, sym] if d in close_wide.index else np.nan
                 if not np.isfinite(hi):      # 停牌/无数据 → 不动
                     continue
-                hd = max(1, int(np.busday_count(str(p["entry_date"])[:10], str(d)[:10])))
+                hd = max(1, di - date_idx[p["entry_date"]])
                 dn_px = p["entry_px"] * (1 - DN_PCT)
                 if np.isfinite(low) and low <= dn_px:
                     px = min(op, dn_px) if np.isfinite(op) else dn_px
@@ -1039,11 +1055,11 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                     cash += _close(sym, p, d, px, hd, "止盈放开到期")
                     pos.pop(sym)
         # 3) 排名轮换: 持有≥MIN_HOLD 且排名跌出 TOP_N+RANK_BUFFER → 收盘卖出
-        if allow_new and RANK_EXIT:
+        if ROTATE and allow_new:
             row = close_wide.loc[d] if d in close_wide.index else None
             for sym in list(pos):
                 p = pos[sym]
-                hd = max(1, int(np.busday_count(str(p["entry_date"])[:10], str(d)[:10])))
+                hd = max(1, di - date_idx[p["entry_date"]])
                 rk = rank_map.get((d, sym))
                 if rk is None:            # 当日无打分（如停牌/涨停被筛掉）→ 不动
                     continue
@@ -1065,6 +1081,8 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
             mv += p["shares"] * px
         equity_dates.append(d)
         equity.append(cash + mv)
+        if len(trades) > n_before:      # 当日有离场 → 记录冷静期起点
+            last_exit_idx = di
 
     # 收尾平仓（正常不应有）
     if pos:
@@ -1105,7 +1123,8 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
 
     out = dict(
         cost=round(cost, 4),
-        rank_exit=bool(RANK_EXIT), tp_pct=round(float(TP_PCT), 4),
+        rotate=bool(ROTATE), cooldown=int(COOLDOWN),
+        entry_rank=int(ENTRY_RANK or TOP_N), tp_pct=round(float(TP_PCT), 4),
         total_return=round(float(total), 4),
         annual_return=round(float(ann), 4),
         max_drawdown=round(_max_dd(eq), 4),
@@ -1168,6 +1187,9 @@ def sim(gate: bool = True):
     out["target_pos"] = TARGET_POS
     out["min_hold"] = MIN_HOLD
     out["rank_buffer"] = RANK_BUFFER
+    out["rotate"] = ROTATE
+    out["cooldown"] = COOLDOWN
+    out["entry_rank"] = ENTRY_RANK or TOP_N
     out["tag"] = TAG
 
     print("\n=== 组合模拟（Top%d, %s, 窗口%d日, 止盈%.0f%%/止损%.0f%%, 仓位%.0f%%%s）==="
