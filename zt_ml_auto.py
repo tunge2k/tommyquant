@@ -45,6 +45,12 @@ TARGET_IC = float(os.environ.get("ZT_ML_TARGET_IC", "0.02"))          # 留出�
 MAX_DD_FLOOR = float(os.environ.get("ZT_ML_MAX_DD", "-0.28"))        # 回撤下限(不劣于 -28%)
 POS = float(os.environ.get("ZT_ML_POS", "0.75"))
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))
+# ---- issue #5 出场三改（2026-12-08, val 段网格验证后固化）----
+EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")   # 研究循环固定 fixed; trail 已两段实测负收益, 禁用
+ROTATE = os.environ.get("ZT_ML_ROTATE", "0") == "1"  # 排名换出默认关（单项收益最大: val 67.64%→100.55%）
+TP = float(os.environ.get("ZT_ML_TP", "0.20"))       # 止盈硬顶放开: 0=维持 +10% 障碍, >UP 挂单放飞到 entry*(1+TP)
+# 网格扫描档默认不含 0（TP=0 基线由 issue #5 验收时单独跑, 避免重跑全部历史组合）
+TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0.20").split(",") if x.strip()]
 
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]
@@ -53,9 +59,11 @@ FEATSETS = ["v3", "v2", "v1"]            # v3 最新特征先试, 再退 v2/v1
 UPDN = [(0.10, 0.06), (0.08, 0.05), (0.15, 0.08),
         (0.06, 0.04), (0.20, 0.10), (0.12, 0.07)]
 
-# 执行参数网格（复用同一份模型, 只重跑组合模拟, 成本低）
-EXEC_GRID = [dict(gate=g, topn=n, minhold=h, buffer=2)
-             for g in (0.90, 0.0) for n in (3, 5) for h in (3, 5)]
+# 执行参数网格（复用同一份模型, 只重跑组合模拟, 成本低）。
+# exit_mode/rotate 由环境常量固化（trail 禁用、换出关闭）; tp 纳入网格维度,
+# 冠军比较仍在 val 段进行（留出段只终判一次, 语义不变）
+EXEC_GRID = [dict(gate=g, topn=n, minhold=h, buffer=2, tp=tp)
+             for g in (0.90, 0.0) for n in (3, 5) for h in (3, 5) for tp in TP_GRID]
 
 
 def _tag(lb: dict) -> str:
@@ -277,7 +285,9 @@ def _metrics(res: dict) -> dict:
         annual_return=sim.get("annual_return"),
         benchmark_annual=sim.get("benchmark_annual"),
         win_rate=sim.get("win_rate"), trades=sim.get("trades"),
-        turnover_annual=sim.get("turnover_annual"))
+        turnover_annual=sim.get("turnover_annual"),
+        exit_mode=sim.get("exit_mode"), rotate=sim.get("rotate"),
+        tp_pct=sim.get("tp_pct"))
 
 
 def _judge(m: dict) -> tuple:
@@ -349,6 +359,8 @@ def _champ_from(m: dict, file: str, label: str = "", selected_on: str = "holdout
                max_drawdown=m.get("max_drawdown"),
                win_rate=m.get("win_rate"), trades=m.get("trades"),
                turnover_annual=m.get("turnover_annual"),
+               exit_mode=m.get("exit_mode"), rotate=m.get("rotate"),
+               tp_pct=m.get("tp_pct"),
                equity_file=m.get("equity_file"), trades_file=m.get("trades_file"),
                saved_at=time.strftime("%Y-%m-%d %H:%M:%S"))
     return rec
@@ -556,7 +568,7 @@ def _tried_keys(log: dict) -> set:
     for e in log.get("experiments") or []:
         try:
             keys.add(f"{e['label']}|{float(e['gate']):.2f}|{int(e['topn'])}"
-                     f"|{int(e['minhold'])}|{int(e['buffer'])}")
+                     f"|{int(e['minhold'])}|{int(e['buffer'])}|{float(e.get('tp', 0)):.2f}")
         except (KeyError, TypeError, ValueError):
             continue
     return keys
@@ -638,7 +650,7 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 tag = _tag(lb)
                 if tag in finalized:
                     continue
-                if all(f"{tag}|{c['gate']:.2f}|{c['topn']}|{c['minhold']}|{c['buffer']}"
+                if all(f"{tag}|{c['gate']:.2f}|{c['topn']}|{c['minhold']}|{c['buffer']}|{c['tp']:.2f}"
                        in tried for c in EXEC_GRID):
                     continue
                 progressed = True
@@ -691,16 +703,17 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
 
                 for cfg in EXEC_GRID:
                     key = (f"{tag}|{cfg['gate']:.2f}|{cfg['topn']}"
-                           f"|{cfg['minhold']}|{cfg['buffer']}")
+                           f"|{cfg['minhold']}|{cfg['buffer']}|{cfg['tp']:.2f}")
                     if key in tried:
                         continue
                     sim_env = dict(env)
                     sim_env.update(
                         ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
                         ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
-                        ZT_ML_POS=POS)
+                        ZT_ML_POS=POS, ZT_ML_EXIT=EXIT_MODE,
+                        ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"])
                     name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
-                            f"hold{cfg['minhold']} buf{cfg['buffer']}")
+                            f"hold{cfg['minhold']} buf{cfg['buffer']} tp{cfg['tp']:.2f}")
                     log["round"] = len(log["experiments"]) + 1
                     log["message"] = f"批次 {cycle} · 实验 {log['round']}: {name}"
                     _save(log)
@@ -713,7 +726,7 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     row = dict(round=log["round"], label=tag, cycle=cycle,
                                featset=lb["featset"], window=lb["window"],
                                mode=lb["label"], up=lb["up"], dn=lb["dn"],
-                               data=data, **cfg,
+                               data=data, exit_mode=EXIT_MODE, rotate=int(ROTATE), **cfg,
                                target_mode=TARGET_MODE,
                                daily_mean_ret=m.get("daily_mean_ret"),
                                excess_annual=m.get("excess_annual"),
@@ -855,7 +868,9 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         return
     env.update(ZT_ML_TOPN=best["topn"], ZT_ML_GATE=best["gate"],
                ZT_ML_MINHOLD=best["minhold"], ZT_ML_BUFFER=best["buffer"],
-               ZT_ML_POS=POS)
+               ZT_ML_POS=POS, ZT_ML_EXIT=best.get("exit_mode", EXIT_MODE),
+               ZT_ML_ROTATE=int(best.get("rotate", int(ROTATE))),
+               ZT_ML_TP=best.get("tp", TP))
     if _run(["sim"], env) != 0:
         log["last_error"] = f"终判模拟失败: {tag}"
         _save(log)

@@ -9,6 +9,23 @@ import zt_ml_auto as auto
 
 
 class TestConfigPool(unittest.TestCase):
+    def test_exec_grid_issue5(self):
+        """issue #5 出场三改: 网格含 tp 维度, 研究循环固化 fixed + 不换出"""
+        self.assertEqual(auto.EXIT_MODE, "fixed")
+        self.assertFalse(auto.ROTATE)
+        self.assertTrue(all(c["tp"] > 0 for c in auto.EXEC_GRID),
+                        "默认网格不应重跑 TP=0 基线")
+        self.assertEqual(len(auto.EXEC_GRID), 8 * len(auto.TP_GRID))
+
+    def test_tried_keys_tp_backward_compat(self):
+        """旧实验行无 tp 字段 → 按 0 处理, 不与新 tp 组合冲突"""
+        log = {"experiments": [
+            dict(label="t1", gate=0.9, topn=5, minhold=3, buffer=2),
+            dict(label="t1", gate=0.9, topn=5, minhold=3, buffer=2, tp=0.20),
+        ]}
+        self.assertEqual(auto._tried_keys(log),
+                         {"t1|0.90|5|3|2|0.00", "t1|0.90|5|3|2|0.20"})
+
     def test_pool_size_and_unique_tags(self):
         pool = list(auto.configs(1))
         self.assertEqual(len(pool), len(auto.WINDOWS) * len(auto.LABEL_MODES)
@@ -39,7 +56,7 @@ class TestHelpers(unittest.TestCase):
             dict(label="w5_u10_d6_v2", gate=0.9, topn=5, minhold=3, buffer=2),
             dict(label="bad"),
         ]}
-        self.assertEqual(auto._tried_keys(log), {"w5_u10_d6_v2|0.90|5|3|2"})
+        self.assertEqual(auto._tried_keys(log), {"w5_u10_d6_v2|0.90|5|3|2|0.00"})
 
     def test_meta_ok(self):
         lb = dict(window=10, up=0.08, dn=0.05, label="triple", featset="v2")
