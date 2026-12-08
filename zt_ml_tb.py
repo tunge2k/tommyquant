@@ -47,6 +47,10 @@ RANK_BUFFER = int(os.environ.get("ZT_ML_BUFFER", "2"))   # 排名缓冲（新标
 MONO = os.environ.get("ZT_ML_MONO", "0") == "1"          # 位置因子是否加单调约束
 TOP_N = int(os.environ.get("ZT_ML_TOPN", "5"))           # 组合持仓数
 GATE = float(os.environ.get("ZT_ML_GATE", "0.90"))       # 市场宽度门槛, <=0 表示关闭
+# ---- 执行层实验开关（2026-12-08 根因 B/C 修复, 只影响 sim 离场, 不碰训练/标签）----
+RANK_EXIT = os.environ.get("ZT_ML_RANK_EXIT", "1") == "1"  # =0 关闭排名换出离场
+TP_PCT = float(os.environ.get("ZT_ML_TP", "0"))            # >0 放开止盈: 忽略预计算止盈离场,
+                                                           # 挂单跟踪 entry*(1+TP), 宽限 WINDOW 日
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
@@ -901,8 +905,9 @@ def _benchmark_etf(start: str, end: str):
     return None
 
 
-def _sim_once(gate: bool, cost: float):
-    """单次组合模拟（指定单边成本）。
+def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
+              oos: pd.DataFrame = None):
+    """单次组合模拟（指定单边成本）。data/oos 传入则复用缓存（网格扫描用, 省重复读盘）。
 
     执行口径:
       - 目标仓位 TARGET_POS（75%）, 每个槽位 = 总权益 * TARGET_POS / TOP_N
@@ -910,8 +915,8 @@ def _sim_once(gate: bool, cost: float):
       - 障碍/到期按预计算 exit_date/exit_price 离场
       - 排名轮换: 持有 ≥ MIN_HOLD 且当日排名跌出 TOP_N + RANK_BUFFER → 收盘卖出
     """
-    df = pd.read_parquet(DATA_PARQ)
-    oos = pd.read_parquet(OOS_PARQ)
+    df = data if data is not None else pd.read_parquet(DATA_PARQ)
+    oos = oos if oos is not None else pd.read_parquet(OOS_PARQ)
     df = df.merge(oos, on=["date", "symbol"], how="inner")
     if not len(df):
         raise RuntimeError("样本外打分为空: 请先运行 holdout 生成 OOS")
@@ -926,6 +931,14 @@ def _sim_once(gate: bool, cost: float):
     close_wide = df.pivot_table(index="date", columns="symbol", values="close",
                                 aggfunc="last").sort_index()
     close_wide = close_wide.reindex(dates).ffill()
+    # 止盈放开(TP_PCT>0)需要日内价格路径: 挂单成交判定用 high, 止损用 low/open
+    if TP_PCT > 0:
+        high_wide = df.pivot_table(index="date", columns="symbol", values="high",
+                                   aggfunc="last").sort_index().reindex(dates)
+        low_wide = df.pivot_table(index="date", columns="symbol", values="low",
+                                  aggfunc="last").sort_index().reindex(dates)
+        open_wide = df.pivot_table(index="date", columns="symbol", values="open",
+                                   aggfunc="last").sort_index().reindex(dates)
 
     # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）
     pool_n = TOP_N + RANK_BUFFER + 5
@@ -984,16 +997,49 @@ def _sim_once(gate: bool, cost: float):
                                 exit_date=xd, exit_px=xp, hold=hold, score=float(sc))
         # 2) 障碍/到期离场（预计算离场价）
         for sym in [s for s, p in pos.items() if p["exit_date"] == d]:
-            p = pos.pop(sym)
+            p = pos[sym]
             xpx = p["exit_px"]
             if not np.isfinite(xpx):
                 xpx = p["entry_px"] * (1 - DN_PCT)
             r = xpx / p["entry_px"] - 1
             why = ("止盈" if r >= UP_PCT - 0.001
                    else ("止损" if r <= -DN_PCT + 0.001 else "到期"))
+            # 止盈放开: 预计算止盈离场不兑现, 改挂单跟踪 entry*(1+TP_PCT),
+            # 宽限期 = 进场日 + WINDOW 个交易日（与标签 horizon 同窗口）
+            if TP_PCT > 0 and why == "止盈" and TP_PCT > UP_PCT:
+                ei = int(np.searchsorted(dates, p["entry_date"]))
+                p["tp_target"] = p["entry_px"] * (1 + TP_PCT)
+                p["tp_deadline"] = dates[min(ei + WINDOW, len(dates) - 1)]
+                continue
+            pos.pop(sym)
             cash += _close(sym, p, d, xpx, p["hold"], why)
+        # 2b) 止盈放开跟踪: 日内先判止损(保守), 再判挂单成交, 宽限期满按收盘离场
+        if TP_PCT > 0:
+            for sym in [s for s, p in pos.items() if "tp_target" in p]:
+                p = pos[sym]
+                hi = low = op = cl = np.nan
+                if sym in high_wide.columns:
+                    hi = high_wide.at[d, sym] if d in high_wide.index else np.nan
+                    low = low_wide.at[d, sym] if d in low_wide.index else np.nan
+                    op = open_wide.at[d, sym] if d in open_wide.index else np.nan
+                    cl = close_wide.at[d, sym] if d in close_wide.index else np.nan
+                if not np.isfinite(hi):      # 停牌/无数据 → 不动
+                    continue
+                hd = max(1, int(np.busday_count(str(p["entry_date"])[:10], str(d)[:10])))
+                dn_px = p["entry_px"] * (1 - DN_PCT)
+                if np.isfinite(low) and low <= dn_px:
+                    px = min(op, dn_px) if np.isfinite(op) else dn_px
+                    cash += _close(sym, p, d, px, hd, "止盈放开止损")
+                    pos.pop(sym)
+                elif hi >= p["tp_target"]:
+                    cash += _close(sym, p, d, p["tp_target"], hd, "止盈放开")
+                    pos.pop(sym)
+                elif d >= p["tp_deadline"]:
+                    px = cl if np.isfinite(cl) else p["entry_px"]
+                    cash += _close(sym, p, d, px, hd, "止盈放开到期")
+                    pos.pop(sym)
         # 3) 排名轮换: 持有≥MIN_HOLD 且排名跌出 TOP_N+RANK_BUFFER → 收盘卖出
-        if allow_new:
+        if allow_new and RANK_EXIT:
             row = close_wide.loc[d] if d in close_wide.index else None
             for sym in list(pos):
                 p = pos[sym]
@@ -1059,6 +1105,7 @@ def _sim_once(gate: bool, cost: float):
 
     out = dict(
         cost=round(cost, 4),
+        rank_exit=bool(RANK_EXIT), tp_pct=round(float(TP_PCT), 4),
         total_return=round(float(total), 4),
         annual_return=round(float(ann), 4),
         max_drawdown=round(_max_dd(eq), 4),

@@ -251,5 +251,97 @@ class TestTbAlphaMetrics(unittest.TestCase):
             self.assertIsNone(out[k])
 
 
+class TestSimExecSwitches(unittest.TestCase):
+    """执行层开关: ZT_ML_RANK_EXIT / ZT_ML_TP（合成数据, 不碰训练侧）"""
+
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+        import pandas as pd
+        cls.np, cls.pd = np, pd
+        import zt_ml_tb as tb
+        cls.tb = tb
+        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+
+    DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
+             "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
+             "2024-01-12"]
+
+    def _mk(self, exit_idx, exit_price, px, with_rival=True):
+        """主标的 day0 高分进场; with_rival 时 day1+ 有备选股排名压过主标的"""
+        pd = self.pd
+        dates = self.DATES
+        rows, oos = [], []
+        for i, d in enumerate(dates):
+            p = px[i]
+            rows.append(dict(date=d, symbol="sz000001",
+                             close=p, high=p + 0.2, low=p - 0.2, open=p,
+                             entry_open=px[0], entry_date=dates[1],
+                             exit_date=dates[exit_idx], exit_price=exit_price,
+                             ret_tb=exit_price / px[0] - 1, max_ret=0.2,
+                             env_up_ratio=1.0))
+            oos.append(dict(date=d, symbol="sz000001",
+                            score=1.0 if i == 0 else 0.1))
+            if with_rival and i >= 1:   # 备选股: 排名压过主标的, 但槽位被占不进场
+                rows.append(dict(date=d, symbol="sz000002",
+                                 close=20.0, high=20.1, low=19.9, open=20.0,
+                                 entry_open=20.0, entry_date=dates[2],
+                                 exit_date=dates[8], exit_price=20.0,
+                                 ret_tb=0.0, max_ret=0.0, env_up_ratio=1.0))
+                oos.append(dict(date=d, symbol="sz000002", score=0.9))
+        return (pd.DataFrame(rows), pd.DataFrame(oos))
+
+    def _run(self, df, oos, rank_exit, tp_pct, up_pct=0.10):
+        tb = self.tb
+        old = (tb.RANK_EXIT, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
+               tb.TOP_N, tb.WINDOW, tb.GATE)
+        tb.RANK_EXIT, tb.TP_PCT, tb.UP_PCT = rank_exit, tp_pct, up_pct
+        tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N = 3, 0, 1
+        tb.WINDOW, tb.GATE = 5, 0.0
+        try:
+            return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
+        finally:
+            (tb.RANK_EXIT, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
+             tb.TOP_N, tb.WINDOW, tb.GATE) = old
+
+    def _main_trades(self, tr):
+        return [t for t in tr.itertuples() if t.sym == "sz000001"]
+
+    def test_rank_exit_off(self):
+        """排名跌出后: 基线排名换出(10.9); RANK_EXIT=0 持有到止盈(11.0)"""
+        px = [10.0, 10.5, 10.8, 11.0, 10.9, 10.8, 10.7, 10.6, 10.5]
+        df, oos = self._mk(6, 11.0, px)
+        base = self._run(df, oos, rank_exit=True, tp_pct=0.0)
+        off = self._run(df, oos, rank_exit=False, tp_pct=0.0)
+        bt = self._main_trades(base[3])
+        ot = self._main_trades(off[3])
+        self.assertEqual(len(bt), 1)
+        self.assertEqual(bt[0].reason, "排名换出")
+        self.assertEqual(len(ot), 1)
+        self.assertEqual(ot[0].reason, "止盈")
+        self.assertGreater(off[0]["total_return"], base[0]["total_return"])
+
+    def test_tp_override(self):
+        """TP_PCT=0.15: 止盈不封顶 10%, day5 日内 high 触及挂单价按 +15% 成交"""
+        px = [10.0, 10.5, 10.8, 11.0, 11.2, 11.6, 11.5, 11.4, 11.3]
+        df, oos = self._mk(3, 11.0, px, with_rival=False)
+        base = self._run(df, oos, rank_exit=True, tp_pct=0.0)
+        up = self._run(df, oos, rank_exit=True, tp_pct=0.15)
+        self.assertEqual(self._main_trades(base[3])[0].reason, "止盈")
+        ut = self._main_trades(up[3])
+        self.assertEqual(ut[0].reason, "止盈放开")
+        self.assertAlmostEqual(ut[0].exit_px, 11.5, places=3)
+        self.assertGreater(up[0]["total_return"], base[0]["total_return"])
+
+    def test_tp_deadline_exit(self):
+        """TP 未触及: 宽限期满按收盘离场, 结果比基线差也如实"""
+        px = [10.0, 10.5, 10.8, 11.0, 10.8, 10.8, 10.8, 10.8, 10.8]
+        df, oos = self._mk(3, 11.0, px, with_rival=False)
+        out = self._run(df, oos, rank_exit=True, tp_pct=0.15)
+        t = self._main_trades(out[3])[0]
+        self.assertEqual(t.reason, "止盈放开到期")
+        self.assertLess(out[0]["total_return"], 0.1)
+
+
 if __name__ == "__main__":
     unittest.main()
