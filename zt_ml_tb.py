@@ -985,8 +985,6 @@ def _load_ctx(data=None, oos=None, bars=None):
     # 当日横截面排名（分数越高排名越靠前）, 用于排名轮换
     df["rank"] = df.groupby("date")["score"].rank(ascending=False, method="min")
     rank_map = df.set_index(["date", "symbol"])["rank"].to_dict()
-    # 止盈放开（max_ret 标签口径）: (打分日, symbol) -> 未来 WINDOW 日最大涨幅
-    max_ret_map = df.set_index(["date", "symbol"])["max_ret"].to_dict()
 
     dates = np.array(sorted(
         set(df["date"]) | set(df["entry_date"].dropna()) | set(df["exit_date"].dropna())))
@@ -999,19 +997,20 @@ def _load_ctx(data=None, oos=None, bars=None):
     # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）; rank 用于换入门槛 ENTRY_RANK。
     # pool_n 按全局参数取, 须覆盖网格内 topn+buffer+5 的最大值（sweep 网格 ≤ 5+4+5=14）
     pool_n = max(TOP_N + RANK_BUFFER + 5, 14)
+    # max_ret 随候选元组传递（键是打分日, 离场日查 map 会错位一天 → 不用 map）
     cand = {}
     for d, g_ in df.groupby("date", sort=False):
         top = g_.nlargest(pool_n, "score")
         cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
                            top["entry_date"], top["exit_date"], top["exit_price"],
-                           top["rank"]))
+                           top["rank"], top["max_ret"]))
 
-    pending = {}     # entry_date -> [(score, symbol, entry_px, exit_date, exit_px, rank)]
+    pending = {}     # entry_date -> [(score, sym, entry_px, exit_date, exit_px, rank, max_ret)]
     for d, rows in cand.items():
-        for sym, sc, ep, ed, xd, xp, rk in rows:
+        for sym, sc, ep, ed, xd, xp, rk, mr in rows:
             if isinstance(ed, str) and isinstance(xd, str):
                 pending.setdefault(ed, []).append(
-                    (float(sc), sym, float(ep), xd, float(xp), int(rk)))
+                    (float(sc), sym, float(ep), xd, float(xp), int(rk), float(mr)))
 
     oos_path = ("(内存 DataFrame)" if isinstance(oos, pd.DataFrame)
                 else str(oos or OOS_PARQ))
@@ -1020,7 +1019,6 @@ def _load_ctx(data=None, oos=None, bars=None):
     return dict(df=df, dates=dates, date_idx=date_idx, close_wide=close_wide,
                 env=env, rank_map=rank_map, pending=pending,
                 symbols=symbols, sym_idx=sym_idx, bars=bars,
-                max_ret_map=max_ret_map,
                 oos_path=oos_path, oos_rows=int(len(oosdf)),
                 oos_dmin=str(dates[0]), oos_dmax=str(dates[-1]))
 
@@ -1099,7 +1097,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             allow_new = False
         # 1) 进场（开盘价成交）
         if allow_new:
-            for sc, sym, ep, xd, xp, rk in sorted(pending.get(d, []), reverse=True):
+            for sc, sym, ep, xd, xp, rk, mr in sorted(pending.get(d, []), reverse=True):
                 if len(pos) >= top_n:
                     break
                 if sym in pos or not np.isfinite(ep) or ep <= 0:
@@ -1117,7 +1115,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                         if (xd in date_idx and xd > d) else 1)
                 pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
                                 exit_date=xd, exit_px=xp, hold=hold, score=float(sc),
-                                peak=float(ep), activated=False)   # trail 状态机初始态
+                                peak=float(ep), activated=False,   # trail 状态机初始态
+                                max_ret=float(mr))                 # 打分日标签: 止盈放开判定用
         if exit_mode == "trail":
             # 2) 移动止损（盘中触发, 排在排名轮换之前——盘中在先）。完全忽略数据集的
             #    exit_date/exit_price（那是固定三重障碍的产物）。
@@ -1171,12 +1170,14 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     # 注意: 数据集的 high/low 是「打分日 T」日内价, 而持仓从 T+1 开盘起,
                     # 直接按 (date,symbol) 查会错位一天（进场日价格全丢、止损误判）→ 不用日内路径。
                     # 挂单成交用标签 max_ret（T+1..T+WINDOW 最大涨幅, 与障碍口径同源）判定:
-                    #   max_ret >= tp → 按目标价成交; 否则宽限期满按 exit_price 离场。
+                    #   max_ret >= tp → 按 entry*(1+tp) 成交「止盈放开」;
+                    #   否则 → 挂单跟踪, 宽限期满按 exit_price 离场。
+                    # 本分支的持仓按构造 max_ret >= UP, 不会触发止损, 无需再判 -DN。
                     # 局限: 无法建模「先摸 +20% 后跌 -6%」的日内顺序, 结果偏乐观。
                     ei = int(np.searchsorted(dates, p["entry_date"]))
                     p["tp_target"] = p["entry_px"] * (1 + tp_pct)
                     p["tp_deadline"] = dates[min(ei + WINDOW, len(dates) - 1)]
-                    mr = ctx["max_ret_map"].get((d, sym), np.nan)
+                    mr = p.get("max_ret", np.nan)
                     if np.isfinite(mr) and mr >= tp_pct:
                         cash += _close(sym, p, d, p["tp_target"], p["hold"], "止盈放开")
                         pos.pop(sym)
