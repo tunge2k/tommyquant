@@ -16,12 +16,15 @@
   python zt_ml_tb.py build    # 构建 ml_tb_dataset.parquet
   python zt_ml_tb.py train    # walk-forward 训练 + 样本外打分 → ml_tb_oos.parquet/json
   python zt_ml_tb.py sim      # 组合模拟（读 OOS 打分）→ 追加到 json
+  python zt_ml_tb.py sweep --grid <grid.json> --oos <oos.parquet> --out <sweep.csv>
+                              # 批处理网格（ctx 只读一次, 组合>200 拒绝, --force 越过）
   python zt_ml_tb.py cv       # 训练集内部 Purged 滚动 K 折（调参/稳健性）
   python zt_ml_tb.py feat     # 单因子诊断: 横截面 Rank IC + 十分位分层
   python zt_ml_tb.py all
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import sqlite3
@@ -945,21 +948,36 @@ def _load_bars(dmin: str, dmax: str) -> dict:
     return bars
 
 
-def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
-              oos: pd.DataFrame = None):
-    """单次组合模拟（指定单边成本）。data/oos 传入则复用缓存（网格扫描用, 省重复读盘）。
+def _read_any(src, default_path):
+    """src 可为 DataFrame(测试注入)/路径 str/None(默认路径)"""
+    if isinstance(src, pd.DataFrame):
+        return src
+    return pd.read_parquet(src if src else default_path)
 
-    执行口径:
-      - 目标仓位 TARGET_POS（75%）, 每个槽位 = 总权益 * TARGET_POS / TOP_N
-      - T 日收盘打分 → T+1 开盘买入（entry_open）
-      - EXIT_MODE=fixed: 障碍/到期按预计算 exit_date/exit_price 离场
-      - EXIT_MODE=trail: 忽略预计算离场, 用 zt_daily_bar 原始日线跑移动止损状态机
-        （peak/activated 收盘后更新、次日起生效; 到期按 MAX_HOLD/WINDOW 收盘离场）
-      - 排名轮换: 持有 ≥ MIN_HOLD 且当日排名跌出 TOP_N + RANK_BUFFER → 收盘卖出
-    """
-    df = data if data is not None else pd.read_parquet(DATA_PARQ)
-    oos = oos if oos is not None else pd.read_parquet(OOS_PARQ)
-    df = df.merge(oos, on=["date", "symbol"], how="inner")
+
+def _exit_breakdown(tr):
+    """离场原因诊断（P13.5）: 每类原因的笔数/占比/平均单笔收益/平均持有/PnL 合计"""
+    if tr is None or not len(tr):
+        return {}
+    out = {}
+    for reason, g in tr.groupby("reason"):
+        out[str(reason)] = dict(
+            n=int(len(g)), pct=round(float(len(g) / len(tr)), 4),
+            avg_ret=round(float(g["ret"].mean()), 5),
+            avg_hold=round(float(g["hold"].mean()), 2),
+            pnl_sum=round(float(g["pnl"].sum()), 2))
+    return out
+
+
+def _load_ctx(data=None, oos=None):
+    """一次性加载数据集 + OOS 打分并派生面板（close_wide / rank / env / pending）。
+
+    P13: sweep 进程内只调一次, 所有配置共用同一个 ctx——2GB 数据集 parquet
+    与 DB 日线（_load_bars 模块级缓存）都不重复读。data/oos 可传 DataFrame
+    （测试注入）或路径 str; 缺省用 DATA_PARQ / OOS_PARQ。"""
+    df = _read_any(data, DATA_PARQ)
+    oosdf = _read_any(oos, OOS_PARQ)
+    df = df.merge(oosdf, on=["date", "symbol"], how="inner")
     if not len(df):
         raise RuntimeError("样本外打分为空: 请先运行 holdout 生成 OOS")
     print(f"模拟样本 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
@@ -972,23 +990,13 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
         set(df["date"]) | set(df["entry_date"].dropna()) | set(df["exit_date"].dropna())))
     # 真实交易日索引: MIN_HOLD / COOLDOWN 按交易日计数（busday_count 是工作日, 会高估约 4%）
     date_idx = {d: i for i, d in enumerate(dates)}
-    # trail 模式需要入场后的日内价格路径（数据集无 high/low 且剔除了涨停行）→ 查库取原始日线
-    bars = _load_bars(str(dates[0]), str(dates[-1])) if EXIT_MODE == "trail" else None
-    max_hold = MAX_HOLD or WINDOW
     close_wide = df.pivot_table(index="date", columns="symbol", values="close",
                                 aggfunc="last").sort_index()
     close_wide = close_wide.reindex(dates).ffill()
-    # 止盈放开(TP_PCT>0)需要日内价格路径: 挂单成交判定用 high, 止损用 low/open
-    if TP_PCT > 0:
-        high_wide = df.pivot_table(index="date", columns="symbol", values="high",
-                                   aggfunc="last").sort_index().reindex(dates)
-        low_wide = df.pivot_table(index="date", columns="symbol", values="low",
-                                  aggfunc="last").sort_index().reindex(dates)
-        open_wide = df.pivot_table(index="date", columns="symbol", values="open",
-                                   aggfunc="last").sort_index().reindex(dates)
 
-    # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）; rank 用于换入门槛 ENTRY_RANK
-    pool_n = TOP_N + RANK_BUFFER + 5
+    # 每日候选: 多取几名, 供补位/换手（排名缓冲需要备选）; rank 用于换入门槛 ENTRY_RANK。
+    # pool_n 按全局参数取, 须覆盖网格内 topn+buffer+5 的最大值（sweep 网格 ≤ 5+4+5=14）
+    pool_n = max(TOP_N + RANK_BUFFER + 5, 14)
     cand = {}
     for d, g_ in df.groupby("date", sort=False):
         top = g_.nlargest(pool_n, "score")
@@ -1002,6 +1010,65 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
             if isinstance(ed, str) and isinstance(xd, str):
                 pending.setdefault(ed, []).append(
                     (float(sc), sym, float(ep), xd, float(xp), int(rk)))
+
+    oos_path = ("(内存 DataFrame)" if isinstance(oos, pd.DataFrame)
+                else str(oos or OOS_PARQ))
+    return dict(df=df, dates=dates, date_idx=date_idx, close_wide=close_wide,
+                env=env, rank_map=rank_map, pending=pending,
+                oos_path=oos_path, oos_rows=int(len(oosdf)),
+                oos_dmin=str(dates[0]), oos_dmax=str(dates[-1]))
+
+
+def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
+    """单次组合模拟（指定单边成本）, 数据/面板来自 ctx（_load_ctx 产出, 可复用）。
+
+    params（P13 sweep 网格）覆盖执行参数, 缺省回落到模块全局:
+      topn/minhold/buffer/gate/rotate/cooldown/entry_rank/
+      exit_mode/trail_trig/trail_pct/init_stop/max_hold/tp_pct/target_pos
+
+    执行口径:
+      - 目标仓位（75%）, 每个槽位 = 总权益 * target_pos / top_n
+      - T 日收盘打分 → T+1 开盘买入（entry_open）
+      - exit_mode=fixed: 障碍/到期按预计算 exit_date/exit_price 离场
+      - exit_mode=trail: 忽略预计算离场, 用 zt_daily_bar 原始日线跑移动止损状态机
+        （peak/activated 收盘后更新、次日起生效; 到期按 max_hold 收盘离场）
+      - 排名轮换: 持有 ≥ minhold 且当日排名跌出 top_n + buffer → 收盘卖出
+    """
+    pr = params or {}
+    top_n = int(pr.get("topn", TOP_N))
+    min_hold = int(pr.get("minhold", MIN_HOLD))
+    rank_buffer = int(pr.get("buffer", RANK_BUFFER))
+    gate_thresh = float(pr.get("gate", GATE))
+    rotate = bool(pr.get("rotate", ROTATE))
+    cooldown = int(pr.get("cooldown", COOLDOWN))
+    entry_rank = int(pr.get("entry_rank", ENTRY_RANK))
+    exit_mode = pr.get("exit_mode", EXIT_MODE)
+    trail_trig = float(pr.get("trail_trig", TRAIL_TRIG))
+    trail_pct = float(pr.get("trail_pct", TRAIL_PCT))
+    init_stop = float(pr.get("init_stop", INIT_STOP))
+    max_hold = int(pr.get("max_hold", MAX_HOLD)) or WINDOW
+    tp_pct = float(pr.get("tp_pct", TP_PCT))
+    target_pos = float(pr.get("target_pos", TARGET_POS))
+
+    dates = ctx["dates"]
+    date_idx = ctx["date_idx"]
+    close_wide = ctx["close_wide"]
+    env = ctx["env"]
+    rank_map = ctx["rank_map"]
+    pending = ctx["pending"]
+    # trail 模式需要入场后的日内价格路径（数据集无 high/low 且剔除了涨停行）→ 查库取原始日线
+    # （模块级缓存: 同一日期区间多个配置共用, 只查一次 DB）
+    bars = (_load_bars(ctx["oos_dmin"], ctx["oos_dmax"])
+            if exit_mode == "trail" else None)
+    # 止盈放开(tp_pct>0, 仅 fixed 模式)需要日内价格路径: 挂单成交判定用 high, 止损用 low/open
+    if tp_pct > 0 and exit_mode != "trail":
+        df = ctx["df"]
+        high_wide = df.pivot_table(index="date", columns="symbol", values="high",
+                                   aggfunc="last").sort_index().reindex(dates)
+        low_wide = df.pivot_table(index="date", columns="symbol", values="low",
+                                  aggfunc="last").sort_index().reindex(dates)
+        open_wide = df.pivot_table(index="date", columns="symbol", values="open",
+                                   aggfunc="last").sort_index().reindex(dates)
 
     pos, cash, trades = {}, 1e6, []
     equity_dates, equity = [], []
@@ -1028,21 +1095,21 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
         allow_new = True
         if gate:
             r = env.get(d, np.nan)
-            allow_new = (not np.isfinite(r)) or (r >= GATE)
-        # 冷静期: 任何离场后 COOLDOWN 个交易日内不新开仓（只禁买入, 已有持仓照常离场）。
+            allow_new = (not np.isfinite(r)) or (r >= gate_thresh)
+        # 冷静期: 任何离场后 cooldown 个交易日内不新开仓（只禁买入, 已有持仓照常离场）。
         # 被跳过的候选信号直接丢弃——候选的 entry_date 固定为 T+1, 无法延后买入。
-        if COOLDOWN and di - last_exit_idx <= COOLDOWN:
+        if cooldown and di - last_exit_idx <= cooldown:
             allow_new = False
         # 1) 进场（开盘价成交）
         if allow_new:
             for sc, sym, ep, xd, xp, rk in sorted(pending.get(d, []), reverse=True):
-                if len(pos) >= TOP_N:
+                if len(pos) >= top_n:
                     break
                 if sym in pos or not np.isfinite(ep) or ep <= 0:
                     continue
-                if rk > (ENTRY_RANK or TOP_N):   # 换入门槛: 边缘排名标的不买
+                if rk > (entry_rank or top_n):   # 换入门槛: 边缘排名标的不买
                     continue
-                slot = (equity[-1] if equity else cash) * TARGET_POS / TOP_N
+                slot = (equity[-1] if equity else cash) * target_pos / top_n
                 notional = min(cash, slot)
                 if notional < 1000:
                     continue
@@ -1054,7 +1121,7 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                 pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
                                 exit_date=xd, exit_px=xp, hold=hold, score=float(sc),
                                 peak=float(ep), activated=False)   # trail 状态机初始态
-        if EXIT_MODE == "trail":
+        if exit_mode == "trail":
             # 2) 移动止损（盘中触发, 排在排名轮换之前——盘中在先）。完全忽略数据集的
             #    exit_date/exit_price（那是固定三重障碍的产物）。
             #    用「截至 d-1 的状态」判当日止损位: 启动阈值在收盘后的 peak 上判定,
@@ -1070,8 +1137,8 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                 if j >= len(bd) or bd[j] != d:
                     continue          # 停牌(当日无行情): 跳过, 不更新 peak, 不触发止损
                 E = p["entry_px"]
-                stop = (p["peak"] * (1 - TRAIL_PCT) if p["activated"]
-                        else E * (1 - INIT_STOP))
+                stop = (p["peak"] * (1 - trail_pct) if p["activated"]
+                        else E * (1 - init_stop))
                 hd = di - date_idx[p["entry_date"]]
                 low_d, open_d = float(bl[j]), float(bo[j])
                 if np.isfinite(low_d) and low_d <= stop:
@@ -1084,7 +1151,7 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                     continue
                 # 3) 当日结束后更新状态（顺序不能颠倒: 当日决策用的是昨日状态）
                 p["peak"] = max(p["peak"], float(bh[j]))
-                if not p["activated"] and p["peak"] >= E * (1 + TRAIL_TRIG):
+                if not p["activated"] and p["peak"] >= E * (1 + trail_trig):
                     p["activated"] = True
                 # 4) 到期: held_days >= max_hold → 收盘离场
                 if hd >= max_hold:
@@ -1103,15 +1170,15 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                        else ("止损" if r <= -DN_PCT + 0.001 else "到期"))
                 # 止盈放开: 预计算止盈离场不兑现, 改挂单跟踪 entry*(1+TP_PCT),
                 # 宽限期 = 进场日 + WINDOW 个交易日（与标签 horizon 同窗口）
-                if TP_PCT > 0 and why == "止盈" and TP_PCT > UP_PCT:
+                if tp_pct > 0 and why == "止盈" and tp_pct > UP_PCT:
                     ei = int(np.searchsorted(dates, p["entry_date"]))
-                    p["tp_target"] = p["entry_px"] * (1 + TP_PCT)
+                    p["tp_target"] = p["entry_px"] * (1 + tp_pct)
                     p["tp_deadline"] = dates[min(ei + WINDOW, len(dates) - 1)]
                     continue
                 pos.pop(sym)
                 cash += _close(sym, p, d, xpx, p["hold"], why)
             # 2b) 止盈放开跟踪: 日内先判止损(保守), 再判挂单成交, 宽限期满按收盘离场
-            if TP_PCT > 0:
+            if tp_pct > 0:
                 for sym in [s for s, p in pos.items() if "tp_target" in p]:
                     p = pos[sym]
                     hi = low = op = cl = np.nan
@@ -1135,8 +1202,8 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                         px = cl if np.isfinite(cl) else p["entry_px"]
                         cash += _close(sym, p, d, px, hd, "止盈放开到期")
                         pos.pop(sym)
-        # 3) 排名轮换: 持有≥MIN_HOLD 且排名跌出 TOP_N+RANK_BUFFER → 收盘卖出
-        if ROTATE and allow_new:
+        # 3) 排名轮换: 持有≥min_hold 且排名跌出 top_n+buffer → 收盘卖出
+        if rotate and allow_new:
             row = close_wide.loc[d] if d in close_wide.index else None
             for sym in list(pos):
                 p = pos[sym]
@@ -1144,7 +1211,7 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
                 rk = rank_map.get((d, sym))
                 if rk is None:            # 当日无打分（如停牌/涨停被筛掉）→ 不动
                     continue
-                if hd >= MIN_HOLD and rk > TOP_N + RANK_BUFFER:
+                if hd >= min_hold and rk > top_n + rank_buffer:
                     px = row[sym] if (row is not None and sym in row.index) else np.nan
                     if not np.isfinite(px):
                         px = p["entry_px"]
@@ -1170,7 +1237,7 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
         lastd = equity_dates[-1]
         for sym in list(pos):
             p = pos.pop(sym)
-            if EXIT_MODE == "trail":    # 无预计算离场价可用, 按末日收盘平仓
+            if exit_mode == "trail":    # 无预计算离场价可用, 按末日收盘平仓
                 arr = bars.get(sym)
                 xpx = np.nan
                 if arr is not None:
@@ -1218,11 +1285,15 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
 
     out = dict(
         cost=round(cost, 4),
-        rotate=bool(ROTATE), cooldown=int(COOLDOWN),
-        entry_rank=int(ENTRY_RANK or TOP_N), tp_pct=round(float(TP_PCT), 4),
-        exit_mode=EXIT_MODE, trail_trig=round(float(TRAIL_TRIG), 4),
-        trail_pct=round(float(TRAIL_PCT), 4), init_stop=round(float(INIT_STOP), 4),
+        rotate=bool(rotate), cooldown=int(cooldown),
+        entry_rank=int(entry_rank or top_n), tp_pct=round(float(tp_pct), 4),
+        exit_mode=exit_mode, trail_trig=round(float(trail_trig), 4),
+        trail_pct=round(float(trail_pct), 4), init_stop=round(float(init_stop), 4),
         max_hold=int(max_hold),
+        exit_breakdown=_exit_breakdown(tr),
+        hold_histogram=({int(k): int(v) for k, v in
+                        tr["hold"].value_counts().sort_index().items()}
+                        if len(tr) else {}),
         total_return=round(float(total), 4),
         annual_return=round(float(ann), 4),
         max_drawdown=round(_max_dd(eq), 4),
@@ -1241,10 +1312,16 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
         benchmark_total=round(bmk_total, 4),
         benchmark_annual=round(bmk_ann, 4),
         excess_annual=round(float(ann - bmk_ann), 4),
-        gate=(GATE if gate else None),
+        gate=(gate_thresh if gate else None),
         per_year=per_year,
     )
     return out, eq, equity_dates, tr
+
+
+def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
+              oos: pd.DataFrame = None):
+    """保持原签名/行为（zt_ml_auto.py 依赖）: 加载 ctx + 以当前全局参数模拟。"""
+    return _sim_ctx(_load_ctx(data=data, oos=oos), gate, cost)
 
 
 def sim(gate: bool = True):
@@ -1325,6 +1402,53 @@ def sim(gate: bool = True):
     print(f"\n结果已写入 {RESULT}", flush=True)
     _status(running=False, stage="sim_done", progress=100,
             message="组合模拟完成", **{"sim_gated" if gate else "sim": out})
+
+
+SWEEP_MAX = 200          # 网格展开上限（超过报错退出, 防闷头跑几小时; --force 可越过）
+
+
+def sweep(grid_path: str, oos_path: str, out_path: str, force: bool = False):
+    """P13 批处理网格: ctx 只读一次（2GB parquet + DB 日线不重复 I/O）,
+    逐组合 _sim_ctx, 每行输出参数 + 绩效 + exit_breakdown/hold_histogram。
+
+    硬性要求: 启动时打印 OOS 路径/日期范围/行数（必须人工核对与阶段匹配:
+    val 段约 2019-2021, 留出段 2021-08 之后）, 并写进 CSV 每行。"""
+    with open(grid_path, encoding="utf-8") as f:
+        grid = json.load(f)
+    keys = list(grid.keys())
+    combos = [dict(zip(keys, v)) for v in itertools.product(*[grid[k] for k in keys])]
+    if len(combos) > SWEEP_MAX and not force:
+        print(f"[sweep] 网格展开 {len(combos)} 组 > {SWEEP_MAX}, 拒绝执行: "
+              f"请缩小网格（确需运行加 --force）")
+        return 1
+    ctx = _load_ctx(oos=oos_path)
+    print(f"[sweep] OOS={ctx['oos_path']} 日期范围={ctx['oos_dmin']} ~ {ctx['oos_dmax']} "
+          f"行数={ctx['oos_rows']} 组合数={len(combos)}", flush=True)
+    perf_keys = ["annual_return", "benchmark_annual", "excess_annual", "max_drawdown",
+                 "sharpe", "turnover_annual", "trades", "win_rate", "avg_hold",
+                 "per_trade_avg"]
+    rows = []
+    for i, prm in enumerate(combos):
+        gthr = float(prm.get("gate", GATE))
+        res, _, _, _ = _sim_ctx(ctx, gate=gthr > 0, cost=COST, params=prm)
+        gross = _sim_ctx(ctx, gate=gthr > 0, cost=0.0, params=prm)[0]
+        row = {k: prm.get(k) for k in keys}
+        row.update(oos_path=ctx["oos_path"],
+                   oos_range=f"{ctx['oos_dmin']}~{ctx['oos_dmax']}",
+                   oos_rows=ctx["oos_rows"])
+        row.update({k: res.get(k) for k in perf_keys})
+        row["gross_annual_return"] = gross["annual_return"]
+        row["exit_breakdown"] = json.dumps(res["exit_breakdown"], ensure_ascii=False)
+        row["hold_histogram"] = json.dumps(res["hold_histogram"], ensure_ascii=False)
+        rows.append(row)
+        print(f"[sweep {i + 1}/{len(combos)}] {row.get('exit_mode')} topn={row.get('topn')}"
+              f" mh={row.get('minhold')} bf={row.get('buffer')} gate={row.get('gate')}"
+              f" rot={row.get('rotate')} cd={row.get('cooldown')}"
+              f" → 换手={row['turnover_annual']} 扣费超额={row['excess_annual']}",
+              flush=True)
+    pd.DataFrame(rows).to_csv(out_path, index=False, encoding="utf-8-sig")
+    print(f"[sweep] 完成 {len(rows)} 行 → {out_path}", flush=True)
+    return 0
 
 
 def roll(step_months: int = 6):
@@ -1548,6 +1672,18 @@ if __name__ == "__main__":
     elif cmd == "sim":
         sim(True)
         sim(False)
+    elif cmd == "sweep":
+        argv = sys.argv[2:]
+
+        def _opt(name):
+            return argv[argv.index(name) + 1] if name in argv else None
+
+        gp, op, outp = _opt("--grid"), _opt("--oos"), _opt("--out")
+        if not (gp and op and outp):
+            print("用法: python zt_ml_tb.py sweep --grid <grid.json> "
+                  "--oos <oos.parquet> --out <sweep.csv> [--force]")
+            sys.exit(2)
+        sys.exit(sweep(gp, op, outp, force="--force" in argv))
     elif cmd == "all":
         build()
         holdout()

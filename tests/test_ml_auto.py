@@ -525,5 +525,105 @@ class TestSimTrailExit(unittest.TestCase):
         self.assertEqual(t["exit"], self.DATES[4])   # day4 而非 day2
 
 
+class TestSweep(unittest.TestCase):
+    """P13: _load_ctx/_sim_ctx 拆分 + sweep 子命令（合成数据, 不碰 DB）"""
+
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+        import pandas as pd
+        cls.np, cls.pd = np, pd
+        import zt_ml_tb as tb
+        cls.tb = tb
+        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+
+    def _mk(self):
+        pd = self.pd
+        dates = [f"2024-01-0{i + 2}" for i in range(6)]
+        rows, oos = [], []
+        for i, d in enumerate(dates):
+            rows.append(dict(date=d, symbol="sz000001", close=10.0 + i * 0.2,
+                             high=10.5 + i * 0.2, low=9.8 + i * 0.2,
+                             open=10.0 + i * 0.2, entry_open=10.0,
+                             entry_date=dates[1], exit_date=dates[3],
+                             exit_price=10.4, ret_tb=0.04, max_ret=0.04,
+                             env_up_ratio=1.0))
+            oos.append(dict(date=d, symbol="sz000001",
+                            score=1.0 if i == 0 else 0.1))
+        return pd.DataFrame(rows), pd.DataFrame(oos)
+
+    def test_ctx_reuse_and_csv(self):
+        """2 组合 sweep: 数据集只读一次(_read_any 共 2 次), CSV 含全部必需字段"""
+        import json as J
+        import os
+        import tempfile
+        tb = self.tb
+        df, oos = self._mk()
+        calls, real_read = [], tb._read_any
+        tb._read_any = lambda s, p: (calls.append(1), real_read(s, p))[1]
+        old = (tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD, tb.GATE, tb.ROTATE,
+               tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW)
+        tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD = 1, 0, 3
+        tb.GATE, tb.ROTATE, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, True, 0, 0
+        tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW = "fixed", 0.0, 5
+        grid = {"topn": [1], "minhold": [3], "buffer": [0], "gate": [0.0],
+                "rotate": [1, 0], "cooldown": [0], "exit_mode": ["fixed"],
+                "trail_trig": [0.1], "trail_pct": [0.05], "init_stop": [0.06],
+                "max_hold": [0]}
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                gp = os.path.join(td, "g.json")
+                with open(gp, "w", encoding="utf-8") as f:
+                    J.dump(grid, f)
+                outp = os.path.join(td, "s.csv")
+                ds = os.path.join(td, "ds.parquet")
+                df.to_parquet(ds)
+                old_data_parq = tb.DATA_PARQ
+                tb.DATA_PARQ = ds
+                try:
+                    self.assertEqual(tb.sweep(gp, oos, outp), 0)
+                finally:
+                    tb.DATA_PARQ = old_data_parq
+                res = self.pd.read_csv(outp)
+                self.assertEqual(len(res), 2)
+                for col in ("exit_mode", "topn", "minhold", "buffer", "gate",
+                            "rotate", "cooldown", "annual_return",
+                            "benchmark_annual", "excess_annual",
+                            "gross_annual_return", "max_drawdown", "sharpe",
+                            "turnover_annual", "trades", "win_rate", "avg_hold",
+                            "per_trade_avg", "exit_breakdown", "hold_histogram",
+                            "oos_path", "oos_range", "oos_rows"):
+                    self.assertIn(col, res.columns)
+                eb = J.loads(res.iloc[0]["exit_breakdown"])
+                self.assertIn("到期", eb)
+                self.assertEqual(eb["到期"]["n"], 1)
+                # 性能硬要求: ctx 一次加载(数据集+OOS 各 1 次), 不随组合数翻倍
+                self.assertEqual(len(calls), 2)
+        finally:
+            (tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD, tb.GATE, tb.ROTATE,
+             tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW) = old
+            tb._read_any = real_read
+
+    def test_grid_too_large_guard(self):
+        """>200 组: 读盘之前就报错退出(返回 1)"""
+        import json as J
+        import os
+        import tempfile
+        tb = self.tb
+        grid = {k: [1, 2, 3] for k in ("topn", "minhold", "buffer", "gate", "rotate")}
+        calls, real_ctx = [], tb._load_ctx
+        tb._load_ctx = lambda *a, **k: (calls.append(1), {})[1]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                gp = os.path.join(td, "g.json")
+                with open(gp, "w", encoding="utf-8") as f:
+                    J.dump(grid, f)
+                self.assertEqual(tb.sweep(gp, "x.parquet",
+                                          os.path.join(td, "s.csv")), 1)
+                self.assertEqual(len(calls), 0)
+        finally:
+            tb._load_ctx = real_ctx
+
+
 if __name__ == "__main__":
     unittest.main()
