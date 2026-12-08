@@ -591,6 +591,7 @@ def build():
             + FEATURES
             + ([f for f in VOL_SPIKE_ALL if f not in FEATURES]
                if FEATSET == "v4" else []))
+    keep = list(dict.fromkeys(keep))   # 去重保序（v4 时 FEATURES_V4 已含通过项, 避免重复列）
     out = df.loc[mask, keep].copy()
     for col in FEATURES:
         out[col] = out[col].astype("float32")
@@ -1682,6 +1683,8 @@ def feat():
         # 与现有量能因子的日截面 spearman 相关均值（issue #6 共线剔除标准 >0.9）
         corr_ref = {}
         for r in refs:
+            if r not in d.columns:
+                continue
             dd = d[[r]].rename(columns={r: "_r"}).join(
                 d[[f]].rename(columns={f: "_f"}))
             dd = dd.dropna()
