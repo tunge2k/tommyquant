@@ -1308,6 +1308,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         avg_loss=round(avg_l, 4) if np.isfinite(avg_l) else None,
         payoff=round(float(payoff), 3) if np.isfinite(payoff) else None,
         avg_hold=round(float(tr["hold"].mean()), 2) if len(tr) else None,
+        median_ret=round(float(tr["ret"].median()), 5) if len(tr) else None,
         per_trade_avg=round(float(tr["ret"].mean()), 5) if len(tr) else None,
         benchmark_total=round(bmk_total, 4),
         benchmark_annual=round(bmk_ann, 4),
@@ -1426,7 +1427,7 @@ def sweep(grid_path: str, oos_path: str, out_path: str, force: bool = False):
           f"行数={ctx['oos_rows']} 组合数={len(combos)}", flush=True)
     perf_keys = ["annual_return", "benchmark_annual", "excess_annual", "max_drawdown",
                  "sharpe", "turnover_annual", "trades", "win_rate", "avg_hold",
-                 "per_trade_avg"]
+                 "median_ret", "per_trade_avg"]
     rows = []
     for i, prm in enumerate(combos):
         gthr = float(prm.get("gate", GATE))
