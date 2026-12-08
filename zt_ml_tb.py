@@ -168,9 +168,17 @@ FEATURES_V3 = [
     "env_fail_ratio", "env_fail_ma5", "env_up_chg3",
 ]
 _V2_SETS = ("v2", "v3")
+# v4（issue #6）: 放巨量极端事件因子。诊断集 = 全部 6 个候选（feat 单因子 IC 用）;
+# 模型集 = V1 + 通过筛选的因子（|ic_ret|>=0.02 且十分位单调一致, 与 vr5/volume_ratio
+# 相关 ≤0.9; 筛选结论见容器 data/zt_research/vol_spike_ic.json 与 issue #6 回复）。
+VOL_SPIKE_ALL = ["vol_spike5", "vol_spike20", "amt_spike20",
+                 "vol_spike_x_ret", "vol_spike_x_pos", "limit_up_spike"]
+FEATURES_V4 = FEATURES_V1 + [
+    f for f in os.environ.get("ZT_ML_V4_EXTRA", "").split(",") if f.strip()]
 FEATURES = (FEATURES_V1
             + (FEATURES_V2 if FEATSET in _V2_SETS else [])
-            + (FEATURES_V3 if FEATSET == "v3" else []))
+            + (FEATURES_V3 if FEATSET == "v3" else [])
+            + (FEATURES_V4 if FEATSET == "v4" else []))
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [
@@ -293,6 +301,30 @@ def _add_v3_features(df: pd.DataFrame) -> pd.DataFrame:
     day = day.shift(1)
     for col in ("env_fail_ratio", "env_fail_ma5", "env_up_chg3"):
         df[col] = df["date"].map(day[col]).astype("float32")
+    return df
+
+
+def _add_v4_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v4（issue #6）: 放巨量极端事件因子。只用 T 日及之前日线量价（PIT）,
+    在 build 的 mask 过滤【之前】对全量日线计算——涨停日样本不在数据集内,
+    limit_up_spike 等因子必须在全量序列上滚动, 否则窗口被过滤打散。
+    诊断阶段全部 6 个候选都写入数据集列; 模型特征列表 FEATURES 只含筛选通过项。"""
+    g = df.groupby("symbol", sort=False)
+    vma5 = g["volume"].transform(lambda s: s.rolling(5, min_periods=2).mean())
+    vma20 = g["volume"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    ama20 = g["amount"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    df["vol_spike5"] = np.maximum(0.0, df["volume"] / vma5.replace(0, np.nan) - 1)
+    df["vol_spike20"] = np.maximum(0.0, df["volume"] / vma20.replace(0, np.nan) - 1)
+    df["amt_spike20"] = np.maximum(0.0, df["amount"] / ama20.replace(0, np.nan) - 1)
+    # 巨量×方向 / 巨量×位置: 区分启动(放量上涨/低位)与出货(放量下跌/高位)
+    df["vol_spike_x_ret"] = df["vol_spike20"] * np.sign(df["pct"])
+    df["vol_spike_x_pos"] = df["vol_spike20"] * df["pos60"]
+    # 巨量涨停事件: 涨停 且 量比>3（首板启动强度）
+    df["limit_up_spike"] = ((df["limit_up"] == 1)
+                            & (df["volume"] / vma20.replace(0, np.nan) > 3)
+                            ).astype("float32")
+    for c in VOL_SPIKE_ALL:
+        df[c] = df[c].astype("float32")
     return df
 
 
@@ -468,6 +500,10 @@ def build():
         print("计算 v3 扩展特征（首板回调/Alpha158/炸板率）...", flush=True)
         df = _add_v3_features(df)
         g = df.groupby("symbol", sort=False)
+    if FEATSET == "v4":
+        print("计算 v4 放巨量事件因子（issue #6）...", flush=True)
+        df = _add_v4_features(df)
+        g = df.groupby("symbol", sort=False)
 
     print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
     g = df.groupby("symbol", sort=False)
@@ -548,10 +584,13 @@ def build():
         & df["ma60_dev"].notna()
         & df["ret_60"].notna()
     )
+    # v4 诊断: 全部 6 个候选因子列都保留（供 feat 单因子 IC）, 模型只用 FEATURES
     keep = (["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
              "days_held", "ret_tb", "max_ret", "label_ret", "fut_limit", "close",
              "amount_ma20", "limit_up", "env_up_ma5", "env_up_ratio", "t1_gap"]
-            + FEATURES)
+            + FEATURES
+            + ([f for f in VOL_SPIKE_ALL if f not in FEATURES]
+               if FEATSET == "v4" else []))
     out = df.loc[mask, keep].copy()
     for col in FEATURES:
         out[col] = out[col].astype("float32")
@@ -1605,15 +1644,23 @@ FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",
 
 
 def feat():
-    """单因子诊断: 每日横截面 Rank IC(对 ret_tb / max_ret) + 十分位分层收益。"""
+    """单因子诊断: 每日横截面 Rank IC(对 ret_tb / max_ret) + 十分位分层收益。
+
+    ZT_ML_FEAT_CHECK=<逗号分隔> 覆盖因子清单; ZT_ML_FEAT_OUT=<路径> 覆盖输出文件
+    （issue #6: 放巨量候选 → data/zt_research/vol_spike_ic.json）。"""
     t0 = time.time()
+    check = ([x.strip() for x in
+              os.environ.get("ZT_ML_FEAT_CHECK", "").split(",") if x.strip()]
+             or FEAT_CHECK)
     df = pd.read_parquet(DATA_PARQ)
     print(f"载入 {len(df)} 行 / {df['date'].min()} ~ {df['date'].max()}", flush=True)
     if "vp_state" in df.columns:
         vc = df["vp_state"].value_counts().sort_index()
         print("vp_state 分布:", {str(k): int(v) for k, v in vc.items()}, flush=True)
     out = {}
-    for f in FEAT_CHECK:
+    # 共线检查（issue #6 筛选标准）: 与现有量能因子的横截面平均 spearman 相关
+    refs = [f for f in ("vr5", "volume_ratio") if f in df.columns]
+    for f in check:
         if f not in df.columns:
             continue
         d = df[["date", f, "ret_tb", "max_ret"]].dropna()
@@ -1632,6 +1679,18 @@ def feat():
         dv = np.array([dec_ret[i] for i in di])
         mono = (float(pd.Series(di).corr(pd.Series(dv), method="spearman"))
                 if len(di) > 2 else float("nan"))
+        # 与现有量能因子的日截面 spearman 相关均值（issue #6 共线剔除标准 >0.9）
+        corr_ref = {}
+        for r in refs:
+            dd = d[[r]].rename(columns={r: "_r"}).join(
+                d[[f]].rename(columns={f: "_f"}))
+            dd = dd.dropna()
+            if len(dd) < 1000:
+                continue
+            cr = (dd.groupby("date")
+                  .apply(lambda x: x["_f"].corr(x["_r"], method="spearman"),
+                         include_groups=False))
+            corr_ref[r] = round(float(cr.mean()), 3)
         out[f] = dict(
             ic_ret=round(float(ic_r.mean()), 4),
             icret_ir=(round(float(ic_r.mean() / ic_r.std()), 3)
@@ -1640,11 +1699,12 @@ def feat():
             ic_max=round(float(ic_m.mean()), 4),
             decile_ret={str(k): round(v, 4) for k, v in dec_ret.items()},
             decile_mono=round(mono, 3) if np.isfinite(mono) else None,
+            corr_ref=corr_ref,
         )
         print(f"  {f:<14} IC(ret) {out[f]['ic_ret']:+.4f}  ICIR {out[f]['icret_ir']}  "
               f"正占比 {out[f]['ic_ret_pos']:.0%}  IC(max) {out[f]['ic_max']:+.4f}  "
-              f"分层单调 {out[f]['decile_mono']}", flush=True)
-    path = f"{OUT_DIR}/ml_feature_ic{_SFX}.json"
+              f"分层单调 {out[f]['decile_mono']}  共线 {corr_ref}", flush=True)
+    path = os.environ.get("ZT_ML_FEAT_OUT") or f"{OUT_DIR}/ml_feature_ic{_SFX}.json"
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(dict(rows=int(len(df)), tag=TAG, factors=out), fh,
                   ensure_ascii=False, indent=1)

@@ -58,6 +58,7 @@ TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0").split(",") if 
 WINDOWS = [20, 10, 5, 30, 3]
 LABEL_MODES = ["cont", "triple"]          # 连续 max_ret / 三重障碍
 FEATSETS = ["v3", "v2", "v1"]            # v3 最新特征先试, 再退 v2/v1
+# v4（issue #6 放巨量因子）只走专项对照, 不加入自动循环网格（避免稀释批次效率）
 UPDN = [(0.10, 0.06), (0.08, 0.05), (0.15, 0.08),
         (0.06, 0.04), (0.20, 0.10), (0.12, 0.07)]
 
