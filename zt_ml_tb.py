@@ -1067,6 +1067,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     # （数据集无 high/low 列 → 与 trail 同源, 查库取原始日线, 模块级缓存复用）
     if tp_pct > 0 and exit_mode != "trail":
         # 测试可注入 bars（与 trail 路径同一 monkeypatch 点）; 否则查库（模块级缓存）
+        # 注意: 必须用 zt_daily_bar 原始日线——数据集已剔除涨停日, 其 open/low 列
+        # 是 T+1 进场日价格, 按 (date,symbol) 透视会整体错位一天, 止损判定失真。
         bars = ctx.get("bars") or _load_bars(ctx["oos_dmin"], ctx["oos_dmax"])
         n_d, n_s = len(dates), len(ctx["symbols"])
         hi_m = np.full((n_d, n_s), np.nan, dtype=np.float32)
@@ -1079,6 +1081,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             ii = np.fromiter((date_idx.get(x, -1) for x in bd), dtype=np.int64,
                              count=len(bd))
             m = ii >= 0
+            # 数据集已剔除涨停日, 同一 (date,symbol) 可能多行 → 后行覆盖前行, 用升序遍历
             hi_m[ii[m], j] = bh[m]
             lo_m[ii[m], j] = bl[m]
             op_m[ii[m], j] = bo_[m]

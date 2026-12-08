@@ -317,11 +317,15 @@ class TestSimExecSwitches(unittest.TestCase):
         tb.WINDOW, tb.GATE = 5, 0.0
         tb.COOLDOWN, tb.ENTRY_RANK = cooldown, entry_rank
         try:
-            # tp 路径改为查库取日线（与 trail 同源）→ 测试注入数据集自带的日内价
-            bars = {s: (g["date"].to_numpy(), g["open"].to_numpy("float32"),
-                        g["high"].to_numpy("float32"), g["low"].to_numpy("float32"),
-                        g["close"].to_numpy("float32"))
-                    for s, g in df.groupby("symbol")}
+            # tp 路径改为查库取原始日线（与 trail 同源）→ 测试注入按日对齐的日内价。
+            # 注意不能用数据集的 open/high/low: 那是 T+1 进场日价格（且缺涨停日）,
+            # 按 (date,symbol) 注入会错位一天, 止损判定失真。
+            bars = {}
+            for s, g in df.groupby("symbol"):
+                g = g.sort_values("date")
+                bars[s] = (g["date"].to_numpy(), g["open"].to_numpy("float32"),
+                           g["high"].to_numpy("float32"), g["low"].to_numpy("float32"),
+                           g["close"].to_numpy("float32"))
             return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos, bars=bars)
         finally:
             (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
