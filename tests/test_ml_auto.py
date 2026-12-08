@@ -317,16 +317,7 @@ class TestSimExecSwitches(unittest.TestCase):
         tb.WINDOW, tb.GATE = 5, 0.0
         tb.COOLDOWN, tb.ENTRY_RANK = cooldown, entry_rank
         try:
-            # tp 路径改为查库取原始日线（与 trail 同源）→ 测试注入按日对齐的日内价。
-            # 注意不能用数据集的 open/high/low: 那是 T+1 进场日价格（且缺涨停日）,
-            # 按 (date,symbol) 注入会错位一天, 止损判定失真。
-            bars = {}
-            for s, g in df.groupby("symbol"):
-                g = g.sort_values("date")
-                bars[s] = (g["date"].to_numpy(), g["open"].to_numpy("float32"),
-                           g["high"].to_numpy("float32"), g["low"].to_numpy("float32"),
-                           g["close"].to_numpy("float32"))
-            return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos, bars=bars)
+            return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
         finally:
             (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
              tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK) = old
@@ -351,9 +342,10 @@ class TestSimExecSwitches(unittest.TestCase):
         self.assertNotIn("排名换出", set(off[3]["reason"]))
 
     def test_tp_override(self):
-        """TP_PCT=0.15: 止盈不封顶 10%, day5 日内 high 触及挂单价按 +15% 成交"""
+        """TP_PCT=0.15: 止盈不封顶 10%, max_ret 触及挂单价按 +15% 成交"""
         px = [10.0, 10.5, 10.8, 11.0, 11.2, 11.6, 11.5, 11.4, 11.3]
         df, oos = self._mk(3, 11.0, px, with_rival=False)
+        df.loc[df["symbol"] == "sz000001", "max_ret"] = 0.20   # 未来最大涨幅 20% > 15%
         base = self._run(df, oos, rotate=True, tp_pct=0.0)
         up = self._run(df, oos, rotate=True, tp_pct=0.15)
         self.assertEqual(self._main_trades(base[3])[0].reason, "止盈")
@@ -363,9 +355,10 @@ class TestSimExecSwitches(unittest.TestCase):
         self.assertGreater(up[0]["total_return"], base[0]["total_return"])
 
     def test_tp_deadline_exit(self):
-        """TP 未触及: 宽限期满按收盘离场, 结果比基线差也如实"""
+        """TP 未触及(max_ret=0.10<0.15): 宽限期满按 exit_price 离场, 结果比基线差也如实"""
         px = [10.0, 10.5, 10.8, 11.0, 10.8, 10.8, 10.8, 10.8, 10.8]
         df, oos = self._mk(3, 11.0, px, with_rival=False)
+        df.loc[df["symbol"] == "sz000001", "max_ret"] = 0.10   # 只摸到 10%, 不到 15%
         out = self._run(df, oos, rotate=True, tp_pct=0.15)
         t = self._main_trades(out[3])[0]
         self.assertEqual(t.reason, "止盈放开到期")
