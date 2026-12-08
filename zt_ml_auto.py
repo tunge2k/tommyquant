@@ -48,9 +48,11 @@ VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))
 # ---- issue #5 出场三改（2026-12-08, val 段网格验证后固化）----
 EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")   # 研究循环固定 fixed; trail 已两段实测负收益, 禁用
 ROTATE = os.environ.get("ZT_ML_ROTATE", "0") == "1"  # 排名换出默认关（单项收益最大: val 67.64%→100.55%）
-TP = float(os.environ.get("ZT_ML_TP", "0.20"))       # 止盈硬顶放开: 0=维持 +10% 障碍, >UP 挂单放飞到 entry*(1+TP)
-# 网格扫描档默认不含 0（TP=0 基线由 issue #5 验收时单独跑, 避免重跑全部历史组合）
-TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0.20").split(",") if x.strip()]
+# 止盈放开(val 复扫 2bbb26f): TP=0.20 止盈笔均 +19.5%>9.56% 硬顶✓, 但年化 41.9%<<基线 110.1%✗
+# ——宽限期 20 日占住仓位, 换手 19.45→12.83, 策略优势在快速换仓; 且到期按旧 +10% 障碍价
+# 成交属乐观偏差仍亏 → 验收标准2不达标, 默认回退 0; 机制开关保留供后续实验。
+TP = float(os.environ.get("ZT_ML_TP", "0"))          # 0=维持 +10% 障碍, >UP 挂单放飞到 entry*(1+TP)
+TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0").split(",") if x.strip()]
 
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]

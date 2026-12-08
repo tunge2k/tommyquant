@@ -10,11 +10,10 @@ import zt_ml_auto as auto
 
 class TestConfigPool(unittest.TestCase):
     def test_exec_grid_issue5(self):
-        """issue #5 出场三改: 网格含 tp 维度, 研究循环固化 fixed + 不换出"""
+        """issue #5 出场三改: 固化 fixed + 不换出; TP 验收不达标回退 0（网格维度保留）"""
         self.assertEqual(auto.EXIT_MODE, "fixed")
         self.assertFalse(auto.ROTATE)
-        self.assertTrue(all(c["tp"] > 0 for c in auto.EXEC_GRID),
-                        "默认网格不应重跑 TP=0 基线")
+        self.assertEqual(auto.TP, 0.0)
         self.assertEqual(len(auto.EXEC_GRID), 8 * len(auto.TP_GRID))
 
     def test_tried_keys_tp_backward_compat(self):
