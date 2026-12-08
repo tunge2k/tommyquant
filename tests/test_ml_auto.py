@@ -317,7 +317,12 @@ class TestSimExecSwitches(unittest.TestCase):
         tb.WINDOW, tb.GATE = 5, 0.0
         tb.COOLDOWN, tb.ENTRY_RANK = cooldown, entry_rank
         try:
-            return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
+            # tp 路径改为查库取日线（与 trail 同源）→ 测试注入数据集自带的日内价
+            bars = {s: (g["date"].to_numpy(), g["open"].to_numpy("float32"),
+                        g["high"].to_numpy("float32"), g["low"].to_numpy("float32"),
+                        g["close"].to_numpy("float32"))
+                    for s, g in df.groupby("symbol")}
+            return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos, bars=bars)
         finally:
             (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
              tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK) = old

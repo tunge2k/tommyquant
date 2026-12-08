@@ -969,7 +969,7 @@ def _exit_breakdown(tr):
     return out
 
 
-def _load_ctx(data=None, oos=None):
+def _load_ctx(data=None, oos=None, bars=None):
     """一次性加载数据集 + OOS 打分并派生面板（close_wide / rank / env / pending）。
 
     P13: sweep 进程内只调一次, 所有配置共用同一个 ctx——2GB 数据集 parquet
@@ -1013,8 +1013,11 @@ def _load_ctx(data=None, oos=None):
 
     oos_path = ("(内存 DataFrame)" if isinstance(oos, pd.DataFrame)
                 else str(oos or OOS_PARQ))
+    symbols = sorted(set(df["symbol"]))
+    sym_idx = {s: i for i, s in enumerate(symbols)}
     return dict(df=df, dates=dates, date_idx=date_idx, close_wide=close_wide,
                 env=env, rank_map=rank_map, pending=pending,
+                symbols=symbols, sym_idx=sym_idx, bars=bars,
                 oos_path=oos_path, oos_rows=int(len(oosdf)),
                 oos_dmin=str(dates[0]), oos_dmax=str(dates[-1]))
 
@@ -1061,14 +1064,24 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     bars = (_load_bars(ctx["oos_dmin"], ctx["oos_dmax"])
             if exit_mode == "trail" else None)
     # 止盈放开(tp_pct>0, 仅 fixed 模式)需要日内价格路径: 挂单成交判定用 high, 止损用 low/open
+    # （数据集无 high/low 列 → 与 trail 同源, 查库取原始日线, 模块级缓存复用）
     if tp_pct > 0 and exit_mode != "trail":
-        df = ctx["df"]
-        high_wide = df.pivot_table(index="date", columns="symbol", values="high",
-                                   aggfunc="last").sort_index().reindex(dates)
-        low_wide = df.pivot_table(index="date", columns="symbol", values="low",
-                                  aggfunc="last").sort_index().reindex(dates)
-        open_wide = df.pivot_table(index="date", columns="symbol", values="open",
-                                   aggfunc="last").sort_index().reindex(dates)
+        # 测试可注入 bars（与 trail 路径同一 monkeypatch 点）; 否则查库（模块级缓存）
+        bars = ctx.get("bars") or _load_bars(ctx["oos_dmin"], ctx["oos_dmax"])
+        n_d, n_s = len(dates), len(ctx["symbols"])
+        hi_m = np.full((n_d, n_s), np.nan, dtype=np.float32)
+        lo_m = np.full((n_d, n_s), np.nan, dtype=np.float32)
+        op_m = np.full((n_d, n_s), np.nan, dtype=np.float32)
+        for s, (bd, bo_, bh, bl, _bc) in bars.items():
+            j = ctx["sym_idx"].get(s)
+            if j is None:
+                continue
+            ii = np.fromiter((date_idx.get(x, -1) for x in bd), dtype=np.int64,
+                             count=len(bd))
+            m = ii >= 0
+            hi_m[ii[m], j] = bh[m]
+            lo_m[ii[m], j] = bl[m]
+            op_m[ii[m], j] = bo_[m]
 
     pos, cash, trades = {}, 1e6, []
     equity_dates, equity = [], []
@@ -1181,12 +1194,13 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             if tp_pct > 0:
                 for sym in [s for s, p in pos.items() if "tp_target" in p]:
                     p = pos[sym]
-                    hi = low = op = cl = np.nan
-                    if sym in high_wide.columns:
-                        hi = high_wide.at[d, sym] if d in high_wide.index else np.nan
-                        low = low_wide.at[d, sym] if d in low_wide.index else np.nan
-                        op = open_wide.at[d, sym] if d in open_wide.index else np.nan
-                        cl = close_wide.at[d, sym] if d in close_wide.index else np.nan
+                    j = ctx["sym_idx"].get(sym)
+                    if j is None:
+                        continue
+                    hi = float(hi_m[di, j])
+                    low = float(lo_m[di, j])
+                    op = float(op_m[di, j])
+                    cl = float(close_wide.at[d, sym]) if d in close_wide.index else np.nan
                     if not np.isfinite(hi):      # 停牌/无数据 → 不动
                         continue
                     hd = max(1, di - date_idx[p["entry_date"]])
@@ -1320,9 +1334,10 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
 
 
 def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
-              oos: pd.DataFrame = None):
-    """保持原签名/行为（zt_ml_auto.py 依赖）: 加载 ctx + 以当前全局参数模拟。"""
-    return _sim_ctx(_load_ctx(data=data, oos=oos), gate, cost)
+              oos: pd.DataFrame = None, bars: dict = None):
+    """保持原签名/行为（zt_ml_auto.py 依赖）: 加载 ctx + 以当前全局参数模拟。
+    bars 仅供测试注入日内日线（tp/trail 路径共用）。"""
+    return _sim_ctx(_load_ctx(data=data, oos=oos, bars=bars), gate, cost)
 
 
 def sim(gate: bool = True):
