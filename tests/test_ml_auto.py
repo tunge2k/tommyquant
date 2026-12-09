@@ -62,7 +62,7 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12,
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=2,
                                label="triple", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb["featset"] = "v1"
@@ -73,8 +73,13 @@ class TestHelpers(unittest.TestCase):
                                label="triple", featset="v1"), f)
             self.assertFalse(auto._meta_ok(meta, lb))
             lb["featset"] = "v2"
+            # 首触修复前数据集(logic_ver 缺失或 <2) → 一律重建
             with open(meta, "w", encoding="utf-8") as f:
                 json.dump(dict(window=10, up=0.08, dn=0.05, purge=12,
+                               label="triple", featset="v2"), f)
+            self.assertFalse(auto._meta_ok(meta, lb))
+            with open(meta, "w", encoding="utf-8") as f:
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=2,
                                label="triple", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
 
@@ -84,7 +89,7 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=20, up=0.10, dn=0.06, purge=20,
+                json.dump(dict(window=20, up=0.10, dn=0.06, purge=20, logic_ver=2,
                                label="cont", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb2 = dict(lb, up=0.15, dn=0.08)

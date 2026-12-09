@@ -66,6 +66,9 @@ MAX_HOLD = int(os.environ.get("ZT_ML_MAXHOLD", "0"))       # 最长持有交易�
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
+# 标签生成逻辑版本: 2 = UP/DN/OP 首触修复（2026-12-09, 旧版按最后触碰记录,
+# triple 的 ret_tb/exit_price 系统性乐观）。meta 低于此版本的数据集必须重建。
+LABEL_LOGIC_VER = 2
 
 _SFX = f"_{TAG}" if TAG else ""
 DATA_PARQ = (os.environ.get("ZT_ML_DATA")
@@ -525,9 +528,14 @@ def build():
         op = g["open"].shift(-k).to_numpy(dtype="float64")
         up_hit = (hi >= up.to_numpy(dtype="float64")) & ~np.isnan(E)
         dn_hit = (lo <= dn.to_numpy(dtype="float64")) & ~np.isnan(E)
-        UP[up_hit] = k
-        DN[dn_hit] = k
-        OP[dn_hit] = op[dn_hit]
+        # 首触才写入（LABEL_LOGIC_VER=2 修复）: 旧版 UP[up_hit]=k 会被窗口内
+        # 后续触碰覆盖成「最后触碰日」, 使 UP<DN 竞赛与 exit_date 错位,
+        # triple 标签 ret_tb 系统性乐观（实测每笔 +3.1pp, 胜率 +10pp）。
+        up_first = up_hit & (UP == 9)
+        dn_first = dn_hit & (DN == 9)
+        UP[up_first] = k
+        DN[dn_first] = k
+        OP[dn_first] = op[dn_first]
         LIMF |= g["limit_up"].shift(-k).fillna(0).to_numpy(dtype="int8")
         # 主板单日涨跌不可能超过 11.5%, 超出即为拆股/复权异常, 丢弃该样本
         BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
@@ -602,7 +610,8 @@ def build():
     out.to_parquet(DATA_PARQ, index=False)
     with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
         json.dump(dict(tag=TAG, window=WINDOW, label=LABEL_MODE, featset=FEATSET,
-                       up=UP_PCT, dn=DN_PCT, purge=_purge_days(), rows=int(len(out)),
+                       up=UP_PCT, dn=DN_PCT, purge=_purge_days(),
+                       logic_ver=LABEL_LOGIC_VER, rows=int(len(out)),
                        start=str(out["date"].min()), end=str(out["date"].max())),
                   f, ensure_ascii=False, indent=1)
 

@@ -132,6 +132,10 @@ def _meta_ok(meta: str, lb: dict) -> bool:
             return False
         if m.get("purge") is None or int(m["purge"]) != max(12, lb["window"]):
             return False
+        # 2026-12-09 首触修复: UP/DN/OP 旧版按窗口内最后触碰记录, triple 的
+        # ret_tb/exit_price 系统性乐观(实测每笔 +3.1pp)。logic_ver<2 的数据集一律重建。
+        if int(m.get("logic_ver", 1)) < 2:
+            return False
         return True
     except Exception:
         return False
