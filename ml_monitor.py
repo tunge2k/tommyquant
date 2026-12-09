@@ -99,7 +99,8 @@ def render(lang: str = "zh"):
     # 用户反馈: metric 数值字体偏大占空间 → 缩小本页指标卡字号（仅作用于 stMetric）
     st.markdown(
         "<style>.stMetric [data-testid='stMetricValue']{font-size:1.15rem;}"
-        ".stMetric [data-testid='stMetricLabel']{font-size:0.78rem;}</style>",
+        ".stMetric [data-testid='stMetricLabel']{font-size:0.78rem;"
+        "white-space:nowrap;}</style>",
         unsafe_allow_html=True)
 
     if st.button(T("🔄 刷新状态", "🔄 Refresh")):
@@ -247,13 +248,14 @@ def render(lang: str = "zh"):
     c2[3].metric(T("平均持有(日)", "Avg hold"), f"{sim.get('avg_hold', '-')}")
 
     c3 = st.columns(4)
-    c3[0].metric(T("日均收益(扣费)", "Daily mean (net)"), _pct(sim.get("daily_mean_ret"), 3))
-    c3[1].metric(T("日均收益(零成本)", "Daily mean (gross)"),
+    # 标签改短为单行, 配合 CSS nowrap: 不再换行撑高三行高度
+    c3[0].metric(T("日均·扣费", "Daily net"), _pct(sim.get("daily_mean_ret"), 3))
+    c3[1].metric(T("日均·零成本", "Daily gross"),
                  _pct(sim.get("gross_daily_mean_ret"), 3))
     tgt = float(sim.get("target_daily", 0.01) or 0.01)
-    c3[2].metric(T("目标日均", "Target daily"), f"{tgt * 100:.2f}%")
+    c3[2].metric(T("目标日均", "Target"), f"{tgt * 100:.2f}%")
     dly = sim.get("daily_mean_ret")
-    c3[3].metric(T("距目标", "Gap to target"),
+    c3[3].metric(T("距目标", "Gap"),
                  _pct((dly - tgt) if dly is not None else None, 3))
 
     tab1, tab2, tab3, tab7, tab4, tab5, tab6 = st.tabs([
