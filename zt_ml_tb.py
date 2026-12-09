@@ -1145,13 +1145,16 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             hold=int(hold), reason=reason,
             score=round(float(p.get("score", 0.0)), 6)))
         cash += float(p["shares"] * sell_px)
+        # notional/fee/cash_after 存全精度 float: 权益指数级增长后(期末 ~3e10),
+        # 2 位小数舍入的累计误差会破坏「flows 重放 == equity[-1]」对账(验收3),
+        # 展示层(ml_monitor)自行格式化
         flows.append(dict(
             side="sell", sym=sym, date=d,
             price=round(float(px), 3),
             shares=int(round(float(p["shares"]))),
-            notional=round(float(p["shares"] * px), 2),
-            fee=round(float(p["shares"] * px * cost), 2),
-            cash_after=round(float(cash), 2),
+            notional=float(p["shares"] * px),
+            fee=float(p["shares"] * px * cost),
+            cash_after=float(cash),
             pnl=round(float(p["shares"] * (sell_px - buy_px)), 2),
             ret=round(float(sell_px / buy_px - 1), 6),
             hold=int(hold), reason=reason,
@@ -1239,9 +1242,9 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     side="buy", sym=sym, date=d,
                     price=round(float(ep), 3),
                     shares=int(round(float(shares))),
-                    notional=round(float(shares * ep), 2),
-                    fee=round(float(shares * ep * cost), 2),
-                    cash_after=round(float(cash), 2),
+                    notional=float(shares * ep),
+                    fee=float(shares * ep * cost),
+                    cash_after=float(cash),
                     reason="entry", score=round(float(sc), 6)))
         if exit_mode == "trail":
             # 2) 移动止损（盘中触发, 排在排名轮换之前——盘中在先）。完全忽略数据集的

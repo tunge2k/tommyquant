@@ -96,6 +96,11 @@ def render(lang: str = "zh"):
     st.title(T("🧪 ML 训练监控", "🧪 ML Training Monitor"))
     st.caption(T("前 75% 时间训练 · 后 25% 回测 · 三重障碍 +5%/−3%/5 日 · 主板非 ST",
                  "75% train / 25% OOS · triple barrier +5%/−3%/5d · main-board non-ST"))
+    # 用户反馈: metric 数值字体偏大占空间 → 缩小本页指标卡字号（仅作用于 stMetric）
+    st.markdown(
+        "<style>.stMetric [data-testid='stMetricValue']{font-size:1.15rem;}"
+        ".stMetric [data-testid='stMetricLabel']{font-size:0.78rem;}</style>",
+        unsafe_allow_html=True)
 
     if st.button(T("🔄 刷新状态", "🔄 Refresh")):
         st.rerun()
@@ -148,9 +153,9 @@ def render(lang: str = "zh"):
             res_name = latest or res_name
             res = _load(res_name) or {}
         sim = res.get("sim_gated") or res.get("sim") or {}
-        if champ.get("daily_mean_ret") is not None:
-            sim = dict(sim)
-            sim["daily_mean_ret"] = champ["daily_mean_ret"]
+        # 2026-12-09 修正: 不再用冠军的 daily_mean_ret 覆盖当前 sim ——
+        # 旧实现导致「日均收益(扣费)」取冠军(旧数据)而「零成本」取当前运行,
+        # 出现扣费 > 零成本的假象。扣费/零成本/目标/距目标四项均改为同源当前 sim。
         # issue #7 任务4: 口径分离 —— alpha 冠军(选股口径)与收益最优(扣费口径)分两张卡,
         # 不再用「收益更高且回撤更低才替换」的错误文案（冠军实际按 alpha_score 排序）
         cA, cB = st.columns(2)
