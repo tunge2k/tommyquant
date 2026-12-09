@@ -1135,6 +1135,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         nonlocal cash
         buy_px = p["entry_px"] * (1 + cost)
         sell_px = px * (1 - cost)
+        proceeds = float(p["shares"] * sell_px)   # 实际入账金额（唯一权威值）
+        gross = float(p["shares"] * px)
         trades.append(dict(
             sym=sym, entry=p["entry_date"], exit=d,
             entry_px=round(float(p["entry_px"]), 3), exit_px=round(float(px), 3),
@@ -1144,16 +1146,17 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             ret=round(float(sell_px / buy_px - 1), 6),
             hold=int(hold), reason=reason,
             score=round(float(p.get("score", 0.0)), 6)))
-        cash += float(p["shares"] * sell_px)
-        # notional/fee/cash_after 存全精度 float: 权益指数级增长后(期末 ~3e10),
-        # 2 位小数舍入的累计误差会破坏「flows 重放 == equity[-1]」对账(验收3),
-        # 展示层(ml_monitor)自行格式化
+        cash += proceeds
+        # 验收3 对账要求 flows 重放 == equity[-1]: fee 记为「gross - 实际入账」补数,
+        # 与现金路径共用同一个 proceeds, 彻底消除浮点分组/精度差(记录值曾落在
+        # float32 网格上, 与 float64 现金路径每笔差数百元, 累计 ~2.2 万)。
+        # 展示层(ml_monitor)自行格式化。
         flows.append(dict(
             side="sell", sym=sym, date=d,
             price=round(float(px), 3),
             shares=int(round(float(p["shares"]))),
-            notional=float(p["shares"] * px),
-            fee=float(p["shares"] * px * cost),
+            notional=gross,
+            fee=gross - proceeds,
             cash_after=float(cash),
             pnl=round(float(p["shares"] * (sell_px - buy_px)), 2),
             ret=round(float(sell_px / buy_px - 1), 6),
@@ -1229,7 +1232,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 if notional < 1000:
                     continue
                 shares = notional / (ep * (1 + cost))
-                cash -= shares * ep * (1 + cost)
+                cash_out = shares * ep * (1 + cost)   # 实际扣款（唯一权威值）
+                cash -= cash_out
                 bought_notional += shares * ep
                 hold = (max(1, date_idx[xd] - date_idx[d])
                         if (xd in date_idx and xd > d) else 1)
@@ -1243,7 +1247,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     price=round(float(ep), 3),
                     shares=int(round(float(shares))),
                     notional=float(shares * ep),
-                    fee=float(shares * ep * cost),
+                    fee=float(cash_out) - float(shares * ep),   # 补数: 重放==实际扣款
                     cash_after=float(cash),
                     reason="entry", score=round(float(sc), 6)))
         if exit_mode == "trail":
