@@ -648,5 +648,126 @@ class TestSweep(unittest.TestCase):
             tb._load_ctx = real_ctx
 
 
+class TestSimFlowsAndFill(unittest.TestCase):
+    """issue #7 止盈保守结算开关 + issue #8 买卖双向流水（合成数据, 不碰 DB）"""
+
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+        import pandas as pd
+        cls.np, cls.pd = np, pd
+        import zt_ml_tb as tb
+        cls.tb = tb
+        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+
+    DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
+             "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
+             "2024-01-12"]
+
+    def _mk(self, exit_idx, exit_price, px):
+        """主标的 day0 打分、day1 以 px[0] 开盘进场, exit_idx 日按 exit_price 离场"""
+        pd = self.pd
+        dates = self.DATES
+        rows, oos = [], []
+        for i, d in enumerate(dates):
+            p = px[i]
+            rows.append(dict(date=d, symbol="sz000001", close=p,
+                             high=p + 0.2, low=p - 0.2, open=p,
+                             entry_open=px[0], entry_date=dates[1],
+                             exit_date=dates[exit_idx], exit_price=exit_price,
+                             ret_tb=exit_price / px[0] - 1, max_ret=0.2,
+                             env_up_ratio=1.0))
+            oos.append(dict(date=d, symbol="sz000001",
+                            score=1.0 if i == 0 else 0.1))
+        return pd.DataFrame(rows), pd.DataFrame(oos)
+
+    def _bars(self, opens, closes, highs=None, lows=None):
+        """合成日线: 默认 open=close, high/low 围绕收盘（非封板）"""
+        np = self.np
+        closes = self.pd.Series(closes).to_numpy("float32")
+        opens = self.pd.Series(opens).to_numpy("float32")
+        highs = np.asarray(highs if highs is not None else closes * 1.01, "float32")
+        lows = np.asarray(lows if lows is not None else closes * 0.99, "float32")
+        return {"sz000001": (np.array(self.DATES), opens, highs, lows, closes)}
+
+    def _run(self, df, oos, bars, cost=0.002, fill_mode="barrier",
+             limit_filter=False):
+        tb = self.tb
+        old = (tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW,
+               tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK, tb.UP_PCT,
+               tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars)
+        tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER = False, 3, 0
+        tb.TOP_N, tb.WINDOW, tb.GATE = 1, 5, 0.0
+        tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, 0, 0
+        tb.UP_PCT, tb.DN_PCT = 0.10, 0.06
+        tb.FILL_MODE, tb.LIMIT_FILTER = fill_mode, limit_filter
+        tb._load_bars = lambda a, b: bars
+        try:
+            return tb._sim_once(gate=False, cost=cost, data=df, oos=oos)
+        finally:
+            (tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW,
+             tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK, tb.UP_PCT,
+             tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars) = old
+
+    def _main_flows(self, out, side):
+        return [f for f in out["flows"] if f["side"] == side]
+
+    def test_flows_balance_and_cash_closure(self):
+        """买卖配平 == trades 笔数; 买入价==entry_px; 现金流闭合到 equity 末值"""
+        px = [10.0, 10.5, 10.8, 11.0, 10.9, 10.8, 10.7, 10.6, 10.5]
+        df, oos = self._mk(6, 11.0, px)
+        bars = self._bars(px, px)
+        out, eq, _, tr = self._run(df, oos, bars, cost=0.002)
+        buys, sells = self._main_flows(out, "buy"), self._main_flows(out, "sell")
+        self.assertEqual(len(buys), len(sells))
+        self.assertEqual(len(sells), out["trades"])
+        self.assertEqual(out["flows_count"], len(out["flows"]))
+        # 买入价 == 平仓表 entry_px（T+1 开盘价）
+        for f, t in zip(buys, tr.to_dict("records")):
+            self.assertAlmostEqual(f["price"], t["entry_px"], places=3)
+        # 现金流闭合: 1e6 - Σ(买 notional+fee) + Σ(卖 notional-fee) == 期末权益
+        cash = 1e6
+        for f in out["flows"]:
+            cash += (-f["notional"] - f["fee"]) if f["side"] == "buy" \
+                else (f["notional"] - f["fee"])
+        self.assertLessEqual(abs(cash - float(eq[-1])), 1.0)
+        # 卖出流水带 pnl/ret/reason, 买入流水 reason=entry
+        self.assertEqual(buys[0]["reason"], "entry")
+        self.assertEqual(sells[0]["reason"], "止盈")
+        self.assertIn("pnl", sells[0])
+        self.assertIn("ret", sells[0])
+
+    def test_fill_mode_close(self):
+        """FILL_MODE=close: 止盈按触发日收盘成交, 不再是障碍价 11.0"""
+        px = [10.0, 10.5, 10.8, 11.0, 10.9, 10.8, 10.7, 10.6, 10.5]
+        df, oos = self._mk(6, 11.0, px)
+        bars = self._bars(px, px)
+        base = self._run(df, oos, bars)[0]
+        close = self._run(df, oos, bars, fill_mode="close")[0]
+        self.assertAlmostEqual(base["exit_breakdown"]["止盈"]["n"], 1)
+        bt = [t for t in self._main_flows(base, "sell")][0]
+        ct = [t for t in self._main_flows(close, "sell")][0]
+        self.assertAlmostEqual(bt["price"], 11.0, places=3)
+        self.assertAlmostEqual(ct["price"], px[6], places=3)   # 触发日收盘 10.7
+        self.assertEqual(close["fill_stats"]["close_fill"], 1)
+
+    def test_limit_filter_defer(self):
+        """LIMIT_FILTER: 触发日一字板 → 顺延下一交易日按开盘成交"""
+        px = [10.0, 10.5, 10.8, 11.0, 10.9, 10.8, 10.7, 10.6, 10.5]
+        df, oos = self._mk(6, 11.0, px)
+        # day6 一字涨停: open=high=low=close=12.0; day7 正常（开盘 10.6, 非封板）
+        opens = list(px)
+        closes = list(px)
+        highs = [p + 0.2 for p in px]
+        lows = [p - 0.2 for p in px]
+        opens[6] = closes[6] = highs[6] = lows[6] = 12.0
+        bars = self._bars(opens, closes, highs, lows)
+        out = self._run(df, oos, bars, limit_filter=True)[0]
+        sell = self._main_flows(out, "sell")[0]
+        self.assertAlmostEqual(sell["price"], opens[7], places=3)  # 顺延日开盘
+        self.assertEqual(out["fill_stats"]["seal_blocked"], 1)
+        self.assertEqual(out["fill_stats"]["seal_defer_days"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

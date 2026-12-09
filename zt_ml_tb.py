@@ -63,6 +63,10 @@ TRAIL_TRIG = float(os.environ.get("ZT_ML_TRAIL_TRIG", "0.10"))  # 移动止损�
 TRAIL_PCT = float(os.environ.get("ZT_ML_TRAIL", "0.05"))   # 移动止损回撤幅度(相对前高)
 INIT_STOP = float(os.environ.get("ZT_ML_INIT_STOP", "0.06"))    # 启动前的保护止损
 MAX_HOLD = int(os.environ.get("ZT_ML_MAXHOLD", "0"))       # 最长持有交易日, 0=用 WINDOW
+# ---- issue #7 成交假设诊断开关（默认全关=现状, 只影响 sim 结算, 不碰训练/标签）----
+FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")   # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
+LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"  # 止盈触发日封板→顺延下一可交易日按开盘成交
+COST_DIAG = os.environ.get("ZT_ML_COST_DIAG", "0") == "1"        # 打印实际生效 COST 口径 + 0.002/0.001 两档对照
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
@@ -1102,6 +1106,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     max_hold = int(pr.get("max_hold", MAX_HOLD)) or WINDOW
     tp_pct = float(pr.get("tp_pct", TP_PCT))
     target_pos = float(pr.get("target_pos", TARGET_POS))
+    fill_mode = pr.get("fill_mode", FILL_MODE)        # issue #7: barrier|close|next_open
+    limit_filter = bool(pr.get("limit_filter", LIMIT_FILTER))  # issue #7: 封板顺延
 
     dates = ctx["dates"]
     date_idx = ctx["date_idx"]
@@ -1111,15 +1117,22 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     pending = ctx["pending"]
     # trail 模式需要入场后的日内价格路径（数据集无 high/low 且剔除了涨停行）→ 查库取原始日线
     # （模块级缓存: 同一日期区间多个配置共用, 只查一次 DB）
-    bars = (_load_bars(ctx["oos_dmin"], ctx["oos_dmax"])
-            if exit_mode == "trail" else None)
+    # issue #7: close/next_open 结算与封板判定同样需要原始日线（涨停日被数据集剔除）
+    need_bars = (exit_mode == "trail" or fill_mode != "barrier" or limit_filter)
+    bars = ctx.get("bars") or (
+        _load_bars(ctx["oos_dmin"], ctx["oos_dmax"]) if need_bars else None)
 
     pos, cash, trades = {}, 1e6, []
+    flows = []               # issue #8: 买卖双向流水（旁路记录, 不参与任何决策）
+    fill_stats = dict(close_fill=0, next_open_fill=0, seal_blocked=0,
+                      seal_defer_days=0)   # issue #7 诊断计数
     equity_dates, equity = [], []
     bought_notional = 0.0
 
     def _close(sym, p, d, px, hold, reason):
-        """按给定价格成交并记录逐笔明细（价格/股数/盈亏/离场原因）, 返回卖出回款"""
+        """按给定价格成交: 记录逐笔平仓明细 + 卖出流水（issue #8）, 回款直接入账。
+        收益计算与旧版逐项一致, flows 只是旁路记录, 不参与任何决策。"""
+        nonlocal cash
         buy_px = p["entry_px"] * (1 + cost)
         sell_px = px * (1 - cost)
         trades.append(dict(
@@ -1131,7 +1144,62 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             ret=round(float(sell_px / buy_px - 1), 6),
             hold=int(hold), reason=reason,
             score=round(float(p.get("score", 0.0)), 6)))
-        return float(p["shares"] * sell_px)
+        cash += float(p["shares"] * sell_px)
+        flows.append(dict(
+            side="sell", sym=sym, date=d,
+            price=round(float(px), 3),
+            shares=int(round(float(p["shares"]))),
+            notional=round(float(p["shares"] * px), 2),
+            fee=round(float(p["shares"] * px * cost), 2),
+            cash_after=round(float(cash), 2),
+            pnl=round(float(p["shares"] * (sell_px - buy_px)), 2),
+            ret=round(float(sell_px / buy_px - 1), 6),
+            hold=int(hold), reason=reason,
+            score=round(float(p.get("score", 0.0)), 6)))
+
+    def _seal_locked(sym, arr, j):
+        """issue #7 验证2: 触发日是否封板。判据: 一字板(open==high==low) 或
+        收盘涨幅 ≥ 板块涨停阈值×0.98（主板 9.8% / 创业·科创 19.8%, 按代码前缀）"""
+        bd, bo, bh, bl, bc = arr
+        if np.isfinite(bo[j]) and bo[j] == bh[j] == bl[j]:
+            return True
+        if j > 0 and np.isfinite(bc[j]) and np.isfinite(bc[j - 1]) and bc[j - 1] > 0:
+            pure = str(sym)[2:]
+            lim = 19.8 if pure.startswith(("30", "688", "689")) else 9.8
+            if (float(bc[j]) / float(bc[j - 1]) - 1) * 100 >= lim:
+                return True
+        return False
+
+    def _tp_fill(sym, d, xpx):
+        """issue #7: 止盈触发日的保守结算（只改止盈侧, 止损/到期不动）。
+        - limit_filter: 触发日封板 → 顺延至下一非封板交易日, 按当日开盘成交
+        - fill_mode=close: 触发日收盘价成交; next_open: 次日开盘价成交
+        无行情(停牌)/越界时回退障碍价, 与 barrier 口径一致。"""
+        arr = (bars or {}).get(sym)
+        if arr is None:
+            return xpx
+        bd, bo, bh, bl, bc = arr
+        j = int(np.searchsorted(bd, d))
+        if j >= len(bd) or bd[j] != d:
+            return xpx
+        if limit_filter and _seal_locked(sym, arr, j):
+            k = j + 1
+            while k < len(bd) and _seal_locked(sym, arr, k):
+                k += 1
+            fill_stats["seal_blocked"] += 1
+            fill_stats["seal_defer_days"] += k - j
+            if k < len(bd) and np.isfinite(bo[k]):
+                return float(bo[k])
+            return float(bc[min(k, len(bd) - 1)])
+        if fill_mode == "close":
+            fill_stats["close_fill"] += 1
+            return float(bc[j]) if np.isfinite(bc[j]) else xpx
+        if fill_mode == "next_open":
+            fill_stats["next_open_fill"] += 1
+            if j + 1 < len(bd) and np.isfinite(bo[j + 1]):
+                return float(bo[j + 1])
+            return float(bc[j]) if np.isfinite(bc[j]) else xpx
+        return xpx
 
     last_exit_idx = -10 ** 9   # 最近一次离场的交易日索引（COOLDOWN 用）
     for di, d in enumerate(dates):
@@ -1166,6 +1234,15 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                                 exit_date=xd, exit_px=xp, hold=hold, score=float(sc),
                                 peak=float(ep), activated=False,   # trail 状态机初始态
                                 max_ret=float(mr))                 # 打分日标签: 止盈放开判定用
+                # issue #8: 买入流水（cash 已在上方扣款, cash_after 为扣款后余额）
+                flows.append(dict(
+                    side="buy", sym=sym, date=d,
+                    price=round(float(ep), 3),
+                    shares=int(round(float(shares))),
+                    notional=round(float(shares * ep), 2),
+                    fee=round(float(shares * ep * cost), 2),
+                    cash_after=round(float(cash), 2),
+                    reason="entry", score=round(float(sc), 6)))
         if exit_mode == "trail":
             # 2) 移动止损（盘中触发, 排在排名轮换之前——盘中在先）。完全忽略数据集的
             #    exit_date/exit_price（那是固定三重障碍的产物）。
@@ -1190,7 +1267,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     # 跳空低开按开盘价成交(更保守); open 缺失(停牌)则用 stop。
                     # 与 build 的止损口径一致(zt_ml_tb.py 标签段)。
                     fill = min(open_d, stop) if np.isfinite(open_d) else stop
-                    cash += _close(sym, p, d, fill, max(1, hd),
+                    _close(sym, p, d, fill, max(1, hd),
                                    "移动止损" if p["activated"] else "初始止损")
                     pos.pop(sym)
                     continue
@@ -1201,7 +1278,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 # 4) 到期: held_days >= max_hold → 收盘离场
                 if hd >= max_hold:
                     cl = float(bc[j])
-                    cash += _close(sym, p, d, cl if np.isfinite(cl) else E, hd, "到期")
+                    _close(sym, p, d, cl if np.isfinite(cl) else E, hd, "到期")
                     pos.pop(sym)
         else:
             # 2) 障碍/到期离场（预计算离场价）
@@ -1228,11 +1305,14 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     p["tp_deadline"] = dates[min(ei + WINDOW, len(dates) - 1)]
                     mr = p.get("max_ret", np.nan)
                     if np.isfinite(mr) and mr >= tp_pct:
-                        cash += _close(sym, p, d, p["tp_target"], p["hold"], "止盈放开")
+                        _close(sym, p, d, p["tp_target"], p["hold"], "止盈放开")
                         pos.pop(sym)
                     continue
+                if why == "止盈" and (fill_mode != "barrier" or limit_filter):
+                    # issue #7: 止盈侧保守结算（close/next_open 或封板顺延）, 止损/到期不变
+                    xpx = _tp_fill(sym, d, xpx)
                 pos.pop(sym)
-                cash += _close(sym, p, d, xpx, p["hold"], why)
+                _close(sym, p, d, xpx, p["hold"], why)
             # 2b) 止盈放开跟踪（max_ret 标签口径, 见 2) 注释）: 挂单未成交的持仓
             # 在宽限期满按预计算 exit_price 离场
             if tp_pct > 0:
@@ -1243,7 +1323,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     xpx = p["exit_px"]
                     if not np.isfinite(xpx):
                         xpx = p["entry_px"] * (1 - DN_PCT)
-                    cash += _close(sym, p, d, xpx, p["hold"], "止盈放开到期")
+                    _close(sym, p, d, xpx, p["hold"], "止盈放开到期")
                     pos.pop(sym)
         # 3) 排名轮换: 持有≥min_hold 且排名跌出 top_n+buffer → 收盘卖出
         if rotate and allow_new:
@@ -1258,7 +1338,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     px = row[sym] if (row is not None and sym in row.index) else np.nan
                     if not np.isfinite(px):
                         px = p["entry_px"]
-                    cash += _close(sym, p, d, px, hd, "排名换出")
+                    _close(sym, p, d, px, hd, "排名换出")
                     pos.pop(sym)
         # 4) 收盘估值
         row = close_wide.loc[d] if d in close_wide.index else None
@@ -1291,12 +1371,12 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 if not np.isfinite(xpx):
                     xpx = p["entry_px"]
                 hd = max(1, date_idx[lastd] - date_idx[p["entry_date"]])
-                cash += _close(sym, p, lastd, xpx, hd, "收尾平仓")
+                _close(sym, p, lastd, xpx, hd, "收尾平仓")
             else:
                 xpx = p["exit_px"]
                 if not np.isfinite(xpx):
                     xpx = p["entry_px"] * (1 - DN_PCT)
-                cash += _close(sym, p, p["exit_date"], xpx, p["hold"], "收尾平仓")
+                _close(sym, p, p["exit_date"], xpx, p["hold"], "收尾平仓")
         equity[-1] = cash
 
     eq = np.asarray(equity, dtype="float64")
@@ -1358,6 +1438,9 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         excess_annual=round(float(ann - bmk_ann), 4),
         gate=(gate_thresh if gate else None),
         per_year=per_year,
+        fill_mode=fill_mode, limit_filter=bool(limit_filter),
+        fill_stats=fill_stats,
+        flows=flows, flows_count=len(flows),   # issue #8: 买卖双向流水（4 元组返回不变）
     )
     return out, eq, equity_dates, tr
 
@@ -1419,6 +1502,18 @@ def sim(gate: bool = True):
         if k not in ("per_year", "cost_sensitivity"):
             print(f"  {k:<22} {v}")
     print("  分年:", json.dumps(out["per_year"], ensure_ascii=False))
+    print(f"  成本口径: COST={COST} 为单边（买入 ×(1+cost), 卖出 ×(1-cost), 双边合计 {2 * COST:.2%}）")
+    if COST_DIAG:
+        b = _sim_once(gate, 0.001)[0]
+        out["cost_diag"] = dict(
+            effective_cost=COST,
+            convention="单边: 买入×(1+cost), 卖出×(1-cost), 双边合计2×cost",
+            stage_a=dict(cost=COST, annual_return=net["annual_return"],
+                         excess_annual=net["excess_annual"]),
+            stage_b=dict(cost=0.001, annual_return=b["annual_return"],
+                         excess_annual=b["excess_annual"]))
+        print(f"  [cost_diag] 档A(0.002) 年化 {net['annual_return']:+.2%} vs "
+              f"档B(0.001) 年化 {b['annual_return']:+.2%}")
     print(f"  扣费超额(单边成本 {COST:.2%}): {net['excess_annual']:+.2%}/年")
     print(f"  零成本超额(gross): {gross_excess:+.2%}/年 → 成本吃掉 "
           f"{round(gross_excess - net['excess_annual'], 4):+.2%}/年 "

@@ -151,17 +151,34 @@ def render(lang: str = "zh"):
         if champ.get("daily_mean_ret") is not None:
             sim = dict(sim)
             sim["daily_mean_ret"] = champ["daily_mean_ret"]
-        st.caption(T(
-            f"🏆 当前保留模型: {champ.get('label') or '-'} · {res_name} · "
-            f"{champ.get('saved_at') or _mtime(res_name)} · "
-            f"年化 {_pct(champ.get('annual_return'))} · "
-            f"回撤 {_pct(champ.get('max_drawdown'))}"
-            f"（只有收益更高且回撤更低的新模型才会替换）",
-            f"🏆 Champion: {champ.get('label') or '-'} · {res_name} · "
-            f"{champ.get('saved_at') or _mtime(res_name)} · "
-            f"annual {_pct(champ.get('annual_return'))} · "
-            f"DD {_pct(champ.get('max_drawdown'))} "
-            f"(replaced only by higher return + lower DD)"))
+        # issue #7 任务4: 口径分离 —— alpha 冠军(选股口径)与收益最优(扣费口径)分两张卡,
+        # 不再用「收益更高且回撤更低才替换」的错误文案（冠军实际按 alpha_score 排序）
+        cA, cB = st.columns(2)
+        with cA:
+            st.markdown(T("**🏆 alpha 冠军（选股口径）**", "**🏆 Alpha champion (selection)**"))
+            st.caption(T(
+                f"{champ.get('label') or '-'} · {res_name} · "
+                f"{champ.get('saved_at') or _mtime(res_name)} · "
+                f"alpha_score {champ.get('alpha_score', '-')} · "
+                f"Top5超额 {_pct(champ.get('top5_excess_mean'), 3)} · "
+                f"IC_IR {champ.get('alpha_ic_ir', '-')}\n"
+                f"按 alpha_score 排序，与扣费后收益无关",
+                f"{champ.get('label') or '-'} · {res_name} · "
+                f"{champ.get('saved_at') or _mtime(res_name)} · "
+                f"alpha_score {champ.get('alpha_score', '-')} · "
+                f"Top5 excess {_pct(champ.get('top5_excess_mean'), 3)} · "
+                f"IC_IR {champ.get('alpha_ic_ir', '-')}\n"
+                f"Ranked by alpha_score, not net return"))
+        with cB:
+            bm = (auto or {}).get("best") or {}
+            st.markdown(T("**💰 收益最优模型（扣费口径）**", "**💰 Best net-return model**"))
+            st.caption(T(
+                f"{bm.get('label') or '-'} · 年化 {_pct(bm.get('annual_return'))} · "
+                f"回撤 {_pct(bm.get('max_drawdown'))} · "
+                f"日均 {_pct(bm.get('daily_mean_ret'), 3)}/日",
+                f"{bm.get('label') or '-'} · annual {_pct(bm.get('annual_return'))} · "
+                f"DD {_pct(bm.get('max_drawdown'))} · "
+                f"daily {_pct(bm.get('daily_mean_ret'), 3)}/day"))
         if latest and latest != res_name:
             lres = _load(latest) or {}
             lsim = lres.get("sim_gated") or lres.get("sim") or {}
@@ -234,10 +251,11 @@ def render(lang: str = "zh"):
     c3[3].metric(T("距目标", "Gap to target"),
                  _pct((dly - tgt) if dly is not None else None, 3))
 
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab2, tab3, tab7, tab4, tab5, tab6 = st.tabs([
         T("净值曲线", "Equity"),
         T("分年表现", "By year"),
         T("交易明细", "Trades"),
+        T("买卖流水", "Cash flows"),
         T("因子与诊断", "Factors"),
         T("交叉验证", "CV"),
         T("运行说明", "How to run"),
@@ -326,6 +344,31 @@ def render(lang: str = "zh"):
                 grp["平均收益"] = grp["平均收益"].map(lambda x: f"{x * 100:+.2f}%")
                 grp["总盈亏"] = grp["总盈亏"].map(lambda x: f"{x:,.0f}")
                 st.dataframe(grp, use_container_width=True, hide_index=True)
+
+    with tab7:
+        # issue #8: 买卖双向流水（每行带 side）, 数据来自结果 JSON 的 sim.flows
+        flows = sim.get("flows") or []
+        if not flows:
+            st.info(T("该结果早于流水功能上线，重跑 sim 后可见买卖双向流水。",
+                      "Result predates flow logging; rerun sim to populate flows."))
+        else:
+            fd = pd.DataFrame(flows)
+            nb = int((fd["side"] == "buy").sum())
+            ns = int((fd["side"] == "sell").sum())
+            fee_sum = float(pd.to_numeric(fd.get("fee"), errors="coerce").fillna(0).sum())
+            mm = st.columns(4)
+            mm[0].metric(T("买入笔数", "Buys"), nb)
+            mm[1].metric(T("卖出笔数", "Sells"), ns)
+            mm[2].metric(T("配平差额", "Imbalance"), nb - ns)
+            mm[3].metric(T("总手续费(元)", "Total fees"), f"{fee_sum:,.0f}")
+            opt_all, opt_buy, opt_sell = (T("全部", "All"), T("买入", "Buy"), T("卖出", "Sell"))
+            sel_s = st.selectbox(T("方向筛选", "Side filter"), [opt_all, opt_buy, opt_sell])
+            v = fd if sel_s == opt_all else fd[fd["side"] == ("buy" if sel_s == opt_buy else "sell")]
+            cols = [c for c in ("side", "sym", "date", "price", "shares", "notional",
+                                "fee", "cash_after", "pnl", "ret", "hold", "reason",
+                                "score") if c in v.columns]
+            st.dataframe(v.sort_values(["date", "sym", "side"])[cols],
+                         use_container_width=True, hide_index=True)
 
     with tab4:
         overall = res.get("overall") or {}
