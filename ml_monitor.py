@@ -234,29 +234,33 @@ def render(lang: str = "zh"):
                      "No simulation attached yet; wait for the auto loop or run sim."))
         return
 
-    c = st.columns(5)
-    c[0].metric(T("年化收益", "Annual"), _pct(sim.get("annual_return")))
-    c[1].metric(T("基准年化", "Benchmark"), _pct(sim.get("benchmark_annual")))
-    c[2].metric(T("超额年化", "Excess"), _pct(sim.get("excess_annual")))
-    c[3].metric(T("最大回撤", "Max DD"), _pct(sim.get("max_drawdown")))
-    c[4].metric(T("胜率", "Win rate"), _pct(sim.get("win_rate"), 1))
-
-    c2 = st.columns(4)
-    c2[0].metric(T("夏普", "Sharpe"), f"{sim.get('sharpe', '-')}")
-    c2[1].metric(T("盈亏比", "Payoff"), f"{sim.get('payoff', '-')}")
-    c2[2].metric(T("交易笔数", "Trades"), f"{sim.get('trades', '-')}")
-    c2[3].metric(T("平均持有(日)", "Avg hold"), f"{sim.get('avg_hold', '-')}")
-
-    c3 = st.columns(4)
-    # 标签改短为单行, 配合 CSS nowrap: 不再换行撑高三行高度
-    c3[0].metric(T("日均·扣费", "Daily net"), _pct(sim.get("daily_mean_ret"), 3))
-    c3[1].metric(T("日均·零成本", "Daily gross"),
-                 _pct(sim.get("gross_daily_mean_ret"), 3))
+    # 用户要求: 13 个指标不再用三行大卡片, 压成一行紧凑 KPI 条（窄屏自动换行）
     tgt = float(sim.get("target_daily", 0.01) or 0.01)
-    c3[2].metric(T("目标日均", "Target"), f"{tgt * 100:.2f}%")
     dly = sim.get("daily_mean_ret")
-    c3[3].metric(T("距目标", "Gap"),
-                 _pct((dly - tgt) if dly is not None else None, 3))
+    kpis = [
+        (T("年化", "Annual"), _pct(sim.get("annual_return"))),
+        (T("基准", "Bench"), _pct(sim.get("benchmark_annual"))),
+        (T("超额", "Excess"), _pct(sim.get("excess_annual"))),
+        (T("回撤", "MaxDD"), _pct(sim.get("max_drawdown"))),
+        (T("胜率", "Win"), _pct(sim.get("win_rate"), 1)),
+        (T("夏普", "Sharpe"), f"{sim.get('sharpe', '-')}"),
+        (T("盈亏比", "Payoff"), f"{sim.get('payoff', '-')}"),
+        (T("笔数", "Trades"), f"{sim.get('trades', '-')}"),
+        (T("均持日", "Hold"), f"{sim.get('avg_hold', '-')}"),
+        (T("日均扣费", "Net"), _pct(dly, 3)),
+        (T("日均零成本", "Gross"), _pct(sim.get("gross_daily_mean_ret"), 3)),
+        (T("目标", "Target"), f"{tgt * 100:.2f}%"),
+        (T("距目标", "Gap"), _pct((dly - tgt) if dly is not None else None, 3)),
+    ]
+    chips = "".join(f"<span class='kpi'><i>{lab}</i>{val}</span>"
+                    for lab, val in kpis)
+    st.markdown(
+        "<style>.kpi-strip{display:flex;flex-wrap:wrap;gap:4px 8px;}"
+        ".kpi{background:rgba(80,160,255,.08);border:1px solid rgba(80,160,255,.25);"
+        "border-radius:6px;padding:1px 8px;font-size:0.8rem;white-space:nowrap;}"
+        ".kpi i{color:#8aa4c8;font-style:normal;margin-right:6px;}</style>"
+        f"<div class='kpi-strip'>{chips}</div>",
+        unsafe_allow_html=True)
 
     tab1, tab2, tab3, tab7, tab4, tab5, tab6 = st.tabs([
         T("净值曲线", "Equity"),
