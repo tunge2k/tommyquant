@@ -58,7 +58,13 @@ TP_PCT = float(os.environ.get("ZT_ML_TP", "0"))            # >0 放开止盈: �
 COOLDOWN = int(os.environ.get("ZT_ML_COOLDOWN", "0"))      # 卖出后冷静期(交易日), 0=关闭
 ENTRY_RANK = int(os.environ.get("ZT_ML_ENTRY_RANK", "0"))  # 换入最高排名, 0=等于 TOP_N
 # ---- P12 移动止损（trail 模式, 2026-12-08: 兑现 max_ret 标签学到的信息, 去掉 +10% 封顶）----
-EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")          # fixed=原三重障碍 | trail=移动止损
+EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")          # fixed=原三重障碍 | trail=移动止损 |
+                                                           # ladder=移动止盈(阶梯回撤, 2026-12-10)
+# ---- 移动止盈 ladder（2026-12-10 用户口径: 达到目标后按回落卖出, 回落幅度与涨幅挂钩,
+#      涨5%回落1% / 涨10%回落3% / 涨20%回落7% → 拟合为 回落 = 峰值涨幅×0.4 − 1%）----
+LADDER_ARM = float(os.environ.get("ZT_ML_LADDER_ARM", "0.05"))     # 峰值涨幅≥5% 才启用移动止盈
+LADDER_SLOPE = float(os.environ.get("ZT_ML_LADDER_SLOPE", "0.4"))  # 回落比例斜率
+LADDER_BASE = float(os.environ.get("ZT_ML_LADDER_BASE", "0.01"))   # 回落比例基数
 TRAIL_TRIG = float(os.environ.get("ZT_ML_TRAIL_TRIG", "0.10"))  # 移动止损启动阈值(相对入场价涨幅)
 TRAIL_PCT = float(os.environ.get("ZT_ML_TRAIL", "0.05"))   # 移动止损回撤幅度(相对前高)
 INIT_STOP = float(os.environ.get("ZT_ML_INIT_STOP", "0.06"))    # 启动前的保护止损
@@ -1103,6 +1109,9 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     trail_trig = float(pr.get("trail_trig", TRAIL_TRIG))
     trail_pct = float(pr.get("trail_pct", TRAIL_PCT))
     init_stop = float(pr.get("init_stop", INIT_STOP))
+    ladder_arm = float(pr.get("ladder_arm", LADDER_ARM))
+    ladder_slope = float(pr.get("ladder_slope", LADDER_SLOPE))
+    ladder_base = float(pr.get("ladder_base", LADDER_BASE))
     max_hold = int(pr.get("max_hold", MAX_HOLD)) or WINDOW
     tp_pct = float(pr.get("tp_pct", TP_PCT))
     target_pos = float(pr.get("target_pos", TARGET_POS))
@@ -1118,7 +1127,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     # trail 模式需要入场后的日内价格路径（数据集无 high/low 且剔除了涨停行）→ 查库取原始日线
     # （模块级缓存: 同一日期区间多个配置共用, 只查一次 DB）
     # issue #7: close/next_open 结算与封板判定同样需要原始日线（涨停日被数据集剔除）
-    need_bars = (exit_mode == "trail" or fill_mode != "barrier" or limit_filter)
+    need_bars = (exit_mode in ("trail", "ladder") or fill_mode != "barrier" or limit_filter)
     bars = ctx.get("bars") or (
         _load_bars(ctx["oos_dmin"], ctx["oos_dmax"]) if need_bars else None)
 
@@ -1250,12 +1259,14 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     fee=float(cash_out) - float(shares * ep),   # 补数: 重放==实际扣款
                     cash_after=float(cash),
                     reason="entry", score=round(float(sc), 6)))
-        if exit_mode == "trail":
-            # 2) 移动止损（盘中触发, 排在排名轮换之前——盘中在先）。完全忽略数据集的
+        if exit_mode in ("trail", "ladder"):
+            # 2) 移动止损/移动止盈（盘中触发, 排在排名轮换之前——盘中在先）。完全忽略数据集的
             #    exit_date/exit_price（那是固定三重障碍的产物）。
             #    用「截至 d-1 的状态」判当日止损位: 启动阈值在收盘后的 peak 上判定,
             #    所以启动当天移动止损并不生效、次一交易日起才生效——刻意避免同一根
             #    K 线既创新高又击穿止损的顺序歧义。
+            #    ladder: 峰值涨幅≥arm 后按 回落=峰值涨幅×slope−base 挂移动止盈线,
+            #    未启动前按 -DN 硬止损; 到期按 max_hold 收盘平仓。
             for sym in list(pos):
                 p = pos[sym]
                 arr = bars.get(sym)
@@ -1266,16 +1277,24 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 if j >= len(bd) or bd[j] != d:
                     continue          # 停牌(当日无行情): 跳过, 不更新 peak, 不触发止损
                 E = p["entry_px"]
-                stop = (p["peak"] * (1 - trail_pct) if p["activated"]
-                        else E * (1 - init_stop))
+                if exit_mode == "ladder":
+                    gp = p["peak"] / E - 1.0
+                    armed = gp >= ladder_arm
+                    stop = (p["peak"] * (1.0 - max(0.0, ladder_slope * gp - ladder_base))
+                            if armed else E * (1.0 - DN_PCT))
+                else:
+                    armed = False
+                    stop = (p["peak"] * (1 - trail_pct) if p["activated"]
+                            else E * (1 - init_stop))
                 hd = di - date_idx[p["entry_date"]]
                 low_d, open_d = float(bl[j]), float(bo[j])
                 if np.isfinite(low_d) and low_d <= stop:
                     # 跳空低开按开盘价成交(更保守); open 缺失(停牌)则用 stop。
                     # 与 build 的止损口径一致(zt_ml_tb.py 标签段)。
                     fill = min(open_d, stop) if np.isfinite(open_d) else stop
-                    _close(sym, p, d, fill, max(1, hd),
-                                   "移动止损" if p["activated"] else "初始止损")
+                    reason = (("移动止盈" if armed else "止损") if exit_mode == "ladder"
+                              else ("移动止损" if p["activated"] else "初始止损"))
+                    _close(sym, p, d, fill, max(1, hd), reason)
                     pos.pop(sym)
                     continue
                 # 3) 当日结束后更新状态（顺序不能颠倒: 当日决策用的是昨日状态）
@@ -1367,7 +1386,7 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         lastd = equity_dates[-1]
         for sym in list(pos):
             p = pos.pop(sym)
-            if exit_mode == "trail":    # 无预计算离场价可用, 按末日收盘平仓
+            if exit_mode in ("trail", "ladder"):    # 无预计算离场价可用, 按末日收盘平仓
                 arr = bars.get(sym)
                 xpx = np.nan
                 if arr is not None:
@@ -1419,6 +1438,9 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         entry_rank=int(entry_rank or top_n), tp_pct=round(float(tp_pct), 4),
         exit_mode=exit_mode, trail_trig=round(float(trail_trig), 4),
         trail_pct=round(float(trail_pct), 4), init_stop=round(float(init_stop), 4),
+        ladder_arm=round(float(ladder_arm), 4),
+        ladder_slope=round(float(ladder_slope), 4),
+        ladder_base=round(float(ladder_base), 4),
         max_hold=int(max_hold),
         exit_breakdown=_exit_breakdown(tr),
         hold_histogram=({int(k): int(v) for k, v in

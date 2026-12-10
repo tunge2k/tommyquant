@@ -691,23 +691,26 @@ class TestSimFlowsAndFill(unittest.TestCase):
         return {"sz000001": (np.array(self.DATES), opens, highs, lows, closes)}
 
     def _run(self, df, oos, bars, cost=0.002, fill_mode="barrier",
-             limit_filter=False):
+             limit_filter=False, exit_mode="fixed"):
         tb = self.tb
         old = (tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW,
                tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK, tb.UP_PCT,
-               tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars)
+               tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars,
+               tb.EXIT_MODE)
         tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER = False, 3, 0
         tb.TOP_N, tb.WINDOW, tb.GATE = 1, 5, 0.0
         tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, 0, 0
         tb.UP_PCT, tb.DN_PCT = 0.10, 0.06
         tb.FILL_MODE, tb.LIMIT_FILTER = fill_mode, limit_filter
+        tb.EXIT_MODE = exit_mode
         tb._load_bars = lambda a, b: bars
         try:
             return tb._sim_once(gate=False, cost=cost, data=df, oos=oos)
         finally:
             (tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW,
              tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK, tb.UP_PCT,
-             tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars) = old
+             tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars,
+             tb.EXIT_MODE) = old
 
     def _main_flows(self, out, side):
         return [f for f in out["flows"] if f["side"] == side]
@@ -767,6 +770,32 @@ class TestSimFlowsAndFill(unittest.TestCase):
         self.assertAlmostEqual(sell["price"], opens[7], places=3)  # 顺延日开盘
         self.assertEqual(out["fill_stats"]["seal_blocked"], 1)
         self.assertEqual(out["fill_stats"]["seal_defer_days"], 1)
+
+    def test_ladder_trailing_take_profit(self):
+        """ladder 移动止盈: 涨5%启用, 回落=峰值涨幅×0.4−1%; 触发按当日开盘成交"""
+        closes = [10.0, 10.0, 10.5, 11.0, 11.6, 11.0, 10.9, 10.8, 10.7]
+        df, oos = self._mk(6, 11.0, closes)
+        bars = self._bars(closes, closes)
+        out = self._run(df, oos, bars, exit_mode="ladder")[0]
+        sells = self._main_flows(out, "sell")
+        self.assertEqual(len(sells), 1)
+        s = sells[0]
+        self.assertEqual(s["reason"], "移动止盈")
+        # day4 收盘后 peak=11.6*1.01=11.716, gp=17.2% → 线=11.716*(1-0.0586)=11.03
+        # day5 low=10.89 ≤ 线 → 触发; open=11.0 < 线 → 按开盘成交
+        self.assertAlmostEqual(s["price"], 11.0, places=2)
+        self.assertGreater(s["ret"], 0.05)   # 锁定了一半以上涨幅
+
+    def test_ladder_hard_stop_before_arm(self):
+        """ladder 未启动(峰值涨幅<5%)时按 -DN 硬止损"""
+        closes = [10.0, 10.0, 9.8, 9.6, 9.3, 9.2, 9.1, 9.0, 8.9]
+        df, oos = self._mk(6, 9.0, closes)
+        bars = self._bars(closes, closes)
+        out = self._run(df, oos, bars, exit_mode="ladder")[0]
+        sells = self._main_flows(out, "sell")
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["reason"], "止损")
+        self.assertLess(sells[0]["ret"], -0.05)
 
 
 if __name__ == "__main__":
