@@ -92,6 +92,19 @@ for f in FILES:
         scp.put(p, f"{REMOTE_DIR}/{remote_rel}")
         print(f"  ✅ {f}")
 
+# engine/ 子包 (backtest_engine.py 拆分产物): 递归上传, 缺目录会导致容器启动报 ModuleNotFoundError
+engine_src = os.path.join(LOCAL_DIR, "engine")
+if os.path.isdir(engine_src):
+    for root, dirs, files in os.walk(engine_src):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel = os.path.relpath(root, engine_src).replace("\\", "/")
+        remote = f"{REMOTE_DIR}/engine" + ("" if rel == "." else "/" + rel)
+        run(f"mkdir -p {remote}")
+        for f in files:
+            if f.endswith(".py"):
+                scp.put(os.path.join(root, f), f"{remote}/{f}")
+    print("  ✅ engine/ (回测引擎子包)")
+
 if not only:
     # streamlit 主题配置 (需建目录)
     cfg = os.path.join(LOCAL_DIR, ".streamlit", "config.toml")

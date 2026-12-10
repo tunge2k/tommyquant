@@ -23,6 +23,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY streamlit_app.py .
 COPY backtest_engine.py .
+COPY engine ./engine
 COPY etf_rebalance.py .
 COPY etf_grid.py .
 COPY paper_trading.py .
