@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import price_limits
 
 from .ma30 import fundamental_asof
+from .constants import IMPACT_COST_EXPONENT
 
 """事件类 + CostModel + Position + Portfolio"""
 
@@ -167,7 +168,7 @@ class CostModel:
         if day_amount > 0 and not price_limits.is_etf(code):
             ratio = amount / day_amount
             if ratio > self.IMPACT_THRESHOLD:
-                impact_cost = amount * (ratio ** 1.5)
+                impact_cost = amount * (ratio ** IMPACT_COST_EXPONENT)
                 impact_cost = min(impact_cost, amount * self.MAX_IMPACT_RATE)
 
         return (fill_price, commission, stamp_tax, transfer_fee,

@@ -23,9 +23,11 @@ import grpc
 
 import gm_proto
 
+from engine.constants import GM_DEFAULT_HOSTS
+
 # ==================== 配置（全部外置, 便于换环境/降级） ====================
 
-DEFAULT_HOSTS = ["47.106.123.34:7521", "112.74.194.96:7071"]
+DEFAULT_HOSTS = GM_DEFAULT_HOSTS   # 模块级别名: tests 引用 gs.DEFAULT_HOSTS
 _MAX_MSG = 64 * 1024 * 1024          # GetSymbols 响应 4.2MB, 超过默认 4MB 上限
 _RETRY_STATUS = {
     grpc.StatusCode.DEADLINE_EXCEEDED,

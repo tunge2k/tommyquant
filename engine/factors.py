@@ -7,6 +7,10 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import price_limits
 
+from .constants import (FUND_SPLIT_UP_RATIO, FUND_SPLIT_DOWN_RATIO,
+                        CAP_YI_DIVISOR, LIMIT_UP_THRESHOLD_FALLBACK,
+                        VOL_EXPAND_RATIO)
+
 """因子计算与复权 (ETF 折算/分红后复权 + 技术面因子)"""
 
 
@@ -23,7 +27,7 @@ def _adjust_fund_splits(df: pd.DataFrame) -> pd.DataFrame:
     close = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
     ratio = close[1:] / close[:-1]
     bad = ~np.isfinite(ratio) | (ratio <= 0)
-    flag = (~bad) & ((ratio > 1.25) | (ratio < 0.80))
+    flag = (~bad) & ((ratio > FUND_SPLIT_UP_RATIO) | (ratio < FUND_SPLIT_DOWN_RATIO))
     if not flag.any():
         return df
     fac = np.ones(len(close), dtype=float)
@@ -112,7 +116,7 @@ def add_factors(df: pd.DataFrame, code: str = None, div_events=None) -> pd.DataF
     df["ret_120"] = df["close"].pct_change(120) * 100
     df["ret_250"] = df["close"].pct_change(250) * 100
     df["turnover_pct"] = df["turnover"] * 100
-    df["cap_yi"] = df["close"] * df["outstanding_share"] / 1e8
+    df["cap_yi"] = df["close"] * df["outstanding_share"] / CAP_YI_DIVISOR
     df["above_ma20"] = (df["close"] > df["ma20"]).astype(int)
     df["above_ma60"] = (df["close"] > df["ma60"]).astype(int)
     # MA60 20 日斜率 (中长期趋势强度): >0 表示 MA60 持续上行
@@ -122,10 +126,10 @@ def add_factors(df: pd.DataFrame, code: str = None, div_events=None) -> pd.DataF
     # (原双层 rolling 需 500 天, 导致次新 ETF 的回撤过滤长期空转)
     _roll_max = df["close"].rolling(250).max()
     df["max_dd_250"] = (df["close"] - _roll_max) / _roll_max
-    lu_threshold = price_limits.board_limit_pct(code) * 100 - 0.5 if code else 9.5
+    lu_threshold = price_limits.board_limit_pct(code) * 100 - 0.5 if code else LIMIT_UP_THRESHOLD_FALLBACK
     df["limit_up"] = (df["pct"] >= lu_threshold).astype(int)
     df["vol_ma5"] = df["volume"].rolling(5).mean()
-    df["vol_expand"] = (df["volume"] > df["vol_ma5"] * 1.5).astype(int)
+    df["vol_expand"] = (df["volume"] > df["vol_ma5"] * VOL_EXPAND_RATIO).astype(int)
     # 成交额均值: ETF 策略的流动性门槛 (ETF 无市值/换手数据, 用日均成交额代替)
     if "amount" in df.columns:
         df["amount"] = pd.to_numeric(df["amount"], errors="coerce")

@@ -12,8 +12,12 @@ from .strategies import select_smallcap_rotation, select_momentum
 from .barindex import CrossSection
 from .factors import _etf_name_map, is_overseas_etf
 from .ma30 import (ma30_slope_up, ma30_rising_weeks, ma30_price_above,
-                   _filter_bad_fundamentals, dividend_years_asof)
+                   build_ma30_cache, _filter_bad_fundamentals,
+                   dividend_years_asof)
 from .strategy_base import _entry_confirm_ok
+from .constants import (DAYS_PER_YEAR, TRADING_DAYS_PER_YEAR,
+                        CALENDAR_TO_TRADING_DAYS, WEEKLY_RESAMPLE_FREQ,
+                        AMOUNT_YI_DIVISOR)
 
 """股票池 / ETF 池过滤 + 高级选股 (select_market_cap / select_etf)"""
 
@@ -124,6 +128,11 @@ def _filter_market_cap_universe(snap, feat: dict = None, date=None,
     meta = static_meta(feat)
     date_ts = pd.Timestamp(date) if date is not None else None
 
+    # 无外部 ma30_cache 时按 feat 现场构建一次周K MA30 缓存 (统一走 ma30 模块,
+    # 回退路径不再逐标的手工 resample; 数据不足的标的不入 cache → helpers 返回 None → 放行)
+    if ma30_cache is None and ma30_up_only and feat:
+        ma30_cache = build_ma30_cache(feat, ma30_lookback)
+
     candidates = []
     for code, row in snap.items():
         pure, first_date = meta.get(code, (None, None))
@@ -138,10 +147,10 @@ def _filter_market_cap_universe(snap, feat: dict = None, date=None,
         if np.isnan(mc) or mc <= 0 or mc < cap_min or mc > cap_max:
             continue
         if first_date is not None and date_ts is not None:
-            if (date_ts - first_date).days / 365.25 < min_listed_years:
+            if (date_ts - first_date).days / DAYS_PER_YEAR < min_listed_years:
                 continue
         elif feat and code in feat:
-            if len(feat[code]) < int(min_listed_years * 250):
+            if len(feat[code]) < int(min_listed_years * TRADING_DAYS_PER_YEAR):
                 continue
         if any_fund_filter:
             f = (f_map or {}).get(code) or row.get("_f")
@@ -155,33 +164,13 @@ def _filter_market_cap_universe(snap, feat: dict = None, date=None,
             y = sel_year or datetime.now().year
             if not any((y - k) in range(0, int(dividend_years) + 1) for k in ys):
                 continue
-        if ma30_up_only and ma30_cache is not None and date is not None:
+        if ma30_up_only and feat and code in feat:
+            # ma30_cache 为 None 时已在循环前按 feat 现场构建; 数据不足 helpers 返回 None → 放行
             if _be().ma30_slope_up(ma30_cache, code, date) is False:
                 continue
             if ma30_entry_weeks and _be().ma30_rising_weeks(
                     ma30_cache, code, date, ma30_entry_weeks) is False:
                 continue
-        elif ma30_up_only and feat and code in feat:
-            df = feat[code]
-            close_col = "close" if "close" in df.columns else "adj_close"
-            sub = df[["date", close_col]].dropna().copy()
-            sub["date"] = pd.to_datetime(sub["date"])
-            if date is not None:
-                sub = sub[sub["date"] <= pd.Timestamp(date)]
-            if len(sub) >= 5:
-                wk = sub.sort_values("date").set_index("date")[close_col] \
-                         .resample("W-FRI").last().dropna().values
-                if len(wk) >= 30 + ma30_lookback:
-                    ma30_now = wk[-30:].mean()
-                    ma30_past = wk[-30 - ma30_lookback:-ma30_lookback].mean()
-                    if ma30_now <= ma30_past:
-                        continue
-                if ma30_entry_weeks and len(wk) >= 30 + ma30_entry_weeks:
-                    # 连续 N 周周K MA30 逐周上升 (建仓趋势确认)
-                    seq = [wk[len(wk) - 30 - k:len(wk) - k].mean()
-                           for k in range(0, ma30_entry_weeks + 1)]
-                    if any(seq[k] <= seq[k + 1] for k in range(ma30_entry_weeks)):
-                        continue
         candidates.append((code, mc))
     candidates.sort(key=lambda x: x[1])
     return [c[0] for c in candidates]
@@ -224,7 +213,7 @@ def _filter_crosssection_vec(cs: "CrossSection", feat, date,
         if first_dates is not None and date_ts is not None:
             dt = np.datetime64(date_ts.to_datetime64())
             age_days = (dt - first_dates).astype("timedelta64[D]").astype(float)
-            mask &= ~((age_days < min_listed_years * 365.25) & np.isfinite(age_days))
+            mask &= ~((age_days < min_listed_years * DAYS_PER_YEAR) & np.isfinite(age_days))
 
     # --- MA30 上升 (预构建日频矩阵, 取一行掩码) ---
     if ma30_up_only and ma30_cache is not None and date is not None and mask.any():
@@ -305,7 +294,7 @@ def _filter_etf_universe(snap, feat: dict = None, date=None,
                 mask &= ovs
 
         amt = snap.col("amount_ma20")
-        mask &= np.isfinite(amt) & (amt >= float(min_amount) * 1e8)
+        mask &= np.isfinite(amt) & (amt >= float(min_amount) * AMOUNT_YI_DIVISOR)
 
         weighted = np.zeros(len(codes), dtype=float)
         weight_sum = np.zeros(len(codes), dtype=float)
@@ -334,7 +323,7 @@ def _filter_etf_universe(snap, feat: dict = None, date=None,
             dt = np.datetime64(date_ts.to_datetime64())
             age_days = (dt - first_dates).astype("timedelta64[D]").astype(float)
             # 交易日数量约等于日历天数 × 250/365
-            approx_bars = age_days * 250.0 / 365.0
+            approx_bars = age_days * CALENDAR_TO_TRADING_DAYS
             mask &= ~((approx_bars < int(min_history)) & np.isfinite(approx_bars))
 
         if ma30_up_only and ma30_cache is not None and date is not None and mask.any():
@@ -401,7 +390,7 @@ def _filter_etf_universe(snap, feat: dict = None, date=None,
         if overseas_only and names and not is_overseas_etf(names.get(code, "")):
             continue
         amt = row.get("amount_ma20", np.nan)
-        if not np.isfinite(amt) or amt < float(min_amount) * 1e8:
+        if not np.isfinite(amt) or amt < float(min_amount) * AMOUNT_YI_DIVISOR:
             continue
         weighted = 0.0
         weight_sum = 0.0

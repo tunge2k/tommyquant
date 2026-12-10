@@ -26,8 +26,11 @@ PYTHON = sys.executable or "python3"
 
 MIN_INTERVAL = 3.0          # 技能建议调用间隔 ≥3 秒
 DAILY_LIMIT = 500           # 网关每日配额
-SAFE_LIMIT = 450            # 本地硬闸，保留余量
 RATE_LIMIT_WAIT = 6.0       # 429 后等待秒数
+
+from engine.constants import HTBR_SAFE_LIMIT
+
+SAFE_LIMIT = HTBR_SAFE_LIMIT  # 模块级别名: tests 引用 hs.SAFE_LIMIT
 
 
 class HtbrError(Exception):

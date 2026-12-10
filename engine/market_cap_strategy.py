@@ -16,6 +16,9 @@ from .ma30 import (ma30_slope_up, ma30_close_below, ma30_rising_weeks,
                    fundamental_asof, build_ma30_cache,
                    dividend_years_asof)
 from .strategies import _est_pe_pb
+from .constants import (MARKET_CAP_MIN_DEFAULT, MARKET_CAP_MAX_DEFAULT,
+                        CAP_CHANGE_THRESHOLD, REBALANCE_THRESHOLD,
+                        AMOUNT_YI_DIVISOR, WEEKLY_RESAMPLE_FREQ)
 
 """MarketCapStrategy 完整实现 + 参数映射"""
 
@@ -69,9 +72,10 @@ class MarketCapStrategy(BaseStrategy):
 
     name = "市值策略"
 
-    def __init__(self, top_n=3, cap_min=15.0, cap_max=200.0,
-                 weight_fraction=0.75, cap_change_threshold=0.04,
-                 rebalance_threshold=0.05, min_listed_years=3.0,
+    def __init__(self, top_n=3, cap_min=MARKET_CAP_MIN_DEFAULT,
+                 cap_max=MARKET_CAP_MAX_DEFAULT,
+                 weight_fraction=0.75, cap_change_threshold=CAP_CHANGE_THRESHOLD,
+                 rebalance_threshold=REBALANCE_THRESHOLD, min_listed_years=3.0,
                  exclude_st=True, exclude_ocf_diverge=True,
                  exclude_nonop_profit=True, exclude_no_dividend=True,
                  dividend_years=3, ma30_lookback=5, universe=None,
@@ -242,7 +246,7 @@ class MarketCapStrategy(BaseStrategy):
         v = df["amount_ma20"].iloc[i]
         if v is None or not np.isfinite(v):
             return False
-        return float(v) >= self.ml_min_amount * 1e8
+        return float(v) >= self.ml_min_amount * AMOUNT_YI_DIVISOR
 
     def _ml_rank_candidates(self, codes: list, date) -> list:
         """按次日涨停概率降序重排候选 (ml_rank 关闭/非股票池时原样返回)
@@ -446,7 +450,7 @@ class MarketCapStrategy(BaseStrategy):
             return None
         sub = sub.sort_values("date").set_index("date")
         # resample 到周五为界的周线, 取该周最后一个交易日的收盘价
-        wk = sub[close_col].resample("W-FRI").last().dropna()
+        wk = sub[close_col].resample(WEEKLY_RESAMPLE_FREQ).last().dropna()
         return wk.values if len(wk) >= 30 else None
 
     def _ma30_is_decreasing(self, code, date) -> bool:
@@ -883,8 +887,8 @@ def market_cap_from_params(params: dict) -> MarketCapStrategy:
         etf_mom_days=params.get("etf_mom_days", 60),
         etf_min_amount=params.get("etf_min_amount", 0.01),
         etf_min_history=params.get("etf_min_history", 120),
-        cap_min=params.get("cap_min", 15.0),
-        cap_max=params.get("cap_max", 200.0),
+        cap_min=params.get("cap_min", MARKET_CAP_MIN_DEFAULT),
+        cap_max=params.get("cap_max", MARKET_CAP_MAX_DEFAULT),
         weight_fraction=params["weight_fraction"],
         cap_change_threshold=params["cap_change_threshold"],
         rebalance_threshold=params["rebalance_threshold"],
