@@ -277,10 +277,14 @@ def render(lang: str = "zh"):
         eq = _load(eq_name)
         if eq is not None and {"date", "equity"}.issubset(eq.columns):
             import plotly.graph_objects as go
+            # 净值是指数级增长(万倍), 线性轴下早年贴底看似"没变化" → 提供对数刻度切换
+            logsc = st.checkbox(T("对数刻度（看长期复利形态）", "Log scale"), value=False,
+                                key="eq_log_scale")
             fig = go.Figure(go.Scatter(x=eq["date"], y=eq["equity"],
                                        mode="lines", name=T("策略", "Strategy")))
             fig.update_layout(height=340, margin=dict(l=10, r=10, t=20, b=10),
-                              yaxis_title=T("净值", "Equity"), xaxis_title="")
+                              yaxis_title=T("净值", "Equity"), xaxis_title="",
+                              yaxis_type="log" if logsc else "linear")
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.info(T("尚未生成净值曲线（先运行 sim）。", "Equity not generated yet."))
