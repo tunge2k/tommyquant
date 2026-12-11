@@ -34,6 +34,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# 会话默认值初始化 (必须在主脚本每次运行执行: Streamlit 每进程只 import 一次模块,
+# 放模块级则新会话 session_state 为空 → 读 initial_capital 等键直接 KeyError 白屏)
+_init_session_defaults()
+
 # 界面语言提前初始化: 优先 URL ?lang=en/zh, 使全局 CSS 涨跌色在首次渲染即正确
 try:
     _ql = st.query_params.get("lang")
@@ -42,6 +46,9 @@ try:
 except Exception:
     pass
 st.session_state.setdefault("lang", "zh")
+
+# 读库回填回测参数 (每个会话一次; 同样不能在模块级做)
+_load_bt_settings_once()
 
 inject_css()
 

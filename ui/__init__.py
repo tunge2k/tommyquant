@@ -9,7 +9,7 @@ from ui.data import *   # noqa
 from ui.charts import *   # noqa
 from ui.widgets import *   # noqa
 from ui.constants import _parse_series, _parse_codes   # noqa
-from ui.constants import _bt_settings_snapshot, _load_bt_settings, _persist_bt_settings, _restore_bt_settings, _settings_from_params, _restore_cost_settings, _APPLY_KEYS   # noqa
+from ui.constants import _bt_settings_snapshot, _load_bt_settings, _persist_bt_settings, _restore_bt_settings, _settings_from_params, _restore_cost_settings, _APPLY_KEYS, _init_session_defaults, _load_bt_settings_once   # noqa
 from ui.data import _cost_str, _bt_params, _bt_sig, _run_backtest_params, _bt_result_from_rec, load_or_run_backtest, _goto, run_backtest_auto, fastbt   # noqa
 from ui.charts import _em_secid, _fmt_px, _pc, _benchmark_align, _bench_extra, _metric_panel, _chart_equity, _chart_drawdown, _chart_daily   # noqa
 from ui.widgets import _render_etf_rebalance_validation, _render_etf_grid_validation, _render_top_nav, _MARKET_CARDS_HTML, _POSITIONS_HTML, _PICKS_HTML, _LIVE_HOLDINGS_HTML, _auto_height, _class_strategy_from_state, _make_segment_runner, _scan_values, _render_robust_panel, ROBUST_SCAN_PARAMS   # noqa
@@ -54,7 +54,7 @@ __all__ = [
     "DEFAULTS", "BT_PARAM_DEFAULTS",
     "_bt_settings_snapshot", "_load_bt_settings", "_persist_bt_settings",
     "_restore_bt_settings", "_settings_from_params", "_restore_cost_settings",
-    "_APPLY_KEYS",
+    "_APPLY_KEYS", "_init_session_defaults", "_load_bt_settings_once",
     # data
     "DATA_FINGERPRINT", "get_feat_data", "require_data", "request_strategy_data",
     "get_cost_params", "get_limit_rules", "_cost_str", "_bt_params", "_bt_sig",

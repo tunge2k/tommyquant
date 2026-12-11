@@ -97,9 +97,18 @@ DEFAULTS = {
     "backtest_end": DEFAULT_END,
     "lang": "zh",                   # zh / en
 }
-for k, v in DEFAULTS.items():
-    if k not in st.session_state:
-        st.session_state[k] = v
+
+
+def _init_session_defaults():
+    """会话默认值初始化 —— 必须由主脚本每次运行调用。
+
+    不能放模块级: Streamlit 每进程只 import 模块一次, 模块级代码只在首跑执行;
+    新会话的 session_state 是空的 → 读 initial_capital 等键直接 KeyError 白屏。
+    (拆分前这段在 streamlit_app.py 主脚本里, 每次 rerun 都跑, 因此无此问题)
+    """
+    for k, v in DEFAULTS.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
 # 回测策略参数默认值 (全局初始化: 首页「策略绩效概览」与回测页共用同一套参数)
 BT_PARAM_DEFAULTS = {
@@ -350,9 +359,11 @@ def _restore_cost_settings(cost: dict) -> list[dict]:
 
 
 # 只在会话首次运行读库回填; 后续 rerun 若再回填会用旧值覆盖刚改的新值
-if not st.session_state.get("_bt_settings_loaded"):
-    _load_bt_settings()
-    st.session_state["_bt_settings_loaded"] = True
+# (同上: 由主脚本每次运行调用, 不能放模块级)
+def _load_bt_settings_once():
+    if not st.session_state.get("_bt_settings_loaded"):
+        _load_bt_settings()
+        st.session_state["_bt_settings_loaded"] = True
 
 # 设置弹窗点「确定」时, 各策略从草稿键回写到生效键的列表
 _APPLY_KEYS = {
