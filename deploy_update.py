@@ -21,9 +21,12 @@ REMOTE_DIR = "/volume1/docker/limit-up-hunter"
 LOCAL_DIR = os.path.dirname(os.path.abspath(__file__))
 
 FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
-         "etf_grid.py", "paper_trading.py", "fast_backtest.py",
+         "etf_grid.py", "etf_adjust.py", "paper_trading.py", "fast_backtest.py",
          "price_limits.py", "robust_backtest.py",
          "data_store.py", "data_manager.py", "danjuan_source.py",
+         # data_store 四拆产物 (2026-12-11): 必须随 data_store.py 同批上传,
+         # 缺任一即容器内 import data_store 失败 (ModuleNotFoundError)
+         "db.py", "etf_store.py", "downloaders.py", "feat_cache.py",
          "perf_report.py", "news_fetcher.py", "update_worker.py", "doh_patch.py",
          "htbr_source.py", "exchange_source.py", "ths_source.py",
          "macro_source.py", "rt_feed.py",
