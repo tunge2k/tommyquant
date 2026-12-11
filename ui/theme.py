@@ -1,5 +1,6 @@
 """主题: 涨跌色 / 货币格式化 / 全局 CSS (拆分自 streamlit_app.py)"""
 import streamlit as st
+from ui.i18n import lang   # 拆分后本模块独立可导入, 必须显式引入
 
 def fmt_money(v: float) -> str:
     """金额展示: 中文用「万」, 英文用千分位"""

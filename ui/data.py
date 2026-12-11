@@ -1,8 +1,10 @@
 """数据加载与回测执行入口 (拆分自 streamlit_app.py)"""
+import json
 import streamlit as st
 import pandas as pd
 import data_store
 from backtest_engine import run_backtest
+from ui.i18n import lang   # 拆分后本模块独立可导入, 必须显式引入
 
 try:
     import fast_backtest as fastbt

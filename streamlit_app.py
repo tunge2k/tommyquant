@@ -1,6 +1,9 @@
 """托米量化 —— A股多策略量化平台 Streamlit 应用 (入口薄壳)
 
-页面实现在 pages/, 共享层在 ui/ (拆分自原 7111 行单文件, 业务逻辑零变更)。
+页面实现在 views/, 共享层在 ui/ (拆分自原 7111 行单文件, 业务逻辑零变更)。
+目录名不用 pages: Streamlit 会把同级 pages/ 当原生 multipage 目录自动发现,
+而本页用 session_state["page"] + radio 导航, 两个机制并存会让 /data 等 URL
+落到只定义 render() 未调用的模块上 → 白屏。
 启动: streamlit run streamlit_app.py
 """
 import streamlit as st
@@ -8,7 +11,7 @@ import pandas as pd
 import data_store
 from ui import *   # noqa
 from ui.theme import inject_css
-from pages import home, news, backtest, picks, portfolio, ml, lab, settings, data, help
+from views import home, news, backtest, picks, portfolio, ml, lab, settings, data, help
 
 # DoH 兜底: NAS 路由器可能劫持 UDP 53, 系统 DNS 失败时走阿里 DoH
 import os

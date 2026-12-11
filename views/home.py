@@ -332,7 +332,10 @@ def render():
             st.caption(f"📌 最近回测：{_ts} · {_hint}")
 
         st.subheader(t("perf_compare"))
-        col_perf = st.columns(len(results))
+        if results:
+            col_perf = st.columns(len(results))
+        else:
+            col_perf = []          # 无已保存回测结果时不能 st.columns(0), 否则整页崩溃
         for i, (name, r) in enumerate(results.items()):
             p = r["performance"]
             with col_perf[i]:

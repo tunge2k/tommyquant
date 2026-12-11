@@ -60,9 +60,10 @@ FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
          "docs/ths-api-integration.md",
          "docs/README.md"]
 
-# 拆分出的前端包: ui/ (共享层) 与 pages/ (页面实现) —— 自动收录, 防漏
+# 拆分出的前端包: ui/ (共享层) 与 views/ (页面实现) —— 自动收录, 防漏
+# 注意: 页面目录不能叫 pages/, 否则被 Streamlit 当原生 multipage 目录自动发现 → 白屏
 import glob as _glob
-FILES += sorted(_glob.glob("ui/*.py")) + sorted(_glob.glob("pages/*.py"))
+FILES += sorted(_glob.glob("ui/*.py")) + sorted(_glob.glob("views/*.py"))
 
 ssh = paramiko.SSHClient()
 ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())

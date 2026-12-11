@@ -23,16 +23,22 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY streamlit_app.py .
 COPY ui ./ui
-COPY pages ./pages
+COPY views ./views
 COPY backtest_engine.py .
 COPY engine ./engine
 COPY etf_rebalance.py .
+COPY etf_adjust.py .
 COPY etf_grid.py .
 COPY paper_trading.py .
 COPY fast_backtest.py .
 COPY price_limits.py .
 COPY robust_backtest.py .
 COPY data_store.py .
+# data_store 拆分产物(2026-12-11): 缺任一个都会 ModuleNotFoundError
+COPY db.py .
+COPY etf_store.py .
+COPY downloaders.py .
+COPY feat_cache.py .
 COPY bt_best_state.py .
 COPY data_manager.py .
 COPY danjuan_source.py .

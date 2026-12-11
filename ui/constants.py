@@ -1,4 +1,5 @@
 """共享常量: 策略表 / 参数默认值 / 设置存取 (拆分自 streamlit_app.py)"""
+import json
 import streamlit as st
 import pandas as pd
 import os

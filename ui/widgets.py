@@ -1,6 +1,7 @@
 """共享渲染器: 顶部导航 / ETF 校验 / HTML 模板 / 稳健性面板 (拆分自 streamlit_app.py)"""
 import streamlit as st
 import pandas as pd
+from ui.i18n import lang, page_label   # 拆分后本模块独立可导入, 必须显式引入
 
 def _render_etf_rebalance_validation(result: dict, params: dict):
     """「ETF调仓策略」内置校验: 回测年限 / 初始仓位 / 调仓规则 逐项判定 + meta 摘要"""
