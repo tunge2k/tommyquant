@@ -206,10 +206,14 @@ def _save(log: dict):
 
 
 def _run(args: list, env_extra: dict) -> int:
-    """子进程执行 zt_ml_tb.py, 输出追加到 ml_auto.log（容器页面可看）"""
+    """子进程执行 zt_ml_tb 包 (python -m research.zt_ml_tb), 输出追加到 ml_auto.log（容器页面可看）
+
+    注意: zt_ml_tb 已于 2026-12-11 从根目录单文件拆分为 research/zt_ml_tb 包,
+    入口改为包模块。cwd=HERE(/app) 保证 `research` 包可被解析。
+    """
     env = dict(os.environ)
     env.update({k: str(v) for k, v in env_extra.items()})
-    cmd = [sys.executable, "-X", "utf8", os.path.join(HERE, "zt_ml_tb.py")] + args
+    cmd = [sys.executable, "-X", "utf8", "-m", "research.zt_ml_tb"] + args
     with open(AUTO_STDOUT, "a", encoding="utf-8") as f:
         f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {' '.join(cmd)}\n")
         f.flush()
