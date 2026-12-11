@@ -1,7 +1,11 @@
 """共享渲染器: 顶部导航 / ETF 校验 / HTML 模板 / 稳健性面板 (拆分自 streamlit_app.py)"""
 import streamlit as st
 import pandas as pd
-from ui.i18n import lang, page_label   # 拆分后本模块独立可导入, 必须显式引入
+import numpy as np
+import robust_backtest as rb
+from backtest_engine import STRATEGIES, run_backtest, MarketCapStrategy
+from ui.i18n import lang, page_label, MAIN_PAGES, STRATEGY_SUBPAGES, MORE_SUBPAGES   # 拆分后本模块独立可导入, 必须显式引入
+from ui.data import get_cost_params, get_limit_rules, run_backtest_auto
 
 def _render_etf_rebalance_validation(result: dict, params: dict):
     """「ETF调仓策略」内置校验: 回测年限 / 初始仓位 / 调仓规则 逐项判定 + meta 摘要"""

@@ -174,16 +174,16 @@ def render():
     active_tasks = [t for t in tasks if t["status"] in ("pending", "running")]
     if active_tasks:
         with st.container(border=True):
-            for t in active_tasks[:3]:
-                label = dataset_cn.get(t["dataset"], t["dataset"])
+            for _task in active_tasks[:3]:
+                label = dataset_cn.get(_task["dataset"], _task["dataset"])
                 try:
-                    pct_val = float(str(t["progress"] or "0%").replace("%", "")) / 100
+                    pct_val = float(str(_task["progress"] or "0%").replace("%", "")) / 100
                 except ValueError:
                     pct_val = 0.0
-                detail = (t["message"] or "").strip()
-                if t["status"] == "running":
+                detail = (_task["message"] or "").strip()
+                if _task["status"] == "running":
                     st.progress(min(max(pct_val, 0.0), 1.0),
-                                text=f"🔄 {label} · {t['progress']} · {detail}")
+                                text=f"🔄 {label} · {_task['progress']} · {detail}")
                 else:
                     st.caption(f"⏳ {label} · 排队等待中 · {detail}")
     q1, q2 = st.columns([3, 1])

@@ -2,9 +2,12 @@
 import json
 import streamlit as st
 import pandas as pd
+from datetime import datetime
 import data_store
-from backtest_engine import run_backtest
-from ui.i18n import lang   # 拆分后本模块独立可导入, 必须显式引入
+from backtest_engine import (run_backtest, STRATEGIES, serialize_result,
+                             deserialize_result, MarketCapStrategy)
+from ui.i18n import lang, MAIN_PAGES, STRATEGY_SUBPAGES, MORE_SUBPAGES   # 拆分后本模块独立可导入, 必须显式引入
+from ui.constants import CLASS_STRATEGIES, _FN_PARAM_MAP
 
 try:
     import fast_backtest as fastbt

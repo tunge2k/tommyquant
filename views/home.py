@@ -337,18 +337,19 @@ def render():
         else:
             col_perf = []          # 无已保存回测结果时不能 st.columns(0), 否则整页崩溃
         for i, (name, r) in enumerate(results.items()):
-            p = r["performance"]
+            # calc_performance 在曲线点数 < 2 时返回空 dict, 取值必须走 .get 兜底
+            p = r.get("performance") or {}
             with col_perf[i]:
                 st.markdown(f"**{name}**")
                 m1, m2 = st.columns(2)
-                m1.metric(t("total_return"), f"{p['total_return']:+.1f}%")
-                m2.metric("CAGR", f"{p['cagr']:+.1f}%")
+                m1.metric(t("total_return"), f"{p.get('total_return', 0):+.1f}%")
+                m2.metric("CAGR", f"{p.get('cagr', 0):+.1f}%")
                 m3, m4 = st.columns(2)
-                m3.metric(t("max_drawdown"), f"{p['max_drawdown']:.1f}%")
-                m4.metric(t("sharpe"), f"{p['sharpe']:.2f}")
+                m3.metric(t("max_drawdown"), f"{p.get('max_drawdown', 0):.1f}%")
+                m4.metric(t("sharpe"), f"{p.get('sharpe', 0):.2f}")
                 m5, m6 = st.columns(2)
-                m5.metric(t("final_value"), fmt_money(p['final_value']))
-                m6.metric(t("hit_rate"), f"{p['hit_rate']:.1f}%")
+                m5.metric(t("final_value"), fmt_money(p.get('final_value', 0)))
+                m6.metric(t("hit_rate"), f"{p.get('hit_rate', 0):.1f}%")
 
         # 资金曲线
         st.subheader(t("equity_curve"))

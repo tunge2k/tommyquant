@@ -17,7 +17,8 @@ from .config import (OOS_PARQ, RESULT, ROLL_RESULT, CV_RESULT, EQUITY,
                      TRADES, MODEL, META, FEATURES, TAG, _SFX, TRAIN_RATIO,
                      FIRST_TEST_YEAR, START_DATE, PHASE, VAL_RATIO, COST,
                      COST_SENS, WINDOW, DATA_PARQ, DN_PCT, LABEL_MODE, MIN_AMOUNT,
-                     MONO, MONO_DOWN, OUT_DIR, RANK_BUFFER, TARGET_POS, TOP_N, UP_PCT)
+                     MONO, MONO_DOWN, OUT_DIR, RANK_BUFFER, TARGET_POS, TOP_N, UP_PCT,
+                     MIN_HOLD)
 from .build import _status, _lgb_train_valid, _purge_days, _train_cutoff
 
 FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",

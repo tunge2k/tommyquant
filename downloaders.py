@@ -14,7 +14,7 @@ import pandas as pd
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from db import get_conn, init_db
+from db import get_conn, init_db, CSV_DIR
 
 
 def _ds():

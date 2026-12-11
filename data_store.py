@@ -50,30 +50,6 @@ def __dir__():
     return sorted(set(globals()) | {n for m in _SHIM_MODULES for n in dir(m)})
 
 
-    """批量写入日线 (INSERT OR REPLACE)"""
-    if df is None or df.empty:
-        return 0
-    df = df.copy()
-    df["symbol"] = symbol
-    df["asset_type"] = asset_type
-    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-    cols = ["symbol", "date", "open", "high", "low", "close",
-            "volume", "amount", "outstanding_share", "turnover", "asset_type"]
-    for c in cols[2:]:
-        if c not in df.columns:
-            df[c] = np.nan
-    rows = df[cols].replace({np.nan: None}).values.tolist()
-    conn = get_conn()
-    conn.executemany(
-        f"INSERT OR REPLACE INTO daily_bar ({','.join(cols)}) "
-        f"VALUES ({','.join(['?'] * len(cols))})", rows)
-    conn.commit()
-    n = len(rows)
-    conn.close()
-    log_download(symbol, "ok", n, rows[0][1], rows[-1][1])
-    return n
-
-
 # ==================== 行情写入/读取 ====================
 def upsert_bars(symbol: str, df: pd.DataFrame, asset_type: str = "stock"):
     """批量写入日线 (INSERT OR REPLACE)"""

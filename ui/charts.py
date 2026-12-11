@@ -2,6 +2,7 @@
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
+import price_limits   # 拆分后本模块独立可导入, 必须显式引入
 
 def _em_secid(code) -> str:
     """代码 → 东方财富 secid (沪 1. / 深与北 0.), 与东财网页数据源一致
