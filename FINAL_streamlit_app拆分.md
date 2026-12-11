@@ -27,6 +27,25 @@
 
 ## 遗留 TODO
 
-- [ ] 队友在途测试文件（tdx/macro/tickplus/custom_strategy/ths）落定后复跑全量确认 478 项全绿。
-- [ ] 容器内人工过一遍 10 个页面路由（拆分后首次部署，UI 级冒烟）。
+- [x] 队友在途测试文件（tdx/macro/tickplus/custom_strategy/ths）落定后复跑全量确认 478 项全绿。
+- [x] 容器内人工过一遍 10 个页面路由（拆分后首次部署，UI 级冒烟）→ 浏览器终验 10/10 PASS。
 - [ ] （可选，独立任务）评估迁移 st.navigation 原生多页的可行性。
+
+## 拆分后回归修复（2026-12-11，补充）
+
+拆分成 20+ 模块后暴露 7 类运行期崩溃，已在 commit b27b131 / f310462 / 4c3fe5f 全部修完，
+明细见 `ACCEPTANCE_streamlit_app拆分.md`「拆分后回归修复」段。关键结论：
+
+- 目录 `pages/` 必须改名 `views/`：Streamlit 会把同级 `pages/` 当原生 multipage 目录
+  自动发现，页面模块只定义 `render()` 不调用 → 访问即白屏。
+- `st.session_state` 初始化必须放主脚本：Streamlit 每进程只 import 一次模块，
+  模块级初始化只跑首跑，新会话 session_state 为空 → KeyError 白屏。
+- 拆出的子模块必须各自显式 import 依赖，`from ui import *` 只在页面层有效。
+
+验收：本地 + 容器内 AppTest 渲染 10 页全 PASS、静态作用域扫描无未定义名、
+`unittest discover -s tests` 478 项全绿、浏览器逐页点击 10/10 PASS。
+
+## 附：研究循环空转修复（commit b53e834）
+
+`zt_ml_tb.py` 拆包后 `zt_ml_auto._run()` 未同步改入口路径，循环自 16:47 起每 5 秒
+失败重试、空转 5 小时无新实验。改为 `python -m research.zt_ml_tb` 后恢复训练。
