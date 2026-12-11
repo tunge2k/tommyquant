@@ -93,6 +93,19 @@ def render(lang: str = "zh"):
     def T(a, b):
         return a if zh else b
 
+    # 中文环境下所有数据表表头统一中文, 不出现英文/混合列名
+    HDR_CN = {
+        "date": "日期", "side": "方向", "sym": "代码", "price": "成交价",
+        "shares": "股数", "notional": "成交额", "fee": "手续费",
+        "cash_after": "现金余额", "hold": "持有天数", "hold_days": "持有天数",
+        "reason": "离场原因", "pnl": "盈亏(元)", "ret": "收益率",
+        "exit": "离场日", "exit_px": "离场价", "entry": "买入日",
+        "entry_px": "买入价", "entry_date": "买入日期", "score": "模型分",
+    }
+
+    def _cn(df):
+        return df.rename(columns=HDR_CN) if zh else df
+
     st.title(T("🧪 ML 训练监控", "🧪 ML Training Monitor"))
     st.caption(T("前 75% 时间训练 · 后 25% 回测 · 三重障碍 +5%/−3%/5 日 · 主板非 ST",
                  "75% train / 25% OOS · triple barrier +5%/−3%/5d · main-board non-ST"))
@@ -349,7 +362,7 @@ def render(lang: str = "zh"):
             cols = [c for c in ("sym", "entry", "entry_px", "exit", "exit_px",
                                 "shares", "notional", "pnl", "ret", "hold",
                                 "reason", "score") if c in v.columns]
-            st.dataframe(v[cols].sort_values(["entry", "exit"]),
+            st.dataframe(_cn(v[cols].sort_values(["entry", "exit"])),
                          use_container_width=True, hide_index=True)
             if "reason" in v.columns and len(v):
                 st.caption(T("按离场原因汇总", "Summary by exit reason"))
@@ -358,7 +371,7 @@ def render(lang: str = "zh"):
                     总盈亏=("pnl", "sum")).reset_index()
                 grp["平均收益"] = grp["平均收益"].map(lambda x: f"{x * 100:+.2f}%")
                 grp["总盈亏"] = grp["总盈亏"].map(lambda x: f"{x:,.0f}")
-                st.dataframe(grp, use_container_width=True, hide_index=True)
+                st.dataframe(_cn(grp), use_container_width=True, hide_index=True)
 
     with tab7:
         # issue #8: 买卖双向流水（每行带 side）, 数据来自结果 JSON 的 sim.flows
@@ -379,11 +392,14 @@ def render(lang: str = "zh"):
             opt_all, opt_buy, opt_sell = (T("全部", "All"), T("买入", "Buy"), T("卖出", "Sell"))
             sel_s = st.selectbox(T("方向筛选", "Side filter"), [opt_all, opt_buy, opt_sell])
             v = fd if sel_s == opt_all else fd[fd["side"] == ("buy" if sel_s == opt_buy else "sell")]
-            cols = [c for c in ("side", "sym", "date", "price", "shares", "notional",
-                                "fee", "cash_after", "pnl", "ret", "hold", "reason",
+            cols = [c for c in ("date", "side", "sym", "price", "shares", "notional",
+                                "fee", "cash_after", "hold", "hold_days", "reason",
+                                "pnl", "ret", "exit_px", "entry_px", "entry_date",
                                 "score") if c in v.columns]
-            st.dataframe(v.sort_values(["date", "sym", "side"])[cols],
-                         use_container_width=True, hide_index=True)
+            v = v.sort_values(["date", "sym", "side"])[cols]
+            if zh:  # 方向取值也一并中文化, 表头由 _cn 统一映射
+                v = v.assign(side=v["side"].map({"buy": "买入", "sell": "卖出"}))
+            st.dataframe(_cn(v), use_container_width=True, hide_index=True)
 
     with tab4:
         overall = res.get("overall") or {}
