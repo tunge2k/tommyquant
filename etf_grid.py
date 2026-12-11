@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 import price_limits
+import etf_adjust
 from backtest_engine import CostModel, _etf_name_map, calc_performance, is_overseas_etf
 
 
@@ -77,21 +78,10 @@ def _empty_result() -> dict:
     }
 
 
-def _adjust_splits(df: pd.DataFrame) -> tuple[pd.Series, bool]:
-    """前向复权 ETF 份额拆分造成的单日非经济性跳变，避免假网格信号。"""
-    close = pd.to_numeric(df["close"], errors="coerce").astype(float)
-    ratio = close / close.shift(1)
-    split = (ratio < 0.4) | (ratio > 2.5)
-    if not split.any():
-        return close, False
-    factor = np.ones(len(close), dtype=float)
-    adj = 1.0
-    for i in range(len(close) - 1, -1, -1):
-        factor[i] = adj
-        r = ratio.iloc[i]
-        if split.iloc[i] and np.isfinite(r) and r > 0:
-            adj *= float(r)
-    return close * pd.Series(factor, index=close.index), True
+# 折算复权统一走 etf_adjust.adjust_fund_splits (任务 #4 算法单点)。
+# 阈值暂保持本引擎历史口径 (2.5/0.4)，待用户拍板统一阈值后切换默认。
+GRID_SPLIT_UP_RATIO = 2.5
+GRID_SPLIT_DOWN_RATIO = 0.4
 
 
 def _prepare_symbol(code: str, name: str, df: pd.DataFrame,
@@ -99,30 +89,32 @@ def _prepare_symbol(code: str, name: str, df: pd.DataFrame,
     """对齐收盘价、成交额与历史长度；网格不需要任何价格预测因子。"""
     raw_idx = pd.DatetimeIndex(pd.to_datetime(df["date"]))
 
-    def _align(s: pd.Series) -> pd.Series:
-        s = s.copy()
-        s.index = raw_idx
-        return s.reindex(calendar).ffill()
-
     def _ser(col: str) -> pd.Series:
         if col not in df.columns:
             return pd.Series(np.nan, index=calendar, dtype=float)
-        return _align(pd.to_numeric(df[col], errors="coerce"))
+        s = pd.to_numeric(df[col], errors="coerce")
+        s.index = raw_idx
+        return s.reindex(calendar).ffill()
 
-    close, _ = _adjust_splits(df)
+    adj = etf_adjust.adjust_fund_splits(
+        df, up_ratio=GRID_SPLIT_UP_RATIO, down_ratio=GRID_SPLIT_DOWN_RATIO)
+    close = adj["close"].copy()
+    close.index = raw_idx
+    close = close.reindex(calendar).ffill()
     amount = _ser("amount")
     if "amount_ma20" in df.columns:
         amount_ma20 = _ser("amount_ma20")
     else:
-        amount_ma20 = _align(pd.to_numeric(df["amount"], errors="coerce").rolling(20).mean())
-    counts = np.searchsorted(raw_idx.values, calendar.values, side="right")
+        amount_ma20 = pd.to_numeric(df["amount"], errors="coerce")
+        amount_ma20.index = raw_idx
+        amount_ma20 = amount_ma20.reindex(calendar).ffill().rolling(20).mean()
     return {
         "code": code,
         "name": name,
-        "close": _align(close),
+        "close": close,
         "amount": amount,
         "amount_ma20": amount_ma20,
-        "nbar": pd.Series(counts, index=calendar),
+        "nbar": etf_adjust.count_bars(df, calendar),
     }
 
 
@@ -141,15 +133,6 @@ def _build_symbols(feat: dict, calendar: pd.DatetimeIndex,
         symbols.append(_prepare_symbol(code, name or code, df, calendar))
     symbols.sort(key=lambda s: s["code"])
     return symbols
-
-
-def _longest_run(directions: list[str], target: str) -> int:
-    """方向序列中最长 target 连续段长度。"""
-    longest = current = 0
-    for direction in directions:
-        current = current + 1 if direction == target else 0
-        longest = max(longest, current)
-    return longest
 
 
 class _GridEngine:
@@ -227,8 +210,8 @@ class _GridEngine:
         for code in self.targets:
             directions = [direction for dt, direction in self.history.get(code, []) if dt < d]
             self.limits[code] = (
-                max(self.n0, _longest_run(directions, "buy")),
-                max(self.n0, _longest_run(directions, "sell")),
+                max(self.n0, etf_adjust.longest_run(directions, "buy")),
+                max(self.n0, etf_adjust.longest_run(directions, "sell")),
             )
 
     def _record(self, d, code, direction, qty, price, amount, fees, reason,

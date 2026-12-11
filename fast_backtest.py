@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 import backtest_engine as be
+from engine.matching import MatchingMixin
 
 
 # 因子矩阵磁盘缓存: 每个列一个 .npy, 加载时 mmap, 进程启动无需重算
@@ -258,7 +259,7 @@ def _resolve(select_fn):
 
 # ==================== 回测主循环 ====================
 
-class FastBacktest:
+class FastBacktest(MatchingMixin):
     """与 EventDrivenBacktest 等价的快速实现
 
     差异仅在于"选股"这一步走 numpy 矩阵; 撮合、成本、持仓、绩效全部复用原实现。
@@ -309,84 +310,6 @@ class FastBacktest:
             return self.sel_vec(self.M, si, self.params) or []
         except Exception:
             return []
-
-    def _do_fill(self, order, date, row):
-        ref_px = row.get("open", row["close"])
-        if not ref_px or ref_px <= 0:
-            return False
-        day_amount = row.get("amount", 0.0) or 0.0
-        fp, comm, stamp, trans, slip, impact = self.cost_model.calc_fill(
-            order.code, order.direction, order.quantity, ref_px, day_amount)
-        fill = be.FillEvent(date, order.code, order.direction, order.quantity,
-                            fp, comm, stamp, trans, slip, impact,
-                            reason=getattr(order, "reason", "rebalance"))
-        if not self.portfolio.apply_fill(fill):
-            return False
-        return True
-
-    def _execute_orders(self, date):
-        """T+1 开盘撮合, 含涨跌停约束 (与事件驱动引擎同口径)"""
-        if not self._pending and not self._deferred_sells:
-            return
-        enforce = bool(self.limit_rules.get("enforce", True))
-        if not enforce:
-            self._deferred_sells.clear()
-        executed = False
-
-        for code, order in list(self._deferred_sells.items()):
-            pos = self.portfolio.positions.get(code)
-            if pos is None:
-                self._deferred_sells.pop(code, None)
-                continue
-            order.quantity = pos.quantity
-            row = self.bars.row(code, date)
-            if row is None:
-                self.fill_blocks["sell_suspended"] += 1
-                continue
-            block = be._order_block_reason(self.bars, order, date, self.limit_rules)
-            if block:
-                self.fill_blocks[f"sell_{block}"] += 1
-                continue
-            if self._do_fill(order, date, row):
-                self._deferred_sells.pop(code, None)
-                executed = True
-
-        # 先卖后买: 与事件驱动引擎同口径, 与订单入队顺序无关
-        sell_orders = [o for o in self._pending if o.direction == "sell"]
-        buy_orders = [o for o in self._pending if o.direction == "buy"]
-
-        for order in sell_orders:
-            if order.code in self._deferred_sells:
-                continue
-            row = self.bars.row(order.code, date)
-            if row is None:
-                if enforce and order.code in self.portfolio.positions:
-                    self._deferred_sells[order.code] = order
-                    self.fill_blocks["sell_suspended"] += 1
-                continue
-            block = be._order_block_reason(self.bars, order, date, self.limit_rules)
-            if block:
-                self._deferred_sells[order.code] = order
-                self.fill_blocks[f"sell_{block}"] += 1
-                continue
-            if self._do_fill(order, date, row):
-                executed = True
-
-        for order in buy_orders:
-            row = self.bars.row(order.code, date)
-            if row is None:
-                self.fill_blocks["buy_suspended"] += 1
-                continue
-            block = be._order_block_reason(self.bars, order, date, self.limit_rules)
-            if block:
-                self.fill_blocks[f"buy_{block}"] += 1
-                continue
-            if self._do_fill(order, date, row):
-                executed = True
-
-        if executed:
-            self.trade_dates.add(date)
-        self._pending = []
 
     def _check_exits(self, date):
         cur_idx = self._date_idx.get(pd.Timestamp(date))
@@ -494,6 +417,9 @@ class FastBacktest:
             "lu_dates": sorted(self.lu_dates),
             "all_trade_days": [pd.Timestamp(d) for d in self.dates.tolist()],
             "fill_blocks": dict(self.fill_blocks),
+            # 资金实时校验结果: 与事件引擎返回结构对齐 (正常应为 0)
+            "rejected_buys": self.portfolio.rejected_buys,
+            "cash_floor_hits": self.portfolio.cash_floor_hits,
         }
 
 

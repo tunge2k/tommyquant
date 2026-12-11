@@ -53,6 +53,7 @@ import numpy as np
 import pandas as pd
 
 import price_limits
+import etf_adjust
 from backtest_engine import (
     CostModel,
     _etf_name_map,
@@ -284,29 +285,10 @@ def _empty_result() -> dict:
     }
 
 
-def _adjust_splits(df: pd.DataFrame) -> tuple[pd.Series, bool]:
-    """识别并复权「份额拆分」造成的单日价格跳变。
-
-    ETF 拆分日会出现一次非经济性跳变(如 4:1 拆分 → 单日 -75%)，库内 close
-    若未做拆分复权，会被引擎误判为暴跌: 触发 -75% 的假"4%偏差调仓"、
-    在净值曲线上留下假回撤，并使拆分后 250 天的动量因子被虚增。
-    这里对单日跌幅 >60% 或涨幅 >150% 的跳变按比例前向复权(只调整跳变日之前
-    的价格)，保证序列连续。ETF 是篮子指数，单日这种幅度只可能是拆分。
-    返回 (复权后收盘价, 是否发生过调整)。
-    """
-    close = pd.to_numeric(df["close"], errors="coerce").astype(float)
-    ratio = close / close.shift(1)
-    split = (ratio < 0.4) | (ratio > 2.5)
-    if not split.any():
-        return close, False
-    factor = np.ones(len(close), dtype=float)
-    adj = 1.0
-    for i in range(len(close) - 1, -1, -1):
-        factor[i] = adj
-        r = ratio.iloc[i]
-        if split.iloc[i] and np.isfinite(r) and r > 0:
-            adj *= float(r)
-    return close * pd.Series(factor, index=close.index), True
+# 折算复权统一走 etf_adjust.adjust_fund_splits (任务 #4 算法单点)。
+# 阈值暂保持本引擎历史口径 (2.5/0.4)，待用户拍板统一阈值后切换默认。
+REB_SPLIT_UP_RATIO = 2.5
+REB_SPLIT_DOWN_RATIO = 0.4
 
 
 def _prepare_symbol(code: str, name: str, df: pd.DataFrame,
@@ -325,7 +307,16 @@ def _prepare_symbol(code: str, name: str, df: pd.DataFrame,
             return pd.Series(np.nan, index=calendar, dtype=float)
         return _align(pd.to_numeric(df[col], errors="coerce"))
 
-    close_adj, adjusted = _adjust_splits(df)
+    raw_close = pd.to_numeric(df["close"], errors="coerce").astype(float)
+    adj = etf_adjust.adjust_fund_splits(
+        df, up_ratio=REB_SPLIT_UP_RATIO, down_ratio=REB_SPLIT_DOWN_RATIO)
+    close_adj = adj["close"].copy()
+    close_adj.index = raw_idx
+    # 是否发生过调整: 与原始价逐值比较 (NaN 感知; 触发折算时前段价格被等比缩放)
+    adjusted = not np.array_equal(raw_close.to_numpy(),
+                                 close_adj.to_numpy(dtype=float),
+                                 equal_nan=True)
+
     sym = {"code": code, "name": name}
     sym["close"] = _align(close_adj)
     for col in ("amount", "amount_ma20", "cap_yi"):
@@ -347,8 +338,7 @@ def _prepare_symbol(code: str, name: str, df: pd.DataFrame,
     sym["vol_60"] = sym["pct"].rolling(60).std()
 
     # 截至每个交易日可用的 K 线根数（用于 min_history 过滤）
-    counts = np.searchsorted(raw_idx.values, calendar.values, side="right")
-    sym["nbar"] = pd.Series(counts, index=calendar)
+    sym["nbar"] = etf_adjust.count_bars(df, calendar)
     return sym
 
 

@@ -7,81 +7,27 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import price_limits
 
-from .constants import (FUND_SPLIT_UP_RATIO, FUND_SPLIT_DOWN_RATIO,
-                        CAP_YI_DIVISOR, LIMIT_UP_THRESHOLD_FALLBACK,
+from .constants import (CAP_YI_DIVISOR, LIMIT_UP_THRESHOLD_FALLBACK,
                         VOL_EXPAND_RATIO)
+# 兼容 re-export: 阈值常量仍从这里可达 (统一实现已移至 etf_adjust, 默认值同源)
+from .constants import FUND_SPLIT_UP_RATIO, FUND_SPLIT_DOWN_RATIO  # noqa: F401
+
+# 复权统一实现已收敛到顶层 etf_adjust.py (任务 #4); 此处保留薄封装维持
+# backtest_engine re-export 与既有调用/测试的兼容 (阈值默认 A 口径 1.25/0.80)。
+import etf_adjust as _ea
 
 """因子计算与复权 (ETF 折算/分红后复权 + 技术面因子)"""
 
 
 def _adjust_fund_splits(df: pd.DataFrame) -> pd.DataFrame:
-    """ETF/LOF 份额折算复权 (新浪源为不复权价)
-
-    ETF 大比例分红或 1拆N / N合1 时价格会出现 -60%~-80% 的跳变,
-    不复权直接回测会把这些折算当成真实暴跌 (例如 561980 2026-06-26 4.147→0.842)。
-    A股/ETF 单日涨跌幅上限最多 20%, 因此把单日 |涨跌幅| > 25% 视为份额折算,
-    用当日比例因子回溯调整之前的价格 (价格×因子, 成交量÷因子, 成交额不变)。
-    """
-    if df is None or len(df) < 2 or "close" not in df.columns:
-        return df
-    close = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
-    ratio = close[1:] / close[:-1]
-    bad = ~np.isfinite(ratio) | (ratio <= 0)
-    flag = (~bad) & ((ratio > FUND_SPLIT_UP_RATIO) | (ratio < FUND_SPLIT_DOWN_RATIO))
-    if not flag.any():
-        return df
-    fac = np.ones(len(close), dtype=float)
-    for i in np.where(flag)[0]:
-        fac[:i + 1] *= ratio[i]
-    df = df.copy()
-    for c in ("open", "high", "low", "close"):
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce") * fac
-    if "volume" in df.columns:
-        df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / fac
-    return df
+    """ETF/LOF 份额折算复权 —— 委托 etf_adjust.adjust_fund_splits (A 口径)"""
+    return _ea.adjust_fund_splits(df, up_ratio=FUND_SPLIT_UP_RATIO,
+                                 down_ratio=FUND_SPLIT_DOWN_RATIO)
 
 
 def _adjust_fund_dividends(df: pd.DataFrame, events) -> pd.DataFrame:
-    """ETF 分红后复权 (除息日价差抹平)
-
-    必须在原始(不复权)价上调用, 且先于 _adjust_fund_splits (见 add_factors)。
-    新浪 ETF 日线是不复权价, 除息日会凭空掉一个「分红额」的缺口, 回测会把它当成
-    真实下跌 (误触发补仓/止损)。这里按后复权口径构造乘法因子 (交易所除权因子):
-        f(t) = Π_{除息日 ≤ t} 前收 / (前收 - 每份分红)
-        P_hfq(t) = P_raw(t) × f(t)
-    后复权只放大除息日之后的价格, 历史K线不随新分红变化 → 增量下载不会产生跳空。
-
-    events: [(date_str, 累计分红), ...] (升序, 来自 data_store.etf_dividend_map)
-    """
-    if df is None or len(df) < 2 or not events or "close" not in df.columns:
-        return df
-    df = df.copy()
-    close = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
-    dates = pd.to_datetime(df["date"]).to_numpy()
-    evs = []
-    prev_cum = 0.0
-    for ds, cum in events:
-        try:
-            evs.append((np.datetime64(pd.Timestamp(ds)), float(cum) - prev_cum))
-            prev_cum = float(cum)
-        except Exception:
-            continue
-    if not evs:
-        return df
-    fac = np.ones(len(df), dtype=float)
-    cur, j = 1.0, 0
-    for i in range(len(df)):
-        while j < len(evs) and evs[j][0] <= dates[i]:
-            pay = evs[j][1]
-            j += 1
-            if pay > 1e-9 and i > 0 and np.isfinite(close[i - 1]) and close[i - 1] > pay:
-                cur *= close[i - 1] / (close[i - 1] - pay)
-        fac[i] = cur
-    for c in ("open", "high", "low", "close"):
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce") * fac
-    return df
+    """ETF 分红后复权 —— 委托 etf_adjust.adjust_fund_dividends"""
+    return _ea.adjust_fund_dividends(df, events)
 
 
 def add_factors(df: pd.DataFrame, code: str = None, div_events=None) -> pd.DataFrame | None:
