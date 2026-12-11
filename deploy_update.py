@@ -46,6 +46,10 @@ FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
          "docs/ths-api-integration.md",
          "docs/README.md"]
 
+# 拆分出的前端包: ui/ (共享层) 与 pages/ (页面实现) —— 自动收录, 防漏
+import glob as _glob
+FILES += sorted(_glob.glob("ui/*.py")) + sorted(_glob.glob("pages/*.py"))
+
 ssh = paramiko.SSHClient()
 ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 ssh.connect(NAS["host"], port=NAS["port"], username=NAS["user"],

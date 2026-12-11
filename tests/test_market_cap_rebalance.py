@@ -24,7 +24,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import backtest_engine as be  # noqa: E402
-import data_store  # noqa: E402
+import data_store
+import downloaders
+import db  # noqa: E402
 from backtest_engine import MarketBarEvent, MarketCapStrategy  # noqa: E402
 
 DATE = "2026-01-05"
@@ -202,7 +204,7 @@ class StrategyParamKeyTest(unittest.TestCase):
     """P0-6: 界面传入的参数键必须被选股函数接受"""
 
     def test_ui_keys_match_smallcap_rotation_signature(self):
-        src_path = os.path.join(ROOT, "streamlit_app.py")
+        src_path = os.path.join(ROOT, "ui", "constants.py")
         with open(src_path, encoding="utf-8") as f:
             src = f.read()
 
@@ -258,13 +260,13 @@ class CoverageDateTest(unittest.TestCase):
     def test_last_coverage_date_ignores_single_symbol_day(self):
         import tempfile
         import sqlite3
-        old_path = data_store.DB_PATH
+        old_path = db.DB_PATH
         tmp = tempfile.mkdtemp()
         try:
-            data_store.DB_PATH = os.path.join(tmp, "t.db")
+            db.DB_PATH = os.path.join(tmp, "t.db")
             data_store.invalidate_stats()
             data_store.init_db()
-            conn = sqlite3.connect(data_store.DB_PATH)
+            conn = sqlite3.connect(db.DB_PATH)
             rows = []
             # 覆盖面阈值默认 1000 只: 构造 1200 只标的在 11-13/11-16 有数据
             for i in range(1200):
@@ -285,7 +287,7 @@ class CoverageDateTest(unittest.TestCase):
             self.assertEqual(data_store.db_stats(ttl=0)["coverage_last_date"], "2026-11-16")
             self.assertEqual(data_store.db_stats(ttl=0)["last_date"], "2026-11-17")
         finally:
-            data_store.DB_PATH = old_path
+            db.DB_PATH = old_path
             data_store.invalidate_stats()
 
 
@@ -329,7 +331,7 @@ class SellReasonTest(unittest.TestCase):
 
     def test_ui_reason_labels_cover_engine_codes(self):
         # 静态检查: 引擎会写出的每种 reason 在界面都有中文映射 (不 import Streamlit)
-        with open(os.path.join(ROOT, "streamlit_app.py"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "ui", "constants.py"), encoding="utf-8") as f:
             src = f.read()
         for code in ("mc_new_entry", "mc_rebalance", "rebalance",
                      "ma30_exit", "rank_drop", "hold_expire", "limit_up"):
