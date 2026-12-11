@@ -9,7 +9,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import data_store  # noqa: E402
+import data_store
+import downloaders
+import db  # noqa: E402
 import data_manager  # noqa: E402
 import rt_feed  # noqa: E402
 
@@ -170,13 +172,13 @@ class EnsureRealtimeFastTest(unittest.TestCase):
     """data_manager 快频通道落库"""
 
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.init_db()
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
 
     def test_fast_path_writes_db(self):
         rows = [{
@@ -206,13 +208,13 @@ class CleanupRealtimeTest(unittest.TestCase):
     """快照表保留期清理"""
 
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.init_db()
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
 
     def test_cleanup_removes_old_rows(self):
         conn = data_store.get_conn()

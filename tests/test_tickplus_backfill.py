@@ -23,6 +23,8 @@ if ROOT not in sys.path:
 
 import data_manager as dm  # noqa: E402
 import data_store as ds  # noqa: E402
+import db
+import downloaders
 
 
 def _tp_rows():
@@ -106,7 +108,7 @@ class TestTickplusFillSmallGaps(unittest.TestCase):
         plan = {("2026-11-28", "2026-12-01"): ["sh510500", "sz000001"]}
         with mock.patch.object(dm, "trading_days",
                                return_value=["2026-11-30", "2026-12-01"]), \
-                mock.patch.object(ds, "tickplus_update_daily",
+                mock.patch.object(downloaders, "tickplus_update_daily",
                                   side_effect=lambda *a, **k: 10) as m_tp:
             rows = dm._tickplus_fill_small_gaps(["sh510500"], plan)
         self.assertEqual(rows, 40)     # 2 天 × (etf+stock) × 10
@@ -117,7 +119,7 @@ class TestTickplusFillSmallGaps(unittest.TestCase):
         plan = {("2020-01-01", "2026-12-01"): ["sh510500"]}
         with mock.patch.object(dm, "trading_days",
                                return_value=[f"2026-11-{d:02d}" for d in range(1, 30)]), \
-                mock.patch.object(ds, "tickplus_update_daily") as m_tp:
+                mock.patch.object(downloaders, "tickplus_update_daily") as m_tp:
             rows = dm._tickplus_fill_small_gaps(["sh510500"], plan)
         self.assertEqual(rows, 0)
         m_tp.assert_not_called()
@@ -140,7 +142,7 @@ class TestCoverageSetBatch(unittest.TestCase):
                      "updated_at TEXT, PRIMARY KEY (dataset, symbol))")
         conn.commit()
         conn.close()
-        self._patch = mock.patch.object(ds, "DB_PATH", self.path)
+        self._patch = mock.patch.object(db, "DB_PATH", self.path)
         self._patch.start()
 
     def tearDown(self):
@@ -176,8 +178,8 @@ class TestEnsureBarsBulk(unittest.TestCase):
                 mock.patch.object(dm, "_gm_fill_gaps", return_value=(0, p1["plan"])), \
                 mock.patch.object(dm, "_tickplus_fill_small_gaps",
                                   return_value=42) as m_bulk, \
-                mock.patch.object(ds, "download_etf_one") as m_dl, \
-                mock.patch.object(ds, "download_batch") as m_batch:
+                mock.patch.object(downloaders, "download_etf_one") as m_dl, \
+                mock.patch.object(downloaders, "download_batch") as m_batch:
             r = dm.ensure_bars(["sh510500"], "2026-11-28", "2026-12-01")
         self.assertEqual(r, {"downloaded": 0, "rows": 42, "skipped": 6})
         m_bulk.assert_called_once()
@@ -190,7 +192,7 @@ class TestEnsureBarsBulk(unittest.TestCase):
         with mock.patch.object(dm, "plan_bars", return_value=p1), \
                 mock.patch.object(dm, "_gm_fill_gaps", return_value=(0, p1["plan"])), \
                 mock.patch.object(dm, "_tickplus_fill_small_gaps", return_value=0), \
-                mock.patch.object(ds, "download_etf_one",
+                mock.patch.object(downloaders, "download_etf_one",
                                   return_value=("sh510500", 7)) as m_dl, \
                 mock.patch.object(ds, "coverage_set"), \
                 mock.patch.object(dm, "time"):
@@ -227,7 +229,7 @@ class TestFilterMissingBars(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self._p = mock.patch.object(ds, "DB_PATH", os.path.join(self.tmp, "t.db"))
+        self._p = mock.patch.object(db, "DB_PATH", os.path.join(self.tmp, "t.db"))
         self._p.start()
         ds.init_db()
 

@@ -13,7 +13,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import data_store as ds          # noqa: E402
+import data_store as ds
+import downloaders
+import db          # noqa: E402
 import data_manager as dm        # noqa: E402
 
 
@@ -23,12 +25,12 @@ class _TempDB(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="gm_store_test_")
         self.db = os.path.join(self.tmp, "test.db")
-        self._orig = ds.DB_PATH
-        ds.DB_PATH = self.db
+        self._orig = db.DB_PATH
+        db.DB_PATH = self.db
         ds.init_db()
 
     def tearDown(self):
-        ds.DB_PATH = self._orig
+        db.DB_PATH = self._orig
         ds.invalidate_stats()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -60,7 +62,7 @@ class TestGmUpdateBars(_TempDB):
                  "low": 8.5, "close": close, "volume": 1000.0, "amount": 10000.0}]
 
     def test_write_and_read(self):
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_daily_bars_bulk.return_value = self._rows("sh600519", "2026-11-18")
             got = ds.gm_update_bars(["sh600519"], "stock", "2026-11-18", "2026-11-18")
@@ -77,21 +79,21 @@ class TestGmUpdateBars(_TempDB):
         self.assertEqual(row[4], "stock")
 
     def test_unavailable_source_returns_empty(self):
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = False
             got = ds.gm_update_bars(["sh600519"], "stock", "2026-11-18", "2026-11-18")
         self.assertEqual(got, {})
 
     def test_exception_returns_empty(self):
         """取数异常不得抛出, 由上层降级"""
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_daily_bars_bulk.side_effect = RuntimeError("boom")
             got = ds.gm_update_bars(["sh600519"], "stock", "2026-11-18", "2026-11-18")
         self.assertEqual(got, {})
 
     def test_coverage_updated(self):
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_daily_bars_bulk.return_value = self._rows("sh600519", "2026-11-18")
             ds.gm_update_bars(["sh600519"], "stock", "2026-11-18", "2026-11-18")
@@ -116,7 +118,7 @@ class TestGmUpdateBars(_TempDB):
                    {"symbol": "sh600519", "date": "2026-12-02", "open": 1500.0,
                     "high": 1510.0, "low": 1490.0, "close": 1505.0,
                     "volume": 500.0, "amount": 750000.0}]
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_daily_bars_bulk.return_value = gm_rows
             got = ds.gm_update_bars(["sh600519"], "stock", "2026-11-18", "2026-12-02")
@@ -143,7 +145,7 @@ class TestGmUpdateDividends(_TempDB):
         events = [self._ev("sh510300", "2020-01-15", 0.033),
                   self._ev("sh510300", "2020-07-15", 0.048),
                   self._ev("sh510300", "2021-01-15", 0.035)]
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_dividends_snapshot.return_value = events
             n = ds.gm_update_dividends(["sh510300"])
@@ -166,7 +168,7 @@ class TestGmUpdateDividends(_TempDB):
         events = [self._ev("sh510300", "2020-01-15", 0.999),   # 同日不同金额 → 不得覆盖
                   self._ev("sh510300", "2020-07-15", 0.048),
                   self._ev("sh510300", "2026-12-02", 0.052)]
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_dividends_snapshot.return_value = events
             n = ds.gm_update_dividends(["sh510300"])
@@ -183,7 +185,7 @@ class TestGmUpdateDividends(_TempDB):
     def test_event_table_and_freshness(self):
         """权威事件落 gm_dividend_event; 新鲜度写独立 gm_dividend_sync (不碰新浪表)"""
         events = [self._ev("sh510300", "2020-01-15", 0.033, 2.0)]
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_dividends_snapshot.return_value = events
             # sh510500 无事件也要留新鲜度痕, 否则每天重复全量对账
@@ -199,13 +201,13 @@ class TestGmUpdateDividends(_TempDB):
         self.assertEqual(sina, 0)   # 不得写新浪新鲜度表, 避免互斥「喂饱」
 
     def test_snapshot_failure_returns_zero(self):
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_dividends_snapshot.side_effect = RuntimeError("boom")
             self.assertEqual(ds.gm_update_dividends(["sh510300"]), 0)
 
     def test_unavailable_returns_zero(self):
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = False
             self.assertEqual(ds.gm_update_dividends(["sh510300"]), 0)
 
@@ -296,7 +298,7 @@ class TestGmUpdateAdjFactors(_TempDB):
     def test_write_and_map(self):
         items = [{"symbol": "sh600519", "adj_factor": 1.23, "sec_type": 1},
                  {"symbol": "sh510300", "adj_factor": 0.98, "sec_type": 2}]
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_instruments.return_value = items
             n = ds.gm_update_adj_factors()
@@ -307,7 +309,7 @@ class TestGmUpdateAdjFactors(_TempDB):
 
     def test_idempotent(self):
         items = [{"symbol": "sh600519", "adj_factor": 1.23, "sec_type": 1}]
-        with mock.patch.object(ds, "_gm_source") as m:
+        with mock.patch.object(downloaders, "_gm_source") as m:
             m.return_value.available.return_value = True
             m.return_value.fetch_instruments.return_value = items
             ds.gm_update_adj_factors()
@@ -370,8 +372,8 @@ class TestGmFillHoles(unittest.TestCase):
 
         holes = {"sh510300": ["2026-11-03"], "sh510500": ["2026-11-03"],
                  "sh510600": ["2026-11-04"]}
-        with mock.patch.object(ds, "find_bar_holes", return_value=holes), \
-                mock.patch.object(ds, "gm_update_bars", side_effect=fake_update_bars):
+        with mock.patch.object(downloaders, "find_bar_holes", return_value=holes), \
+                mock.patch.object(downloaders, "gm_update_bars", side_effect=fake_update_bars):
             rows = dm._gm_fill_holes("etf", ["2026-11-02", "2026-11-03", "2026-11-04"])
         self.assertEqual(rows, 3)
         self.assertEqual(len(captured), 2)
@@ -382,13 +384,13 @@ class TestGmFillHoles(unittest.TestCase):
         self.assertEqual(by_syms[("sh510300", "sh510500")][3], "2026-11-03")
 
     def test_no_holes_no_call(self):
-        with mock.patch.object(ds, "find_bar_holes", return_value={}), \
-                mock.patch.object(ds, "gm_update_bars") as m:
+        with mock.patch.object(downloaders, "find_bar_holes", return_value={}), \
+                mock.patch.object(downloaders, "gm_update_bars") as m:
             self.assertEqual(dm._gm_fill_holes("etf", ["2026-11-02"]), 0)
         m.assert_not_called()
 
     def test_empty_days(self):
-        with mock.patch.object(ds, "find_bar_holes") as m:
+        with mock.patch.object(downloaders, "find_bar_holes") as m:
             self.assertEqual(dm._gm_fill_holes("etf", []), 0)
         m.assert_not_called()
 
@@ -409,7 +411,7 @@ class TestManagerIntegration(unittest.TestCase):
             captured.append((list(symbols), kind, start, end))
             return {s: 1 for s in symbols}
 
-        with mock.patch.object(ds, "gm_update_bars", side_effect=fake_update_bars):
+        with mock.patch.object(downloaders, "gm_update_bars", side_effect=fake_update_bars):
             rows, remain = dm._gm_fill_gaps({("2026-11-10", "2026-11-12"): ["sh510300", "sh600519"]})
         self.assertEqual(rows, 2)
         self.assertEqual(remain, {})
@@ -426,7 +428,7 @@ class TestManagerIntegration(unittest.TestCase):
                 return {s: 1 for s in symbols}
             return {}
 
-        with mock.patch.object(ds, "gm_update_bars", side_effect=fake_update_bars):
+        with mock.patch.object(downloaders, "gm_update_bars", side_effect=fake_update_bars):
             rows, remain = dm._gm_fill_gaps({("2026-11-10", "2026-11-12"): ["sh510300", "sh600519"]})
         self.assertEqual(rows, 1)
         self.assertEqual(remain[("2026-11-10", "2026-11-12")], ["sh600519"])

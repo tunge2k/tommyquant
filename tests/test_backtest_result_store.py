@@ -21,7 +21,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import backtest_engine as be  # noqa: E402
-import data_store  # noqa: E402
+import data_store
+import downloaders
+import db  # noqa: E402
 
 
 def sample_result():
@@ -67,14 +69,14 @@ class SerializeRoundTripTest(unittest.TestCase):
 
 class BacktestResultStoreTest(unittest.TestCase):
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.invalidate_stats()
         data_store.init_db()
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
         data_store.invalidate_stats()
 
     def test_save_and_get_by_param_sig(self):
@@ -113,14 +115,14 @@ class BestBacktestSnapshotTest(unittest.TestCase):
     """最优结果快照: 完整配置留存 + 参数恢复确认记录 (2026-11-28)"""
 
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.invalidate_stats()
         data_store.init_db()
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
         data_store.invalidate_stats()
 
     def test_best_backtest_keeps_settings_snapshot(self):
@@ -167,8 +169,8 @@ class BestBacktestSnapshotTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        old_path = data_store.DB_PATH
-        data_store.DB_PATH = legacy
+        old_path = db.DB_PATH
+        db.DB_PATH = legacy
         try:
             data_store.init_db()
             conn = data_store.get_conn()
@@ -176,7 +178,7 @@ class BestBacktestSnapshotTest(unittest.TestCase):
             conn.close()
             self.assertIn("settings", cols)
         finally:
-            data_store.DB_PATH = old_path
+            db.DB_PATH = old_path
 
     def test_restore_log_write_and_read(self):
         detail = {"参数核对": [{"参数项": "erc_top_n", "最优值": "1",
@@ -208,14 +210,14 @@ class TaskQueueRecoveryTest(unittest.TestCase):
     """下载任务队列: 进程重启后遗留的 running 任务必须被标记中断 (2026-11-28)"""
 
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.invalidate_stats()
         data_store.init_db()
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
         data_store.invalidate_stats()
 
     def test_stale_running_marked_failed(self):

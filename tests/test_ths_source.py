@@ -9,6 +9,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import data_store
+import downloaders
+import db
 import ths_source as ts
 
 
@@ -387,16 +389,16 @@ class StoreIntegrationTest(unittest.TestCase):
     """落库集成 (临时库)"""
 
     def setUp(self):
-        self._old_db = data_store.DB_PATH
+        self._old_db = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.init_db()
         self._old_fetch = ts.fetch_daily_bars
         self._old_type = ts.resolve_asset_type
         ts.resolve_asset_type = lambda s: "etf"
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_db
+        db.DB_PATH = self._old_db
         ts.fetch_daily_bars = self._old_fetch
         ts.resolve_asset_type = self._old_type
 
@@ -411,7 +413,7 @@ class StoreIntegrationTest(unittest.TestCase):
         report = ts.sync_daily_bars(["sh513100"], "2026-11-24", "2026-11-25")
         self.assertEqual(report["rows"], 2)
         self.assertEqual(report["written"], 1)
-        conn = sqlite3.connect(data_store.DB_PATH)
+        conn = sqlite3.connect(db.DB_PATH)
         row = conn.execute("SELECT COUNT(*), MAX(asset_type) FROM daily_bar "
                            "WHERE symbol='sh513100'").fetchone()
         conn.close()

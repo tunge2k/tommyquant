@@ -18,7 +18,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import data_store as ds  # noqa: E402
+import data_store as ds
+import db  # noqa: E402
 import custom_strategy as cs  # noqa: E402
 
 
@@ -43,7 +44,7 @@ class StoreCase(unittest.TestCase):
         import tempfile
         fd, self.path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
-        self._patch = mock.patch.object(ds, "DB_PATH", self.path)
+        self._patch = mock.patch.object(db, "DB_PATH", self.path)
         self._patch.start()
         ds.init_db()
         cs._load_cache.clear()

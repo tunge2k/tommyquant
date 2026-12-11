@@ -16,6 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import data_store
+import downloaders
+import db
 import data_store as ds  # noqa: E402
 import macro_source as ms  # noqa: E402
 
@@ -43,7 +46,7 @@ class TestMacroStore(unittest.TestCase):
         import tempfile
         fd, self.path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
-        self._patch = mock.patch.object(ds, "DB_PATH", self.path)
+        self._patch = mock.patch.object(db, "DB_PATH", self.path)
         self._patch.start()
         ds.init_db()
 
@@ -121,7 +124,7 @@ class TestSyncMacro(unittest.TestCase):
                                   return_value={"treasury_10y": [("2026-11-30", 1.58)]}), \
                 mock.patch.object(ms, "fetch_whatsid",
                                   return_value={"all_market_pe": [("2026-11-30", 30.2)]}), \
-                mock.patch.object(ds, "macro_upsert",
+                mock.patch.object(data_store, "macro_upsert",
                                   side_effect=lambda s, p, src: len(p)) as m_up:
             stats = ms.sync_macro()
         self.assertIn("失败", stats["akshare"])

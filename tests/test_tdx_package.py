@@ -10,6 +10,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import data_store as ds
+import downloaders
+import db
 import data_manager as dm
 
 
@@ -55,7 +57,7 @@ _PKG = _mk_pkg("20261201",
 class TestTdxParsePackage(unittest.TestCase):
     def setUp(self):
         # 合成包只有几条, 放开逐市场有价记录下限 (真实包由真实数据满足)
-        self._floor = mock.patch.dict(ds._TDX_MIN_PRICED, {"sh": 1, "sz": 1})
+        self._floor = mock.patch.dict(downloaders._TDX_MIN_PRICED, {"sh": 1, "sz": 1})
         self._floor.start()
 
     def tearDown(self):
@@ -98,22 +100,22 @@ class TestTdxParsePackage(unittest.TestCase):
         pkg = _mk_pkg("20261201",
                       sh=[("510500", 6.5, 6.5, 6.6, 6.4, 6.5, 1, 6.5)],
                       sz=[("159915", 2.8, 2.8, 2.9, 2.7, 2.8, 1, 2.8)])
-        with mock.patch.dict(ds._TDX_MIN_PRICED, {"sh": 100, "sz": 1}):
+        with mock.patch.dict(downloaders._TDX_MIN_PRICED, {"sh": 100, "sz": 1}):
             with self.assertRaises(RuntimeError):
                 ds._tdx_parse_package(pkg, "20261201")
 
 
 class TestTdxUpdateDaily(unittest.TestCase):
     def setUp(self):
-        self._floor = mock.patch.dict(ds._TDX_MIN_PRICED, {"sh": 1, "sz": 1})
+        self._floor = mock.patch.dict(downloaders._TDX_MIN_PRICED, {"sh": 1, "sz": 1})
         self._floor.start()
 
     def tearDown(self):
         self._floor.stop()
 
     def _run(self, kind="etf", only=None, prev=None, fetch=_PKG):
-        with mock.patch.object(ds, "_tdx_fetch", return_value=fetch), \
-                mock.patch.object(ds, "_tdx_prev_closes",
+        with mock.patch.object(downloaders, "_tdx_fetch", return_value=fetch), \
+                mock.patch.object(downloaders, "_tdx_prev_closes",
                                   return_value=prev or {}) as m_prev, \
                 mock.patch.object(ds, "upsert_bars_batch",
                                   side_effect=lambda b, asset_type="stock":

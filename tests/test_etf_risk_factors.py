@@ -13,7 +13,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import backtest_engine as be      # noqa: E402
-import data_store                 # noqa: E402
+import data_store
+import downloaders
+import db                 # noqa: E402
 
 
 def _snap():
@@ -78,8 +80,8 @@ class TestFactorLoading(unittest.TestCase):
         tmp = os.path.join(tempfile.gettempdir(), "_etf_factor_probe.db")
         if os.path.exists(tmp):
             os.remove(tmp)
-        old = data_store.DB_PATH
-        data_store.DB_PATH = tmp
+        old = db.DB_PATH
+        db.DB_PATH = tmp
         try:
             data_store.init_db()
             data_store.upsert_etf_quote_ext("sh510300", [
@@ -94,7 +96,7 @@ class TestFactorLoading(unittest.TestCase):
             self.assertAlmostEqual(m["flow"]["2026-11-18"]["sh510300"], 5.0)
             self.assertAlmostEqual(m["market"]["2026-11-18"]["stock"], 100.0)
         finally:
-            data_store.DB_PATH = old
+            db.DB_PATH = old
             if os.path.exists(tmp):
                 os.remove(tmp)
 

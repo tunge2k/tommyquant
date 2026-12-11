@@ -9,7 +9,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import data_store  # noqa: E402
+import data_store
+import downloaders
+import db  # noqa: E402
 import paper_trading as pt  # noqa: E402
 
 ZERO_FEE = {
@@ -26,9 +28,9 @@ GRID_PARAMS = {
 class PaperTradingTest(unittest.TestCase):
 
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.init_db()
         pt._BARS_CACHE.update(ts=0.0, data={})
         self._patches = [
@@ -41,7 +43,7 @@ class PaperTradingTest(unittest.TestCase):
     def tearDown(self):
         for p in self._patches:
             p.stop()
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
 
     # ---------- 账户 ----------
     def test_create_account_inherits_fee_snapshot(self):

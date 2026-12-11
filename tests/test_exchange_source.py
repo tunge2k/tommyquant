@@ -9,6 +9,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import data_store
+import downloaders
+import db
 import exchange_source as es
 
 
@@ -80,11 +82,11 @@ class StoreTest(unittest.TestCase):
     """落库合并与因子读取"""
 
     def setUp(self):
-        self._old = data_store.DB_PATH
+        self._old = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.init_db()
-        conn = sqlite3.connect(data_store.DB_PATH)
+        conn = sqlite3.connect(db.DB_PATH)
         days = ["2026-11-10", "2026-11-11", "2026-11-12",
                 "2026-11-13", "2026-11-16", "2026-11-17"]
         conn.executemany(
@@ -95,7 +97,7 @@ class StoreTest(unittest.TestCase):
         self._days = days
 
     def tearDown(self):
-        data_store.DB_PATH = self._old
+        db.DB_PATH = self._old
 
     def test_upsert_merges_shares_and_nav(self):
         data_store.upsert_etf_share_daily(

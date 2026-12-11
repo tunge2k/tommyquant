@@ -18,7 +18,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import bt_best_state as bbs  # noqa: E402
-import data_store  # noqa: E402
+import data_store
+import downloaders
+import db  # noqa: E402
 
 
 def best_rec(value, metric="total_return", created="2026-11-28 10:00:00"):
@@ -149,14 +151,14 @@ class BuildStateTest(unittest.TestCase):
 
 class EnsureBestSavedTest(unittest.TestCase):
     def setUp(self):
-        self._old_path = data_store.DB_PATH
+        self._old_path = db.DB_PATH
         self._tmp = tempfile.mkdtemp()
-        data_store.DB_PATH = os.path.join(self._tmp, "t.db")
+        db.DB_PATH = os.path.join(self._tmp, "t.db")
         data_store.invalidate_stats()
         data_store.init_db()
 
     def tearDown(self):
-        data_store.DB_PATH = self._old_path
+        db.DB_PATH = self._old_path
         data_store.invalidate_stats()
 
     def _save(self, ret, settings=None):
