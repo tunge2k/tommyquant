@@ -83,6 +83,18 @@ if "--only" in sys.argv:
         print("--only 需要至少一个文件路径")
         ssh.close()
         sys.exit(2)
+    # 目录展开为其中全部 .py 文件 (如 --only ui pages)
+    _expanded = []
+    for _p in only:
+        if os.path.isdir(os.path.join(LOCAL_DIR, _p)):
+            _expanded += sorted(
+                os.path.relpath(os.path.join(_r, _f), LOCAL_DIR).replace("\\", "/")
+                for _r, _d, _fs in os.walk(os.path.join(LOCAL_DIR, _p))
+                if "__pycache__" not in _r
+                for _f in _fs if _f.endswith(".py"))
+        else:
+            _expanded.append(_p)
+    only = _expanded
     FILES = only
 
 print("=== 1. 上传更新文件%s ===" % (" (仅指定)" if only else ""))
