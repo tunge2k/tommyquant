@@ -236,6 +236,14 @@ def render(lang: str = "zh"):
         _ph = split.get("phase") or "holdout"
         st.caption(T(f"[{_ph}] 训练截止 {split.get('train_end')} / 回测起点 {split.get('test_start')}",
                      f"[{_ph}] train end {split.get('train_end')} / OOS start {split.get('test_start')}"))
+    # 成交口径提示: barrier=理想障碍价成交(乐观), close=触发日收盘成交(保守, 当前生产默认)
+    _fm = sim.get("fill_mode")
+    if _fm:
+        _fm_txt = {"barrier": "障碍价成交（理想化口径，收益偏乐观）",
+                   "close": "触发日收盘成交（保守口径，当前生产默认）",
+                   "next_open": "次日开盘成交（最保守口径）"}.get(_fm, _fm)
+        st.caption(T(f"成交口径: {_fm_txt}",
+                     f"Fill assumption: {_fm}"))
 
     if not res:
         st.warning(T("暂无训练结果。请先在容器内运行：",

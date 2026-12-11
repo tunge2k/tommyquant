@@ -69,8 +69,9 @@ TRAIL_TRIG = float(os.environ.get("ZT_ML_TRAIL_TRIG", "0.10"))  # 移动止损�
 TRAIL_PCT = float(os.environ.get("ZT_ML_TRAIL", "0.05"))   # 移动止损回撤幅度(相对前高)
 INIT_STOP = float(os.environ.get("ZT_ML_INIT_STOP", "0.06"))    # 启动前的保护止损
 MAX_HOLD = int(os.environ.get("ZT_ML_MAXHOLD", "0"))       # 最长持有交易日, 0=用 WINDOW
-# ---- issue #7 成交假设诊断开关（默认全关=现状, 只影响 sim 结算, 不碰训练/标签）----
-FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")   # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
+# ---- issue #7 成交假设诊断开关（2026-12-11 用户拍板: 生产默认改 close, 禁止理想障碍价成交;
+#      barrier 仅作历史口径复现用, 只影响 sim 结算, 不碰训练/标签）----
+FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "close")    # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
 LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"  # 止盈触发日封板→顺延下一可交易日按开盘成交
 COST_DIAG = os.environ.get("ZT_ML_COST_DIAG", "0") == "1"        # 打印实际生效 COST 口径 + 0.002/0.001 两档对照
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证

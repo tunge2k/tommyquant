@@ -53,6 +53,12 @@ ROTATE = os.environ.get("ZT_ML_ROTATE", "0") == "1"  # 排名换出默认关（�
 # 成交属乐观偏差仍亏 → 验收标准2不达标, 默认回退 0; 机制开关保留供后续实验。
 TP = float(os.environ.get("ZT_ML_TP", "0"))          # 0=维持 +10% 障碍, >UP 挂单放飞到 entry*(1+TP)
 TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0").split(",") if x.strip()]
+# ---- issue #7 成交口径（2026-12-11 用户拍板）----
+# 研究循环一律用 close(触发日收盘成交): barrier 是理想障碍价成交, 同模型年化 +132% vs
+# close −33%, 属不可成交的乐观口径, 不能用于择优/达标判定。显式钉住并写进实验行,
+# 避免将来改默认值导致历史实验不可比。
+FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "close")
+LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"
 
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]
@@ -718,7 +724,9 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                         ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
                         ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
                         ZT_ML_POS=POS, ZT_ML_EXIT=EXIT_MODE,
-                        ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"])
+                        ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
+                        ZT_ML_FILL_MODE=FILL_MODE,
+                        ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
                     name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
                             f"hold{cfg['minhold']} buf{cfg['buffer']} tp{cfg['tp']:.2f}")
                     log["round"] = len(log["experiments"]) + 1
@@ -734,7 +742,7 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                                featset=lb["featset"], window=lb["window"],
                                mode=lb["label"], up=lb["up"], dn=lb["dn"],
                                data=data, exit_mode=EXIT_MODE, rotate=int(ROTATE), **cfg,
-                               target_mode=TARGET_MODE,
+                               fill_mode=FILL_MODE, target_mode=TARGET_MODE,
                                daily_mean_ret=m.get("daily_mean_ret"),
                                excess_annual=m.get("excess_annual"),
                                excess_annual_ungated=m.get("excess_annual_ungated"),
@@ -877,7 +885,9 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
                ZT_ML_MINHOLD=best["minhold"], ZT_ML_BUFFER=best["buffer"],
                ZT_ML_POS=POS, ZT_ML_EXIT=best.get("exit_mode", EXIT_MODE),
                ZT_ML_ROTATE=int(best.get("rotate", int(ROTATE))),
-               ZT_ML_TP=best.get("tp", TP))
+               ZT_ML_TP=best.get("tp", TP),
+               ZT_ML_FILL_MODE=best.get("fill_mode", FILL_MODE),
+               ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
     if _run(["sim"], env) != 0:
         log["last_error"] = f"终判模拟失败: {tag}"
         _save(log)

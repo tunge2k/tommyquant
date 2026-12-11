@@ -315,16 +315,20 @@ class TestSimExecSwitches(unittest.TestCase):
     def _run(self, df, oos, rotate, tp_pct, up_pct=0.10, cooldown=0, entry_rank=0):
         tb = self.tb
         old = (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
-               tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK)
+               tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK,
+               tb.FILL_MODE)
         tb.ROTATE, tb.TP_PCT, tb.UP_PCT = rotate, tp_pct, up_pct
         tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N = 3, 0, 1
         tb.WINDOW, tb.GATE = 5, 0.0
         tb.COOLDOWN, tb.ENTRY_RANK = cooldown, entry_rank
+        # 本组用例只测执行开关, 不测成交假设; 钉 barrier 以免 need_bars 触发本地连库
+        tb.FILL_MODE = "barrier"
         try:
             return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
         finally:
             (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
-             tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK) = old
+             tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK,
+             tb.FILL_MODE) = old
 
     def _main_trades(self, tr):
         return [t for t in tr.itertuples() if t.sym == "sz000001"]
@@ -585,10 +589,13 @@ class TestSweep(unittest.TestCase):
         calls, real_read = [], tb._read_any
         tb._read_any = lambda s, p: (calls.append(1), real_read(s, p))[1]
         old = (tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD, tb.GATE, tb.ROTATE,
-               tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW)
+               tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW,
+               tb.FILL_MODE)
         tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD = 1, 0, 3
         tb.GATE, tb.ROTATE, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, True, 0, 0
         tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW = "fixed", 0.0, 5
+        # 钉 barrier: 本用例只测 ctx 复用与 CSV 字段, 不测成交假设
+        tb.FILL_MODE = "barrier"
         grid = {"topn": [1], "minhold": [3], "buffer": [0], "gate": [0.0],
                 "rotate": [1, 0], "cooldown": [0], "exit_mode": ["fixed"],
                 "trail_trig": [0.1], "trail_pct": [0.05], "init_stop": [0.06],
@@ -624,7 +631,8 @@ class TestSweep(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
         finally:
             (tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD, tb.GATE, tb.ROTATE,
-             tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW) = old
+             tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW,
+             tb.FILL_MODE) = old
             tb._read_any = real_read
 
     def test_grid_too_large_guard(self):
