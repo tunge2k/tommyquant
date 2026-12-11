@@ -79,7 +79,7 @@
 | `update_worker.py` | 361 | 后台常驻：自举、盘后补全、实时采样、任务消费 | `main` |
 | `doh_patch.py` | 72 | DNS over HTTPS 兜底 | `install` |
 | `deploy_update.py` / `deploy_to_nas.py` / `push_run.py` | — | NAS 部署与远端执行 | `--check` 仅验证 |
-| `zt_ml_tb.py` | — | ML 涨停前择时：数据集构建 / walk-forward 训练 / 组合模拟 | `build` `train` `sim` `cv` `feat` `all` |
+| `research/zt_ml_tb/` | — | ML 涨停前择时：数据集构建 / walk-forward 训练 / 组合模拟 | `build` `train` `sim` `cv` `feat` `all` |
 | `zt_ml_auto.py` | — | ML 研究自动循环：批次化标签配置、断点续跑、磁盘清理 | `--forever` `--once` |
 
 ---
@@ -97,12 +97,12 @@
   ├─ zt_daily_basic      估值/换手/流通市值
   └─ zt_market_daily     市场情绪（涨停家数/连板高度, T-1 口径）
         │
-        ▼  ① build（zt_ml_tb.py build）
+        ▼  ① build（research.zt_ml_tb build）
    特征工程 v1/v2/v3（量价行为 + 低位启动 + 涨停事件强度/估值分位/市场情绪）
    标签：连续 max_ret_w 或三重障碍（止盈 up% / 止损 dn% / w 日到期）
-        ▼  ② train（zt_ml_tb.py train）
+        ▼  ② train（research.zt_ml_tb train）
    LightGBM 回归 · walk-forward 滚动重训 · 75% 训练 / 25% 留出(12 日 purge)
-        ▼  ③ sim（zt_ml_tb.py sim）
+        ▼  ③ sim（research.zt_ml_tb sim）
    组合模拟：TopK 选股 + 障碍离场 + 排名缓冲换股 + 双边 0.2% 成本
    产出：日均净收益 / 年化 / 最大回撤 / 胜率 / 年换手
         ▼

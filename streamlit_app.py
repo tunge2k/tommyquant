@@ -77,6 +77,12 @@ with st.sidebar:
         st.caption(t('data_status'))
         st.caption(f"{_stats['symbols']} {t('zhi')}  ·  {_stats['bars']:,} bars")
         st.caption(f"{_stats['first_date']} ~ {_stats['last_date']}")
+        # 掘金源失效告警 (TODO_掘金 P1-1): 连续 3 日零成功 → 页面提示
+        _gmh = data_store.gm_source_health()
+        if not _gmh["ok"]:
+            st.warning(f"⚠️ 掘金数据源连续 {_gmh['fail_days']} 日无成功记录"
+                       f"（失败 {_gmh['fail_count']} 次），日线/分红补全已降级到"
+                       f"备用源，请检查 GM_TOKEN 或网络。")
     except Exception:
         st.caption(t('data_status'))
         st.caption("Worker loading..." if lang() == "en" else "Worker 自动补全中...")

@@ -3,6 +3,8 @@
 import json
 import numpy as np
 import pandas as pd
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import zt_ml_tb as tb
 
 ctx = tb._load_ctx()

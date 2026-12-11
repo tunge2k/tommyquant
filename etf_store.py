@@ -603,8 +603,10 @@ def gm_update_dividends(symbols: list[str]) -> int:
     批量接口全库单次请求约 0.3s (旧逐只要 60s+), 故每天全量拉取, 不做增量窗口。
     """
     from downloaders import _gm_source
+    from db import mark_gm_source
     gm = _gm_source()
     if gm is None or not gm.available():
+        mark_gm_source(False)
         return 0
     syms = [s for s in dict.fromkeys(symbols) if s]
     if not syms:
@@ -613,6 +615,7 @@ def gm_update_dividends(symbols: list[str]) -> int:
         events = gm.fetch_dividends_snapshot(syms)
     except Exception as e:
         print(f"[分红同步] 批量拉取失败: {e}", file=sys.stderr)
+        mark_gm_source(False)
         return 0
     want = set(syms)
     by_sym: dict[str, list] = {}
@@ -652,6 +655,8 @@ def gm_update_dividends(symbols: list[str]) -> int:
         conn.commit()
     finally:
         conn.close()
+    from db import mark_gm_source
+    mark_gm_source(True)
     if added:
         import data_store
         data_store.invalidate_stats()   # n_div 变化 → 因子/回测缓存自动失效
@@ -753,14 +758,18 @@ def gm_update_adj_factors() -> int:
     替代 _adjust_fund_splits 的启发式推断 (本期只做校验告警, 不改推断逻辑)。
     """
     from downloaders import _gm_source
+    from db import mark_gm_source
     gm = _gm_source()
     if gm is None or not gm.available():
+        mark_gm_source(False)
         return 0
     try:
         items = gm.fetch_instruments()
     except Exception:
+        mark_gm_source(False)
         return 0
     if not items:
+        mark_gm_source(False)
         return 0
     ts = datetime.now().isoformat(timespec="seconds")
     rows = [(it["symbol"], it.get("adj_factor"), it.get("sec_type"), ts)
@@ -775,6 +784,8 @@ def gm_update_adj_factors() -> int:
         conn.commit()
     finally:
         conn.close()
+    from db import mark_gm_source
+    mark_gm_source(True)
     return len(rows)
 
 def gm_adj_factor_map() -> dict[str, float]:

@@ -48,7 +48,7 @@ COPY rt_feed.py .
 COPY custom_strategy.py .
 COPY ml_limit_up.py .
 COPY ml_monitor.py .
-COPY zt_ml_tb.py .
+COPY research/zt_ml_tb ./research/zt_ml_tb
 COPY zt_ml_auto.py .
 COPY models ./models
 COPY world_map_countries.py .

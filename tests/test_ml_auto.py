@@ -230,7 +230,7 @@ class TestTbAlphaMetrics(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import zt_ml_tb as tb
+        import research.zt_ml_tb as tb
         cls.tb = tb
 
     def _mk(self):
@@ -280,9 +280,9 @@ class TestSimExecSwitches(unittest.TestCase):
         import numpy as np
         import pandas as pd
         cls.np, cls.pd = np, pd
-        import zt_ml_tb as tb
+        import research.zt_ml_tb as tb
         cls.tb = tb
-        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+        tb.sim._benchmark = lambda s, e: pd.Series(dtype=float)
 
     DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
              "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
@@ -314,21 +314,22 @@ class TestSimExecSwitches(unittest.TestCase):
 
     def _run(self, df, oos, rotate, tp_pct, up_pct=0.10, cooldown=0, entry_rank=0):
         tb = self.tb
-        old = (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
-               tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK,
-               tb.FILL_MODE)
-        tb.ROTATE, tb.TP_PCT, tb.UP_PCT = rotate, tp_pct, up_pct
-        tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N = 3, 0, 1
-        tb.WINDOW, tb.GATE = 5, 0.0
-        tb.COOLDOWN, tb.ENTRY_RANK = cooldown, entry_rank
+        cfg = tb.config
+        old = (cfg.ROTATE, cfg.TP_PCT, cfg.UP_PCT, cfg.MIN_HOLD, cfg.RANK_BUFFER,
+               cfg.TOP_N, cfg.WINDOW, cfg.GATE, cfg.COOLDOWN, cfg.ENTRY_RANK,
+               cfg.FILL_MODE)
+        cfg.ROTATE, cfg.TP_PCT, cfg.UP_PCT = rotate, tp_pct, up_pct
+        cfg.MIN_HOLD, cfg.RANK_BUFFER, cfg.TOP_N = 3, 0, 1
+        cfg.WINDOW, cfg.GATE = 5, 0.0
+        cfg.COOLDOWN, cfg.ENTRY_RANK = cooldown, entry_rank
         # 本组用例只测执行开关, 不测成交假设; 钉 barrier 以免 need_bars 触发本地连库
-        tb.FILL_MODE = "barrier"
+        cfg.FILL_MODE = "barrier"
         try:
             return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
         finally:
-            (tb.ROTATE, tb.TP_PCT, tb.UP_PCT, tb.MIN_HOLD, tb.RANK_BUFFER,
-             tb.TOP_N, tb.WINDOW, tb.GATE, tb.COOLDOWN, tb.ENTRY_RANK,
-             tb.FILL_MODE) = old
+            (cfg.ROTATE, cfg.TP_PCT, cfg.UP_PCT, cfg.MIN_HOLD, cfg.RANK_BUFFER,
+             cfg.TOP_N, cfg.WINDOW, cfg.GATE, cfg.COOLDOWN, cfg.ENTRY_RANK,
+             cfg.FILL_MODE) = old
 
     def _main_trades(self, tr):
         return [t for t in tr.itertuples() if t.sym == "sz000001"]
@@ -421,9 +422,9 @@ class TestSimTrailExit(unittest.TestCase):
         import numpy as np
         import pandas as pd
         cls.np, cls.pd = np, pd
-        import zt_ml_tb as tb
+        import research.zt_ml_tb as tb
         cls.tb = tb
-        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+        tb.sim._benchmark = lambda s, e: pd.Series(dtype=float)
 
     DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
              "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
@@ -457,23 +458,26 @@ class TestSimTrailExit(unittest.TestCase):
 
     def _run(self, df, oos, bars, max_hold=0):
         tb = self.tb
-        old = (tb.EXIT_MODE, tb.TRAIL_TRIG, tb.TRAIL_PCT, tb.INIT_STOP,
-               tb.MAX_HOLD, tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER,
-               tb.TOP_N, tb.WINDOW, tb.GATE, tb.TP_PCT, tb.COOLDOWN,
-               tb.ENTRY_RANK, tb._load_bars)
-        tb.EXIT_MODE = "trail"
-        tb.TRAIL_TRIG, tb.TRAIL_PCT, tb.INIT_STOP = 0.10, 0.05, 0.06
-        tb.MAX_HOLD, tb.ROTATE, tb.MIN_HOLD = max_hold, False, 3
-        tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW = 0, 1, 5
-        tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, 0.0, 0, 0
-        tb._load_bars = lambda a, b: bars
+        cfg = tb.config
+        old = (cfg.EXIT_MODE, cfg.TRAIL_TRIG, cfg.TRAIL_PCT, cfg.INIT_STOP,
+               cfg.MAX_HOLD, cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER,
+               cfg.TOP_N, cfg.WINDOW, cfg.GATE, cfg.TP_PCT, cfg.COOLDOWN,
+               cfg.ENTRY_RANK)
+        cfg.EXIT_MODE = "trail"
+        cfg.TRAIL_TRIG, cfg.TRAIL_PCT, cfg.INIT_STOP = 0.10, 0.05, 0.06
+        cfg.MAX_HOLD, cfg.ROTATE, cfg.MIN_HOLD = max_hold, False, 3
+        cfg.RANK_BUFFER, cfg.TOP_N, cfg.WINDOW = 0, 1, 5
+        cfg.GATE, cfg.TP_PCT, cfg.COOLDOWN, cfg.ENTRY_RANK = 0.0, 0.0, 0, 0
+        old_lb = tb.sim._load_bars
+        tb.sim._load_bars = lambda a, b: bars
         try:
             return tb._sim_once(gate=False, cost=0.0, data=df, oos=oos)
         finally:
-            (tb.EXIT_MODE, tb.TRAIL_TRIG, tb.TRAIL_PCT, tb.INIT_STOP,
-             tb.MAX_HOLD, tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER,
-             tb.TOP_N, tb.WINDOW, tb.GATE, tb.TP_PCT, tb.COOLDOWN,
-             tb.ENTRY_RANK, tb._load_bars) = old
+            (cfg.EXIT_MODE, cfg.TRAIL_TRIG, cfg.TRAIL_PCT, cfg.INIT_STOP,
+             cfg.MAX_HOLD, cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER,
+             cfg.TOP_N, cfg.WINDOW, cfg.GATE, cfg.TP_PCT, cfg.COOLDOWN,
+             cfg.ENTRY_RANK) = old
+            tb.sim._load_bars = old_lb
 
     def test_trail_activates_and_exits(self):
         """day2 收盘 peak=11.3 启动(当日不生效), day3 盘中 low 10.6 ≤ 11.3*0.95=10.735
@@ -560,9 +564,9 @@ class TestSweep(unittest.TestCase):
         import numpy as np
         import pandas as pd
         cls.np, cls.pd = np, pd
-        import zt_ml_tb as tb
+        import research.zt_ml_tb as tb
         cls.tb = tb
-        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+        tb.sim._benchmark = lambda s, e: pd.Series(dtype=float)
 
     def _mk(self):
         pd = self.pd
@@ -586,16 +590,17 @@ class TestSweep(unittest.TestCase):
         import tempfile
         tb = self.tb
         df, oos = self._mk()
-        calls, real_read = [], tb._read_any
-        tb._read_any = lambda s, p: (calls.append(1), real_read(s, p))[1]
-        old = (tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD, tb.GATE, tb.ROTATE,
-               tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW,
-               tb.FILL_MODE)
-        tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD = 1, 0, 3
-        tb.GATE, tb.ROTATE, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, True, 0, 0
-        tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW = "fixed", 0.0, 5
+        calls, real_read = [], tb.sim._read_any
+        tb.sim._read_any = lambda s, p: (calls.append(1), real_read(s, p))[1]
+        cfg = tb.config
+        old = (cfg.TOP_N, cfg.RANK_BUFFER, cfg.MIN_HOLD, cfg.GATE, cfg.ROTATE,
+               cfg.COOLDOWN, cfg.ENTRY_RANK, cfg.EXIT_MODE, cfg.TP_PCT,
+               cfg.WINDOW, cfg.FILL_MODE)
+        cfg.TOP_N, cfg.RANK_BUFFER, cfg.MIN_HOLD = 1, 0, 3
+        cfg.GATE, cfg.ROTATE, cfg.COOLDOWN, cfg.ENTRY_RANK = 0.0, True, 0, 0
+        cfg.EXIT_MODE, cfg.TP_PCT, cfg.WINDOW = "fixed", 0.0, 5
         # 钉 barrier: 本用例只测 ctx 复用与 CSV 字段, 不测成交假设
-        tb.FILL_MODE = "barrier"
+        cfg.FILL_MODE = "barrier"
         grid = {"topn": [1], "minhold": [3], "buffer": [0], "gate": [0.0],
                 "rotate": [1, 0], "cooldown": [0], "exit_mode": ["fixed"],
                 "trail_trig": [0.1], "trail_pct": [0.05], "init_stop": [0.06],
@@ -608,12 +613,13 @@ class TestSweep(unittest.TestCase):
                 outp = os.path.join(td, "s.csv")
                 ds = os.path.join(td, "ds.parquet")
                 df.to_parquet(ds)
-                old_data_parq = tb.DATA_PARQ
-                tb.DATA_PARQ = ds
+                cfg = tb.config
+                old_data_parq = cfg.DATA_PARQ
+                cfg.DATA_PARQ = ds
                 try:
                     self.assertEqual(tb.sweep(gp, oos, outp), 0)
                 finally:
-                    tb.DATA_PARQ = old_data_parq
+                    cfg.DATA_PARQ = old_data_parq
                 res = self.pd.read_csv(outp)
                 self.assertEqual(len(res), 2)
                 for col in ("exit_mode", "topn", "minhold", "buffer", "gate",
@@ -630,10 +636,10 @@ class TestSweep(unittest.TestCase):
                 # 性能硬要求: ctx 一次加载(数据集+OOS 各 1 次), 不随组合数翻倍
                 self.assertEqual(len(calls), 2)
         finally:
-            (tb.TOP_N, tb.RANK_BUFFER, tb.MIN_HOLD, tb.GATE, tb.ROTATE,
-             tb.COOLDOWN, tb.ENTRY_RANK, tb.EXIT_MODE, tb.TP_PCT, tb.WINDOW,
-             tb.FILL_MODE) = old
-            tb._read_any = real_read
+            (cfg.TOP_N, cfg.RANK_BUFFER, cfg.MIN_HOLD, cfg.GATE, cfg.ROTATE,
+             cfg.COOLDOWN, cfg.ENTRY_RANK, cfg.EXIT_MODE, cfg.TP_PCT,
+             cfg.WINDOW, cfg.FILL_MODE) = old
+            tb.sim._read_any = real_read
 
     def test_grid_too_large_guard(self):
         """>200 组: 读盘之前就报错退出(返回 1)"""
@@ -643,7 +649,7 @@ class TestSweep(unittest.TestCase):
         tb = self.tb
         grid = {k: [1, 2, 3] for k in ("topn", "minhold", "buffer", "gate", "rotate")}
         calls, real_ctx = [], tb._load_ctx
-        tb._load_ctx = lambda *a, **k: (calls.append(1), {})[1]
+        tb.sim._load_ctx = lambda *a, **k: (calls.append(1), {})[1]
         try:
             with tempfile.TemporaryDirectory() as td:
                 gp = os.path.join(td, "g.json")
@@ -653,7 +659,7 @@ class TestSweep(unittest.TestCase):
                                           os.path.join(td, "s.csv")), 1)
                 self.assertEqual(len(calls), 0)
         finally:
-            tb._load_ctx = real_ctx
+            tb.sim._load_ctx = real_ctx
 
 
 class TestSimFlowsAndFill(unittest.TestCase):
@@ -664,9 +670,9 @@ class TestSimFlowsAndFill(unittest.TestCase):
         import numpy as np
         import pandas as pd
         cls.np, cls.pd = np, pd
-        import zt_ml_tb as tb
+        import research.zt_ml_tb as tb
         cls.tb = tb
-        tb._benchmark = lambda s, e: pd.Series(dtype=float)
+        tb.sim._benchmark = lambda s, e: pd.Series(dtype=float)
 
     DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
              "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
@@ -701,24 +707,26 @@ class TestSimFlowsAndFill(unittest.TestCase):
     def _run(self, df, oos, bars, cost=0.002, fill_mode="barrier",
              limit_filter=False, exit_mode="fixed"):
         tb = self.tb
-        old = (tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW,
-               tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK, tb.UP_PCT,
-               tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars,
-               tb.EXIT_MODE)
-        tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER = False, 3, 0
-        tb.TOP_N, tb.WINDOW, tb.GATE = 1, 5, 0.0
-        tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK = 0.0, 0, 0
-        tb.UP_PCT, tb.DN_PCT = 0.10, 0.06
-        tb.FILL_MODE, tb.LIMIT_FILTER = fill_mode, limit_filter
-        tb.EXIT_MODE = exit_mode
-        tb._load_bars = lambda a, b: bars
+        cfg = tb.config
+        old = (cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER, cfg.TOP_N,
+               cfg.WINDOW, cfg.GATE, cfg.TP_PCT, cfg.COOLDOWN, cfg.ENTRY_RANK,
+               cfg.UP_PCT, cfg.DN_PCT, cfg.FILL_MODE, cfg.LIMIT_FILTER,
+               cfg.EXIT_MODE)
+        cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER = False, 3, 0
+        cfg.TOP_N, cfg.WINDOW, cfg.GATE = 1, 5, 0.0
+        cfg.TP_PCT, cfg.COOLDOWN, cfg.ENTRY_RANK = 0.0, 0, 0
+        cfg.UP_PCT, cfg.DN_PCT = 0.10, 0.06
+        cfg.FILL_MODE, cfg.LIMIT_FILTER = fill_mode, limit_filter
+        cfg.EXIT_MODE = exit_mode
+        old_lb = tb.sim._load_bars
+        tb.sim._load_bars = lambda a, b: bars
         try:
             return tb._sim_once(gate=False, cost=cost, data=df, oos=oos)
         finally:
-            (tb.ROTATE, tb.MIN_HOLD, tb.RANK_BUFFER, tb.TOP_N, tb.WINDOW,
-             tb.GATE, tb.TP_PCT, tb.COOLDOWN, tb.ENTRY_RANK, tb.UP_PCT,
-             tb.DN_PCT, tb.FILL_MODE, tb.LIMIT_FILTER, tb._load_bars,
-             tb.EXIT_MODE) = old
+            (cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER, cfg.TOP_N, cfg.WINDOW,
+             cfg.GATE, cfg.TP_PCT, cfg.COOLDOWN, cfg.ENTRY_RANK, cfg.UP_PCT,
+             cfg.DN_PCT, cfg.FILL_MODE, cfg.LIMIT_FILTER, cfg.EXIT_MODE) = old
+            tb.sim._load_bars = old_lb
 
     def _main_flows(self, out, side):
         return [f for f in out["flows"] if f["side"] == side]

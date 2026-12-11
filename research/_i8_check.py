@@ -13,8 +13,8 @@ def run(cmd):
     _, o, e = ssh.exec_command(cmd, timeout=60)
     return (o.read().decode("utf-8", "replace") + e.read().decode("utf-8", "replace")).strip()
 
-print("up_first 修复:", run("docker exec tommyquant sh -c 'grep -c up_first /app/zt_ml_tb.py'"))
-print("logic_ver(tb):", run("docker exec tommyquant sh -c 'grep -c LABEL_LOGIC_VER /app/zt_ml_tb.py'"))
+print("up_first 修复:", run("docker exec tommyquant sh -c 'grep -c up_first /app/research/zt_ml_tb/__init__.py'"))
+print("logic_ver(tb):", run("docker exec tommyquant sh -c 'grep -c LABEL_LOGIC_VER /app/research/zt_ml_tb/__init__.py'"))
 print("logic_ver(auto):", run("docker exec tommyquant sh -c 'grep -c logic_ver /app/zt_ml_auto.py'"))
 print("\n== zt_ml 进程 ==")
 print(run("""docker exec tommyquant python -X utf8 -c "

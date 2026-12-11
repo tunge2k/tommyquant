@@ -591,3 +591,51 @@ def macro_latest() -> dict:
     for s, src, d, v in rows:
         out.setdefault(s, {})[src] = (d, v)
     return out
+
+
+# ==================== 掘金数据源健康度 (失效告警) ====================
+
+def mark_gm_source(ok: bool) -> None:
+    """记录掘金数据源调用结果: 连续失败计数 + 当前连败起始日
+
+    ok=True 清零; ok=False 计数 +1, 起始日缺失时记为今天。
+    页面据此提示「掘金源连续 N 日无成功」(TODO_掘金 P1-1)。
+    """
+    now = datetime.now().isoformat(timespec="seconds")
+    if ok:
+        set_setting("gm_fail_count", "0")
+        set_setting("gm_fail_since", "")
+        return
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key='gm_fail_since'").fetchone()
+        if not row or not row[0]:
+            set_setting("gm_fail_since", now[:10])
+        try:
+            n = int(get_setting("gm_fail_count", "0") or 0) + 1
+        except ValueError:
+            n = 1
+        set_setting("gm_fail_count", str(n))
+    finally:
+        conn.close()
+
+
+def gm_source_health() -> dict:
+    """掘金源健康度: {ok, fail_count, fail_days}
+
+    fail_days = 当前连败起始日距今天数; >=3 视为「3 日零成功」需页面提示。
+    无失败记录返回 ok=True。
+    """
+    since = get_setting("gm_fail_since", "") or ""
+    if not since:
+        return {"ok": True, "fail_count": 0, "fail_days": 0}
+    try:
+        days = (datetime.now() - datetime.fromisoformat(since)).days
+    except ValueError:
+        days = 0
+    try:
+        count = int(get_setting("gm_fail_count", "0") or 0)
+    except ValueError:
+        count = 0
+    return {"ok": days < 3, "fail_count": count, "fail_days": max(days, 0)}

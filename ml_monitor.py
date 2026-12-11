@@ -248,7 +248,7 @@ def render(lang: str = "zh"):
     if not res:
         st.warning(T("暂无训练结果。请先在容器内运行：",
                      "No result yet. Run inside the container:"))
-        st.code("docker exec -it tommyquant python /app/zt_ml_tb.py all", language="bash")
+        st.code("docker exec -it tommyquant python -m research.zt_ml_tb all", language="bash")
         return
     if not sim:
         st.warning(T("该结果还没有组合回测（sim）数据，请等待自动循环跑完或手动执行 sim。",
@@ -339,7 +339,7 @@ def render(lang: str = "zh"):
                       "No trade log for the displayed result (old artifacts removed or sim not run)."))
             st.caption(T("为避免与上方指标混淆，不会拿其它实验的成交来充数。",
                          "Trades from other experiments are not shown here."))
-            st.code("docker exec -it tommyquant python /app/zt_ml_tb.py sim", language="bash")
+            st.code("docker exec -it tommyquant python -m research.zt_ml_tb sim", language="bash")
         else:
             st.caption(T(f"逐笔明细: {tname}", f"Trade log: {tname}"))
             trd["entry"] = trd["entry"].astype(str)
@@ -433,7 +433,7 @@ def render(lang: str = "zh"):
                      "Purged walk-forward CV inside train split (no peeking at OOS 25%)"))
         if not folds:
             st.info(T("尚未生成。运行下方命令后刷新：", "Not generated yet. Run:"))
-            st.code("docker exec -it tommyquant python /app/zt_ml_tb.py cv", language="bash")
+            st.code("docker exec -it tommyquant python -m research.zt_ml_tb cv", language="bash")
         else:
             ic = summ.get("ic") or {}
             t5 = summ.get("top5") or {}
@@ -463,13 +463,13 @@ def render(lang: str = "zh"):
                      "Plan only: python zt_ml_auto.py --plan"))
         st.markdown(T("**一键重跑（构建→75/25训练→组合模拟）**",
                       "**Full rerun (build → 75/25 train → sim)**"))
-        st.code("docker exec -it tommyquant python /app/zt_ml_tb.py all", language="bash")
+        st.code("docker exec -it tommyquant python -m research.zt_ml_tb all", language="bash")
         st.markdown(T("**Purged 滚动 K 折（训练集内部调参/稳健性）**",
                       "**Purged walk-forward CV (inside train split)**"))
-        st.code("docker exec -it tommyquant python /app/zt_ml_tb.py cv", language="bash")
+        st.code("docker exec -it tommyquant python -m research.zt_ml_tb cv", language="bash")
         st.markdown(T("**滚动重训（每 6 个月用最新数据重训一段）**",
                       "**Rolling retrain (6-month blocks)**"))
-        st.code("docker exec -it tommyquant python /app/zt_ml_tb.py roll", language="bash")
+        st.code("docker exec -it tommyquant python -m research.zt_ml_tb roll", language="bash")
         st.markdown(T("**后台运行并写入日志**", "**Run in background**"))
-        st.code("docker exec -d tommyquant sh -c 'cd /app && python zt_ml_tb.py all "
+        st.code("docker exec -d tommyquant sh -c 'cd /app && python -m research.zt_ml_tb all "
                 "> /app/data/zt_research/ml_tb.log 2>&1'", language="bash")

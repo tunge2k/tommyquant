@@ -1,0 +1,152 @@
+# -*- coding: utf-8 -*-
+"""涨停前择时 ML · 实验参数与路径常量 (从 zt_ml_tb.py 拆分, 行为不变)
+
+环境变量可覆盖的对照实验开关集中在此; 子模块 (build/features/train/sim) 一律
+从本模块读取, 保证实验口径单源。
+"""
+from __future__ import annotations
+
+import os
+
+
+import itertools
+import json
+import os
+import sqlite3
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
+OUT_DIR = os.path.dirname(DB)
+
+# ---- 实验参数（环境变量可覆盖, 用于标签/窗口/执行的对照实验）----
+TAG = os.environ.get("ZT_ML_TAG", "")                    # 输出后缀, 如 w10_cont
+WINDOW = int(os.environ.get("ZT_ML_WINDOW", "5"))        # 预测/持有窗口（交易日）
+LABEL_MODE = os.environ.get("ZT_ML_LABEL", "cont")       # cont=连续max_ret; triple=三重障碍
+FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+龙虎榜/涨停事件/估值/业绩
+UP_PCT = float(os.environ.get("ZT_ML_UP", "0.10"))       # 止盈阈值
+DN_PCT = float(os.environ.get("ZT_ML_DN", "0.06"))       # 止损阈值
+TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
+MIN_HOLD = int(os.environ.get("ZT_ML_MINHOLD", "3"))     # 排名轮换最短持有（交易日）
+RANK_BUFFER = int(os.environ.get("ZT_ML_BUFFER", "2"))   # 排名缓冲（新标的需高出几名）
+MONO = os.environ.get("ZT_ML_MONO", "0") == "1"          # 位置因子是否加单调约束
+TOP_N = int(os.environ.get("ZT_ML_TOPN", "5"))           # 组合持仓数
+GATE = float(os.environ.get("ZT_ML_GATE", "0.90"))       # 市场宽度门槛, <=0 表示关闭
+# ---- 执行层实验开关（2026-12-08 根因 B/C 修复, 只影响 sim 离场, 不碰训练/标签）----
+ROTATE = os.environ.get("ZT_ML_ROTATE",
+                        os.environ.get("ZT_ML_RANK_EXIT", "1")) == "1"  # 排名换出总开关, 0=关闭
+TP_PCT = float(os.environ.get("ZT_ML_TP", "0"))            # >0 放开止盈: 忽略预计算止盈离场,
+                                                           # 挂单跟踪 entry*(1+TP), 宽限 WINDOW 日
+COOLDOWN = int(os.environ.get("ZT_ML_COOLDOWN", "0"))      # 卖出后冷静期(交易日), 0=关闭
+ENTRY_RANK = int(os.environ.get("ZT_ML_ENTRY_RANK", "0"))  # 换入最高排名, 0=等于 TOP_N
+# ---- P12 移动止损（trail 模式, 2026-12-08: 兑现 max_ret 标签学到的信息, 去掉 +10% 封顶）----
+EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")          # fixed=原三重障碍 | trail=移动止损 |
+                                                           # ladder=移动止盈(阶梯回撤, 2026-12-10)
+# ---- 移动止盈 ladder（2026-12-10 用户口径: 达到目标后按回落卖出, 回落幅度与涨幅挂钩,
+#      涨5%回落1% / 涨10%回落3% / 涨20%回落7% → 拟合为 回落 = 峰值涨幅×0.4 − 1%）----
+LADDER_ARM = float(os.environ.get("ZT_ML_LADDER_ARM", "0.05"))     # 峰值涨幅≥5% 才启用移动止盈
+LADDER_SLOPE = float(os.environ.get("ZT_ML_LADDER_SLOPE", "0.4"))  # 回落比例斜率
+LADDER_BASE = float(os.environ.get("ZT_ML_LADDER_BASE", "0.01"))   # 回落比例基数
+TRAIL_TRIG = float(os.environ.get("ZT_ML_TRAIL_TRIG", "0.10"))  # 移动止损启动阈值(相对入场价涨幅)
+TRAIL_PCT = float(os.environ.get("ZT_ML_TRAIL", "0.05"))   # 移动止损回撤幅度(相对前高)
+INIT_STOP = float(os.environ.get("ZT_ML_INIT_STOP", "0.06"))    # 启动前的保护止损
+MAX_HOLD = int(os.environ.get("ZT_ML_MAXHOLD", "0"))       # 最长持有交易日, 0=用 WINDOW
+# ---- issue #7 成交假设诊断开关（2026-12-11 用户拍板: 生产默认改 close, 禁止理想障碍价成交;
+#      barrier 仅作历史口径复现用, 只影响 sim 结算, 不碰训练/标签）----
+FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "close")    # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
+LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"  # 止盈触发日封板→顺延下一可交易日按开盘成交
+COST_DIAG = os.environ.get("ZT_ML_COST_DIAG", "0") == "1"        # 打印实际生效 COST 口径 + 0.002/0.001 两档对照
+PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
+VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
+TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
+# 标签生成逻辑版本: 2 = UP/DN/OP 首触修复（2026-12-09, 旧版按最后触碰记录,
+# triple 的 ret_tb/exit_price 系统性乐观）。meta 低于此版本的数据集必须重建。
+LABEL_LOGIC_VER = 2
+
+_SFX = f"_{TAG}" if TAG else ""
+DATA_PARQ = (os.environ.get("ZT_ML_DATA")
+             or f"{OUT_DIR}/ml_tb_dataset{_SFX}.parquet")   # 可指定外部数据集复用
+OOS_PARQ = f"{OUT_DIR}/ml_tb_oos{_SFX}.parquet"
+RESULT = f"{OUT_DIR}/ml_tb_result{_SFX}.json"
+ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll{_SFX}.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
+CV_RESULT = f"{OUT_DIR}/ml_cv_result{_SFX}.json"   # 训练集内部 Purged 滚动 K 折, 独立落盘
+STATUS = f"{OUT_DIR}/ml_tb_status.json"            # 进度文件共用, 界面实时观察
+EQUITY = f"{OUT_DIR}/ml_tb_equity{_SFX}.csv"
+TRADES = f"{OUT_DIR}/ml_tb_trades{_SFX}.csv"       # 回测逐笔交易明细（含价格/股数/盈亏/原因）
+MODEL = f"{OUT_DIR}/ml_tb_model{_SFX}.txt"
+META = f"{OUT_DIR}/ml_tb_meta{_SFX}.json"
+
+START_DATE = "2005-01-01"     # 数据起点（早期市场结构差异过大）
+FIRST_TEST_YEAR = 2014        # 样本外评估起始年（walk-forward 模式）
+TRAIN_RATIO = 0.75            # 75% 时间训练 / 25% 回测（用户口径）
+CV_FOLDS = 5                  # 训练集内部 Purged 滚动 K 折的折数
+CV_PURGE = 12                 # purge 下限: 每折验证集前至少留 12 个交易日, 防标签重叠泄漏
+
+
+
+COST = float(os.environ.get("ZT_ML_COST", "0.002"))   # 单边成本（佣金+印花+滑点）
+COST_SENS = [float(x) for x in os.environ.get("ZT_ML_COST_SENS", "").split(",")
+             if x.strip()]        # 成本敏感性扫描档位(单边), 如 ZT_ML_COST_SENS=0.0015,0.002,0.003
+MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
+
+# 与引擎对齐的可得特征（训练/推理同口径）
+# 预筛(§6.6): 已剔除 is_star（is_main==1 后恒 0）与 log_close（与 ma*_dev 共线）。
+FEATURES_V1 = [
+    "pct", "pct_lag", "ret_5", "ret_10", "ret_20", "ret_60", "ret_120", "ret_250",
+    "amp", "amp5", "amp20", "amp_ratio",
+    "ma5_dev", "ma10_dev", "ma20_dev", "ma60_dev", "ma120_dev",
+    "ma20_slope5", "ma60_slope", "max_dd_250",
+    "vol5", "vol20", "vol60", "vol_ratio_5_20", "vol_ratio_20_60",
+    "turn", "turn5", "turn20", "turn_ratio", "turn5_ratio",
+    "volume_ratio", "vol_ma5_ratio",
+    "high60_dist", "low60_dist", "pos60", "range20",
+    "up_days20", "limit20", "limit60",
+    "log_cap",
+    # ---- 量价行为/形态因子（2026-12 新增, 参考 Alpha101 子集与公开研报方向）----
+    "close_pos", "upper_shadow", "lower_shadow", "gap", "vwap_dev",
+    "amount_ratio5", "log_amount20", "turn_cv20",
+    "big_up20", "limit_fail20", "down_vol20", "ret_skew20",
+    "ma5_ma20_spread", "new_high20_dist",
+    # ---- 低位启动特征（§6.5: 低位 / 缩量 / 均线粘合 / 底部抬高）----
+    "pos120", "ma_spread", "higher_low20",
+    # ---- 量比 × 换手 × 位置（用户经验规则; 经单因子IC筛选后仅留 vr5/vp_state）----
+    # 已剔除: first_surge(与 vr5 代数等价)、turn_accel(IC≈0)、low_pos(与 pos120 共线)
+    "vr5", "vp_state",
+]
+
+# v2 扩展特征: 涨停事件强度 / 估值与换手分位 / 市场情绪
+# 注: zt_toplist / zt_express / zt_forecast 的代码字段在库中为空, 无法按股票关联, 暂不纳入
+FEATURES_V2 = [
+    "streak", "one_price20", "lu_cnt20", "lu_cnt60", "first_board20", "high_streak20",
+    "pe_rank", "pb_rank", "mv_rank", "turn_rank", "turn_z20",
+    "env_up_z20", "env_star_ratio",
+]
+
+# v3 扩展特征: 首板回调 / Alpha158 衍生 / 炸板率等情绪指标
+# 来源: 华安证券《涨停板背后的Alpha: 首板回调策略》(2026-03)、Qlib Alpha158 因子集
+FEATURES_V3 = [
+    "days_since_lu", "lu_ret_since", "lu_turn_ratio", "lu_amt_ratio",
+    "days_since_high20", "rsvr20", "sumd20", "vstd20",
+    "env_fail_ratio", "env_fail_ma5", "env_up_chg3",
+]
+_V2_SETS = ("v2", "v3")
+# v4（issue #6）: 放巨量极端事件因子。诊断集 = 全部 6 个候选（feat 单因子 IC 用）;
+# 模型集 = V1 + 通过筛选的因子（|ic_ret|>=0.02 且十分位单调一致, 与 vr5/volume_ratio
+# 相关 ≤0.9; 筛选结论见容器 data/zt_research/vol_spike_ic.json 与 issue #6 回复）。
+VOL_SPIKE_ALL = ["vol_spike5", "vol_spike20", "amt_spike20",
+                 "vol_spike_x_ret", "vol_spike_x_pos", "limit_up_spike"]
+FEATURES_V4 = FEATURES_V1 + [
+    f for f in os.environ.get("ZT_ML_V4_EXTRA", "").split(",") if f.strip()]
+FEATURES = (FEATURES_V1
+            + (FEATURES_V2 if FEATSET in _V2_SETS else [])
+            + (FEATURES_V3 if FEATSET == "v3" else [])
+            + (FEATURES_V4 if FEATSET == "v4" else []))
+
+# 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
+MONO_DOWN = [
+    "pos60", "pos120", "high60_dist", "low60_dist", "new_high20_dist",
+    "ma60_dev", "ma120_dev", "ret_60", "ret_120", "ret_250",
+]

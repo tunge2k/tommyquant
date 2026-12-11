@@ -11,11 +11,11 @@ export ZT_ML_TAG=w30_u20_d10_triple_v1 ZT_ML_WINDOW=30 ZT_ML_UP=0.2 ZT_ML_DN=0.1
 export ZT_ML_LABEL=triple ZT_ML_FEATSET=v1 ZT_ML_PHASE=val
 export ZT_ML_EXIT=fixed ZT_ML_ROTATE=0 ZT_ML_TP=0 PYTHONIOENCODING=utf-8
 echo "I8_BUILD_START $(date)"
-python -X utf8 zt_ml_tb.py build
+python -X utf8 -m research.zt_ml_tb build
 echo "I8_BUILD_DONE rc=$?"
-python -X utf8 zt_ml_tb.py train
+python -X utf8 -m research.zt_ml_tb train
 echo "I8_TRAIN_DONE rc=$?"
-python -X utf8 zt_ml_tb.py sim
+python -X utf8 -m research.zt_ml_tb sim
 echo "I8_SIM_DONE rc=$?"
 echo "I8_ALL_DONE $(date)"
 """

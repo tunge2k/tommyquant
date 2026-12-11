@@ -197,8 +197,10 @@ def gm_update_bars(symbols: list[str], kind: str, start: str, end: str) -> dict[
     口径: 个股前复权 (adjust=1, 与库内 akshare qfq 一致); ETF 不复权
     (adjust=0, 与库内新浪原值一致)。不可用/失败返回空字典, 由调用方降级。
     """
+    from db import mark_gm_source
     gm = _gm_source()
     if gm is None or not gm.available():
+        mark_gm_source(False)
         return {}
     syms = [s for s in dict.fromkeys(symbols) if s]
     if not syms:
@@ -207,9 +209,13 @@ def gm_update_bars(symbols: list[str], kind: str, start: str, end: str) -> dict[
     try:
         rows = gm.fetch_daily_bars_bulk(syms, kind, start, end)
     except Exception:
+        mark_gm_source(False)
         return {}
     if not rows:
+        mark_gm_source(False)
         return {}
+    from db import mark_gm_source as _mark_ok
+    _mark_ok(True)          # 拉取成功即视为源健康 (后续过滤为空只是无缺口)
     buckets: dict[str, list] = {}
     for r in rows:
         if not r.get("date") or not r.get("close"):

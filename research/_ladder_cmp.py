@@ -9,6 +9,8 @@ os.environ.update({
     "ZT_ML_LABEL": "triple", "ZT_ML_FEATSET": "v1",
     "ZT_ML_ROTATE": "0", "ZT_ML_TP": "0", "ZT_ML_PHASE": "val",
 })
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import zt_ml_tb as tb  # noqa: E402
 
 ctx = tb._load_ctx()

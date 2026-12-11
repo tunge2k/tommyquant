@@ -10,6 +10,8 @@ import os
 import numpy as np
 import pandas as pd
 
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import zt_ml_tb as tb
 
 OUT = os.path.join(tb.OUT_DIR, "fill_assumption_diag.json")
@@ -17,7 +19,7 @@ RESULT = tb.RESULT
 
 
 def run(fill_mode="barrier", limit_filter=False, cost=None, gate=False):
-    tb.FILL_MODE, tb.LIMIT_FILTER = fill_mode, limit_filter
+    tb.config.FILL_MODE, tb.config.LIMIT_FILTER = fill_mode, limit_filter
     c = tb.COST if cost is None else cost
     out, eq, dates, tr = tb._sim_ctx(tb_ctx, gate=gate, cost=c)
     return out, eq, tr
