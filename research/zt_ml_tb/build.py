@@ -82,6 +82,33 @@ def _status(**kw):
 
 
 
+def _label_prices(E, UP, DN, UPO, OP, CL, up_pct, dn_pct):
+    """三重障碍结算价（LABEL_LOGIC_VER=3）: 返回 (ret_tb, exit_price)。
+
+    - 止盈先触: 成交价 = max(止盈触发日开盘价, 障碍价)。跳空高开直接越过障碍价时
+      按开盘价成交（高于障碍价）；旧版一律记障碍价, 会使该日成交价低于当日最低价,
+      违反「成交价 ∈ [最低价, 最高价]」的可验证约束。
+    - 止损先触: 成交价 = min(止损触发日开盘价, 止损价)。跳空低开穿越时按开盘价成交。
+    - 都没触: 窗口末收盘价。
+    - UP==DN 且都触发: 归入止损（保守）。
+
+    E=入场开盘价; UP/DN=窗口内首次触发止盈/止损的序号(9=未触发);
+    UPO/OP=对应触发日开盘价; CL=窗口末收盘价。
+    """
+    up_mask = (UP < DN)
+    dn_mask = ((DN < UP) | ((UP == DN) & (UP < 9)))
+    stop_px = np.minimum(OP, E * (1 - dn_pct))
+    tp_px = np.where(np.isnan(UPO), E * (1 + up_pct),
+                      np.maximum(UPO, E * (1 + up_pct)))
+    exit_price = np.where(up_mask, tp_px, np.where(dn_mask, stop_px, CL))
+    # 止损日开盘价缺失(停牌等): 用止损价保守成交, 与 ret_tb 口径保持一致
+    exit_price = np.where(dn_mask & np.isnan(stop_px), E * (1 - dn_pct), exit_price)
+    ret_tb = np.where(up_mask, tp_px / E - 1,
+              np.where(dn_mask, -dn_pct, CL / E - 1))
+    ret_tb = np.where(dn_mask & ~np.isnan(stop_px), stop_px / E - 1, ret_tb)
+    return ret_tb, exit_price
+
+
 def build():
     t0 = time.time()
     _status(running=True, stage="build", progress=5, message="读取研究库行情")
@@ -270,6 +297,7 @@ def build():
     UP = np.full(n, 9, dtype="int8")
     DN = np.full(n, 9, dtype="int8")
     OP = np.full(n, np.nan, dtype="float32")
+    UPO = np.full(n, np.nan, dtype="float32")   # 止盈触发日开盘价（跳空高开穿越用）
     LIMF = np.zeros(n, dtype="int8")
     BAD = (np.abs(df["pct"].to_numpy(dtype="float64")) > 11.5)
     hi_max = np.full(n, np.nan, dtype="float64")   # 连续标签: 窗口内最高价
@@ -287,6 +315,7 @@ def build():
         UP[up_first] = k
         DN[dn_first] = k
         OP[dn_first] = op[dn_first]
+        UPO[up_first] = op[up_first]
         LIMF |= g["limit_up"].shift(-k).fillna(0).to_numpy(dtype="int8")
         # 主板单日涨跌不可能超过 11.5%, 超出即为拆股/复权异常, 丢弃该样本
         BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
@@ -294,13 +323,8 @@ def build():
     df["bad_adj"] = BAD.astype("int8")
     CL = g["close"].shift(-W).to_numpy(dtype="float64")   # 窗口末收盘（到期价）
 
-    ret_tb = np.where(UP < DN, UP_PCT,
-              np.where((DN < UP) | ((UP == DN) & (UP < 9)), -DN_PCT,
-                       CL / E - 1))
-    # 止损跳空低开: 按开盘价成交更保守
-    dn_mask = ((DN < UP) | ((UP == DN) & (UP < 9)))
-    stop_px = np.minimum(OP, E * (1 - DN_PCT))
-    ret_tb = np.where(dn_mask & ~np.isnan(stop_px), stop_px / E - 1, ret_tb)
+    # 三重障碍结算（止盈跳空高开按开盘价 / 止损跳空低开按开盘价）
+    ret_tb, exit_price = _label_prices(E, UP, DN, UPO, OP, CL, UP_PCT, DN_PCT)
     max_ret = hi_max / E - 1
 
     df["entry_open"] = E
@@ -309,10 +333,6 @@ def build():
     df["label_ret"] = max_ret if LABEL_MODE == "cont" else ret_tb
     df["days_held"] = np.where(np.minimum(UP, DN) < 9, np.minimum(UP, DN), W)
     df["fut_limit"] = LIMF
-    exit_price = np.where(UP < DN, E * (1 + UP_PCT),
-                  np.where(dn_mask, stop_px, CL))
-    # 止损日开盘价缺失(停牌等): 用止损价保守成交, 与 ret_tb 口径保持一致
-    exit_price = np.where(dn_mask & np.isnan(stop_px), E * (1 - DN_PCT), exit_price)
     df["exit_price"] = exit_price
     df["entry_date"] = g["date"].shift(-1)
     df["exit_date"] = g["date"].shift(-W)

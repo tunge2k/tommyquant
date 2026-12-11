@@ -54,17 +54,24 @@ TRAIL_TRIG = float(os.environ.get("ZT_ML_TRAIL_TRIG", "0.10"))  # 移动止损�
 TRAIL_PCT = float(os.environ.get("ZT_ML_TRAIL", "0.05"))   # 移动止损回撤幅度(相对前高)
 INIT_STOP = float(os.environ.get("ZT_ML_INIT_STOP", "0.06"))    # 启动前的保护止损
 MAX_HOLD = int(os.environ.get("ZT_ML_MAXHOLD", "0"))       # 最长持有交易日, 0=用 WINDOW
-# ---- issue #7 成交假设诊断开关（2026-12-11 用户拍板: 生产默认改 close, 禁止理想障碍价成交;
-#      barrier 仅作历史口径复现用, 只影响 sim 结算, 不碰训练/标签）----
-FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "close")    # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
+# ---- 成交口径（2026-12-12 用户拍板: 正式口径回到 barrier「触发价即成交」）----
+# barrier   = 触发价即成交: 等价于把限价单提前挂在障碍价上, 电脑自动下单触发即成交
+# close     = 触发日收盘成交（已废弃: 已触发却要等收盘才卖, 与现实不符）
+# next_open = 次日开盘成交（已废弃: 已触发却拖到次日, 与现实不符）
+# 可验证约束: 任何一笔成交价必须落在当日 [最低价, 最高价] 内, 越界即视为回测错误。
+# 跳空处理: 止盈跳空高开按 max(开盘价, 障碍价); 止损跳空低开按 min(开盘价, 止损价)。
+# 滑点: COST 单边固定费率近似（佣金+印花+滑点）, 买卖各扣一次; 档位级模型待议。
+FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")  # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
 LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"  # 止盈触发日封板→顺延下一可交易日按开盘成交
 COST_DIAG = os.environ.get("ZT_ML_COST_DIAG", "0") == "1"        # 打印实际生效 COST 口径 + 0.002/0.001 两档对照
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
-# 标签生成逻辑版本: 2 = UP/DN/OP 首触修复（2026-12-09, 旧版按最后触碰记录,
-# triple 的 ret_tb/exit_price 系统性乐观）。meta 低于此版本的数据集必须重建。
-LABEL_LOGIC_VER = 2
+# 标签生成逻辑版本: 3 = 止盈跳空高开按开盘价成交（2026-12-12, 旧版一律记障碍价,
+# 使跳空高开日的成交价低于当日最低价, 违反「成交价∈[最低价,最高价]」约束）。
+# 2 = UP/DN/OP 首触修复（2026-12-09, 旧版按最后触碰记录, triple 的 ret_tb/exit_price
+# 系统性乐观）。meta 低于此版本的数据集必须重建。
+LABEL_LOGIC_VER = 3
 
 _SFX = f"_{TAG}" if TAG else ""
 DATA_PARQ = (os.environ.get("ZT_ML_DATA")

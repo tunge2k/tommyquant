@@ -62,7 +62,7 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=2,
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=3,
                                label="triple", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb["featset"] = "v1"
@@ -73,13 +73,13 @@ class TestHelpers(unittest.TestCase):
                                label="triple", featset="v1"), f)
             self.assertFalse(auto._meta_ok(meta, lb))
             lb["featset"] = "v2"
-            # 首触修复前数据集(logic_ver 缺失或 <2) → 一律重建
+            # 首触修复前(logic_ver 缺失或 <2) / 止盈跳空修正前(<3) → 一律重建
             with open(meta, "w", encoding="utf-8") as f:
                 json.dump(dict(window=10, up=0.08, dn=0.05, purge=12,
                                label="triple", featset="v2"), f)
             self.assertFalse(auto._meta_ok(meta, lb))
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=2,
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=3,
                                label="triple", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
 
@@ -89,7 +89,7 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=20, up=0.10, dn=0.06, purge=20, logic_ver=2,
+                json.dump(dict(window=20, up=0.10, dn=0.06, purge=20, logic_ver=3,
                                label="cont", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb2 = dict(lb, up=0.15, dn=0.08)
@@ -812,6 +812,77 @@ class TestSimFlowsAndFill(unittest.TestCase):
         self.assertEqual(len(sells), 1)
         self.assertEqual(sells[0]["reason"], "止损")
         self.assertLess(sells[0]["ret"], -0.05)
+
+
+class TestLabelFillPrices(unittest.TestCase):
+    """build._label_prices: 三重障碍结算价（LABEL_LOGIC_VER=3 跳空口径）"""
+
+    def setUp(self):
+        import numpy as np
+        from research.zt_ml_tb import build
+        self.np = np
+        self.build = build
+
+    def _prices(self, E, UP, DN, UPO, OP, CL, up_pct=0.10, dn_pct=0.06):
+        np = self.np
+        return self.build._label_prices(
+            np.array(E, dtype="float64"),
+            np.array(UP, dtype="int8"),
+            np.array(DN, dtype="int8"),
+            np.array(UPO, dtype="float64"),
+            np.array(OP, dtype="float64"),
+            np.array(CL, dtype="float64"),
+            up_pct, dn_pct)
+
+    def test_take_profit_normal_touch(self):
+        """正常上涨触及止盈: 成交价 = 障碍价"""
+        ret, xp = self._prices([10.0], [2], [9], [10.2], [float("nan")], [9.8])
+        self.assertAlmostEqual(float(xp[0]), 11.0, places=6)   # 10*(1+10%)
+        self.assertAlmostEqual(float(ret[0]), 0.10, places=6)
+
+    def test_take_profit_gap_up_uses_open(self):
+        """跳空高开越过止盈: 成交价 = max(开盘价, 障碍价) = 开盘价, 且不早于当日最低价"""
+        # 入场 10, 止盈障碍 11.0, 触发日开盘 12.8 (当日最低 12.5, 最高 13.1)
+        ret, xp = self._prices([10.0], [2], [9], [12.8], [float("nan")], [12.9])
+        self.assertAlmostEqual(float(xp[0]), 12.8, places=6)
+        self.assertAlmostEqual(float(ret[0]), 0.28, places=6)
+
+    def test_stop_loss_gap_down_uses_open(self):
+        """跳空低开跌破止损: 成交价 = min(开盘价, 止损价) = 开盘价"""
+        # 入场 10, 止损障碍 9.4, 触发日开盘 9.1 (当日最高 9.2)
+        ret, xp = self._prices([10.0], [9], [2], [float("nan")], [9.1], [9.2])
+        self.assertAlmostEqual(float(xp[0]), 9.1, places=6)
+        self.assertAlmostEqual(float(ret[0]), -0.09, places=6)
+
+    def test_expiry_uses_window_close(self):
+        """都没触: 按窗口末收盘成交"""
+        ret, xp = self._prices([10.0], [9], [9], [float("nan")], [float("nan")], [10.4])
+        self.assertAlmostEqual(float(xp[0]), 10.4, places=6)
+        self.assertAlmostEqual(float(ret[0]), 0.04, places=6)
+
+    def test_tie_goes_to_stop_loss(self):
+        """同日止盈止损: 归入止损（保守）"""
+        ret, xp = self._prices([10.0], [3], [3], [10.5], [float("nan")], [10.0])
+        self.assertAlmostEqual(float(xp[0]), 9.4, places=6)
+
+    def test_fill_price_within_day_range(self):
+        """可验证约束: 成交价必须落在当日 [最低价, 最高价] 内"""
+        np = self.np
+        # 三个样本: 正常触涨 / 跳空高开触涨 / 跳空低开触跌
+        E = [10.0, 10.0, 10.0]
+        UP = [2, 2, 9]
+        DN = [9, 9, 2]
+        UPO = [10.2, 12.8, float("nan")]
+        OP = [float("nan"), float("nan"), 9.1]
+        CL = [9.8, 12.9, 9.2]
+        day_low = [10.0, 12.5, 9.0]
+        day_high = [11.5, 13.1, 9.2]
+        _, xp = self._prices(E, UP, DN, UPO, OP, CL)
+        for i in range(3):
+            self.assertGreaterEqual(float(xp[i]), day_low[i] - 1e-9,
+                                    f"样本{i} 成交价低于当日最低价")
+            self.assertLessEqual(float(xp[i]), day_high[i] + 1e-9,
+                                 f"样本{i} 成交价高于当日最高价")
 
 
 if __name__ == "__main__":

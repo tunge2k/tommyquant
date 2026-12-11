@@ -53,11 +53,12 @@ ROTATE = os.environ.get("ZT_ML_ROTATE", "0") == "1"  # 排名换出默认关（�
 # 成交属乐观偏差仍亏 → 验收标准2不达标, 默认回退 0; 机制开关保留供后续实验。
 TP = float(os.environ.get("ZT_ML_TP", "0"))          # 0=维持 +10% 障碍, >UP 挂单放飞到 entry*(1+TP)
 TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0").split(",") if x.strip()]
-# ---- issue #7 成交口径（2026-12-11 用户拍板）----
-# 研究循环一律用 close(触发日收盘成交): barrier 是理想障碍价成交, 同模型年化 +132% vs
-# close −33%, 属不可成交的乐观口径, 不能用于择优/达标判定。显式钉住并写进实验行,
-# 避免将来改默认值导致历史实验不可比。
-FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "close")
+# ---- 成交口径（2026-12-12 用户拍板: 正式口径回到 barrier「触发价即成交」）----
+# barrier = 触发价即成交: 等价于把限价单提前挂在障碍价上, 电脑自动下单触发即成交,
+# 与现实相符; close/next_open 已废弃(已触发却要等收盘/次日才卖, 与现实不符)。
+# 显式钉住并写进实验行, 避免将来改默认值导致历史实验不可比。
+# 注意: 2026-12-12 之前的历史实验行是在 close 口径下跑的, 与新口径不可直接横向比较。
+FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")
 LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"
 
 # ---- 自动扩展的配置池 ----
@@ -140,7 +141,9 @@ def _meta_ok(meta: str, lb: dict) -> bool:
             return False
         # 2026-12-09 首触修复: UP/DN/OP 旧版按窗口内最后触碰记录, triple 的
         # ret_tb/exit_price 系统性乐观(实测每笔 +3.1pp)。logic_ver<2 的数据集一律重建。
-        if int(m.get("logic_ver", 1)) < 2:
+        # 2026-12-12 止盈跳空高开修正: 旧版一律记障碍价, 跳空高开日成交价会低于当日
+        # 最低价, 违反「成交价∈[最低价,最高价]」约束。logic_ver<3 的数据集一律重建。
+        if int(m.get("logic_ver", 1)) < 3:
             return False
         return True
     except Exception:
