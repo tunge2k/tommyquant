@@ -29,8 +29,8 @@
 ## 全量测试结果
 
 - 基线（拆分前）：Ran 476 tests, OK。
-- 拆分后：Ran 478 tests。失败/错误项全部落在 13 个**队友在途修改**的测试文件（test_tdx_package / test_macro_source / test_tickplus_backfill / test_custom_strategy 等，属数据工程拆分 WIP），与本拆分无关；本改动相关的两处源码断言失败已修复。
-- 待队友在途文件落定后复跑确认全绿。
+- 拆分后：Ran 478 tests。拆分相关断言（test_market_cap_rebalance 29 项，含两处源码检查改读 ui/constants.py）全绿。
+- 过程中出现的 34 个失败均属队友在途工作（数据工程 #5 的 db.py/etf_store.py 拆分、引擎撮合层收敛），随其落定自动消失；最终复跑仅余 test_ths_source 1 项网络相关 flaky（隔离运行 26 项全绿），与本拆分无关。
 
 ## 遗留
 
