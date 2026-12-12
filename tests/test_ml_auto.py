@@ -16,6 +16,33 @@ class TestConfigPool(unittest.TestCase):
         self.assertEqual(auto.TP, 0.0)
         self.assertEqual(len(auto.EXEC_GRID), 8 * len(auto.TP_GRID))
 
+    def test_research_rotate_default_off(self):
+        """问题2 诊断结论: 研究层 config.ROTATE 默认必须关闭, 与生产 zt_ml_auto.ROTATE 对齐。
+
+        holdout 段 (2021-08~2026-12) 逐年重跑显示 rotate1 6/6 年全部跑输 rotate0
+        (全段年化 0.0784 vs 0.1859), 机制是排名换出把 +20% 止盈截断成 +1.17% 小赚。
+        研究层默认值与生产不一致会造成误用, 故钉死为关。
+        """
+        import importlib.util
+        from research.zt_ml_tb import config as cfg
+        path = cfg.__file__
+        old_env = {k: os.environ.pop(k) for k in
+                   ("ZT_ML_ROTATE", "ZT_ML_RANK_EXIT") if k in os.environ}
+        try:
+            spec = importlib.util.spec_from_file_location("_cfg_probe", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self.assertFalse(mod.ROTATE, "研究层 ROTATE 默认应为关闭")
+            # 环境变量仍可显式打开（实验用）
+            os.environ["ZT_ML_ROTATE"] = "1"
+            spec = importlib.util.spec_from_file_location("_cfg_probe2", path)
+            mod2 = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod2)
+            self.assertTrue(mod2.ROTATE, "ZT_ML_ROTATE=1 仍应能打开排名换出")
+        finally:
+            os.environ.pop("ZT_ML_ROTATE", None)
+            os.environ.update(old_env)
+
     def test_tried_keys_tp_backward_compat(self):
         """旧实验行无 tp 字段 → 按 0 处理, 不与新 tp 组合冲突"""
         log = {"experiments": [

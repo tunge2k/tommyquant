@@ -36,8 +36,15 @@ MONO = os.environ.get("ZT_ML_MONO", "0") == "1"          # 位置因子是否加
 TOP_N = int(os.environ.get("ZT_ML_TOPN", "5"))           # 组合持仓数
 GATE = float(os.environ.get("ZT_ML_GATE", "0.90"))       # 市场宽度门槛, <=0 表示关闭
 # ---- 执行层实验开关（2026-12-08 根因 B/C 修复, 只影响 sim 离场, 不碰训练/标签）----
+# 排名换出总开关, 0=关闭。默认值 0（2026-12-12 问题2 诊断结论, 与生产 zt_ml_auto.py 对齐）:
+#   val 段 (2019-07~2021-09 单边上涨) rotate1 3/3 年全赢, 但 holdout 段 (2021-08~2026-12)
+#   rotate1 6/6 年全输, 全段年化 0.0784 vs rotate0 0.1859 (-10.75pp), 夏普 0.405 vs 0.690。
+#   机制: 排名换出把「+20% 止盈」截断成「+1.17% 小赚」(止盈 90 笔 → 58 笔, PnL 903 万 → 369 万),
+#   止损端只少亏 324 万, 净亏 > 净省; 且换手 +34% 再叠成本。
+#   详见 research/_rotate_diag_result.md。待办: rotate 仅在强趋势/标的接力行情下可能有条件成立,
+#   需市场状态识别（新增功能, 须走 6A）。
 ROTATE = os.environ.get("ZT_ML_ROTATE",
-                        os.environ.get("ZT_ML_RANK_EXIT", "1")) == "1"  # 排名换出总开关, 0=关闭
+                        os.environ.get("ZT_ML_RANK_EXIT", "0")) == "1"
 TP_PCT = float(os.environ.get("ZT_ML_TP", "0"))            # >0 放开止盈: 忽略预计算止盈离场,
                                                            # 挂单跟踪 entry*(1+TP), 宽限 WINDOW 日
 COOLDOWN = int(os.environ.get("ZT_ML_COOLDOWN", "0"))      # 卖出后冷静期(交易日), 0=关闭
