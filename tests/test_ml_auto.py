@@ -737,7 +737,7 @@ class TestSimFlowsAndFill(unittest.TestCase):
         return {"sz000001": (np.array(self.DATES), opens, highs, lows, closes)}
 
     def _run(self, df, oos, bars, cost=0.002, fill_mode="barrier",
-             limit_filter=False, exit_mode="fixed"):
+             limit_filter=False, exit_mode="fixed", ladder=None):
         tb = self.tb
         cfg = tb.config
         old = (cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER, cfg.TOP_N,
@@ -750,6 +750,11 @@ class TestSimFlowsAndFill(unittest.TestCase):
         cfg.UP_PCT, cfg.DN_PCT = 0.10, 0.06
         cfg.FILL_MODE, cfg.LIMIT_FILTER = fill_mode, limit_filter
         cfg.EXIT_MODE = exit_mode
+        # ladder 参数显式化: 不依赖 config 默认值(默认值会随策略口径调整而变)
+        # 注意 sim.py 用 `from .config import LADDER_*`, 导入时即绑定值 → 必须 patch sim 上的常量
+        old_lad = (tb.sim.LADDER_ARM, tb.sim.LADDER_SLOPE, tb.sim.LADDER_BASE)
+        if ladder:
+            tb.sim.LADDER_ARM, tb.sim.LADDER_SLOPE, tb.sim.LADDER_BASE = ladder
         old_lb = tb.sim._load_bars
         tb.sim._load_bars = lambda a, b: bars
         try:
@@ -758,6 +763,7 @@ class TestSimFlowsAndFill(unittest.TestCase):
             (cfg.ROTATE, cfg.MIN_HOLD, cfg.RANK_BUFFER, cfg.TOP_N, cfg.WINDOW,
              cfg.GATE, cfg.TP_PCT, cfg.COOLDOWN, cfg.ENTRY_RANK, cfg.UP_PCT,
              cfg.DN_PCT, cfg.FILL_MODE, cfg.LIMIT_FILTER, cfg.EXIT_MODE) = old
+            tb.sim.LADDER_ARM, tb.sim.LADDER_SLOPE, tb.sim.LADDER_BASE = old_lad
             tb.sim._load_bars = old_lb
 
     def _main_flows(self, out, side):
@@ -820,19 +826,38 @@ class TestSimFlowsAndFill(unittest.TestCase):
         self.assertEqual(out["fill_stats"]["seal_defer_days"], 1)
 
     def test_ladder_trailing_take_profit(self):
-        """ladder 移动止盈: 涨5%启用, 回落=峰值涨幅×0.4−1%; 触发按当日开盘成交"""
+        """ladder 移动止盈: 回落容忍线触发后按 min(开盘, 止盈线) 成交。
+
+        用宽松回落参数 (slope0.2/base-0.03, 容=涨幅×0.2+3%) 验证:
+        day4 收盘后 peak=11.6*1.01=11.716, E=10.0 → gp=17.16%
+        容忍度 = 0.2×0.1716+0.03 = 6.432% → 止盈线 = 11.716×0.93568 = 10.9626
+        day5 low=10.89 ≤ 线 → 触发; open=11.0 > 线 → 按止盈线成交。
+        """
         closes = [10.0, 10.0, 10.5, 11.0, 11.6, 11.0, 10.9, 10.8, 10.7]
         df, oos = self._mk(6, 11.0, closes)
         bars = self._bars(closes, closes)
-        out = self._run(df, oos, bars, exit_mode="ladder")[0]
+        out = self._run(df, oos, bars, exit_mode="ladder",
+                        ladder=(0.05, 0.2, -0.03))[0]
         sells = self._main_flows(out, "sell")
         self.assertEqual(len(sells), 1)
         s = sells[0]
         self.assertEqual(s["reason"], "移动止盈")
-        # day4 收盘后 peak=11.6*1.01=11.716, gp=17.2% → 线=11.716*(1-0.0586)=11.03
-        # day5 low=10.89 ≤ 线 → 触发; open=11.0 < 线 → 按开盘成交
-        self.assertAlmostEqual(s["price"], 11.0, places=2)
+        # 流水 price 取 round(px,3) = 10.962
+        self.assertAlmostEqual(s["price"], 10.9626, places=2)
         self.assertGreater(s["ret"], 0.05)   # 锁定了一半以上涨幅
+
+    def test_ladder_stop_never_below_entry(self):
+        """ladder 不变式: 止盈线恒高于入场价（base 为负给容忍垫底, 触发即正收益）"""
+        for arm, slope, base in [(0.05, 0.2, -0.03), (0.08, 0.3, -0.02),
+                                 (0.05, 0.4, -0.02), (0.16, 0.2, -0.01)]:
+            gp = arm
+            while gp <= 1.0:
+                tol = max(0.0, slope * gp - base)
+                px = (1 + gp) * (1 - tol)      # 触发卖价 / 入场价
+                self.assertGreater(px, 1.0,
+                                   f"arm={arm} slope={slope} base={base} "
+                                   f"gp={gp:.3f} 时卖价 {px:.4f} ≤ 入场价")
+                gp += 0.001
 
     def test_ladder_hard_stop_before_arm(self):
         """ladder 未启动(峰值涨幅<5%)时按 -DN 硬止损"""

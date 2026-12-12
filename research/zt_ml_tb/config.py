@@ -45,8 +45,16 @@ ENTRY_RANK = int(os.environ.get("ZT_ML_ENTRY_RANK", "0"))  # 换入最高排名,
 # ---- P12 移动止损（trail 模式, 2026-12-08: 兑现 max_ret 标签学到的信息, 去掉 +10% 封顶）----
 EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")          # fixed=原三重障碍 | trail=移动止损 |
                                                            # ladder=移动止盈(阶梯回撤, 2026-12-10)
-# ---- 移动止盈 ladder（2026-12-10 用户口径: 达到目标后按回落卖出, 回落幅度与涨幅挂钩,
-#      涨5%回落1% / 涨10%回落3% / 涨20%回落7% → 拟合为 回落 = 峰值涨幅×0.4 − 1%）----
+# ---- 移动止盈 ladder（2026-12-10 用户口径: 达到目标后按回落卖出, 回落幅度与涨幅挂钩）----
+# 2026-12-12 参数重标定（问题1 网格扫描, 详见 research/_ladder_sweep_result.md）:
+#   止盈线 = peak × (1 − max(0, slope×gp − base)),  gp = 峰值涨幅
+#   回落 = 涨幅×slope − base。base 为负 = 给容忍度垫底, 避免「启动当天止盈线=峰值,
+#   跌破峰值即被扫出」。val 段最优 (arm0.05/slope0.2/base−0.03): 回落 = 涨幅×0.2+3%。
+#
+#   ⚠ 2026-12-12 holdout 独立验证未通过: 该参数在 holdout 段 (2021-08~2026-11) 年化 -0.057,
+#     显著跑输 fixed+rotate0 (+0.186)。移动止盈会把「+20% 单笔大盈利」截断成 +3%,
+#     在下跌/震荡市里截断盈利的代价远大于「不被振出」的收益 → **不作为默认值落地**,
+#     保持原值。ladder 仍是研究模式, 需通过 holdout 才能改为默认。
 LADDER_ARM = float(os.environ.get("ZT_ML_LADDER_ARM", "0.05"))     # 峰值涨幅≥5% 才启用移动止盈
 LADDER_SLOPE = float(os.environ.get("ZT_ML_LADDER_SLOPE", "0.4"))  # 回落比例斜率
 LADDER_BASE = float(os.environ.get("ZT_ML_LADDER_BASE", "0.01"))   # 回落比例基数
