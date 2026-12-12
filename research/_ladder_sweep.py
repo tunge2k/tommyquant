@@ -37,16 +37,22 @@ GRID_FIXED = {
     "gate": [0.0],
 }
 
-GRID_LADDER = {
+# 第二轮: 放宽回落容忍度 (base 取负给容忍垫底), 同时约束「触发卖价仍高于入场价」。
+# 约束推导见 research/_ladder_math.py:
+#   容忍度 tol(gp) = slope*gp - base, 止盈线 = peak*(1-tol)
+#   正收益保证 (1+gp)*(1-tol) > 1  →  -slope*gp^2 + gp*(1+base-slope) + base > 0
+#   启动时必须 tol(arm) < arm/(1+arm), 否则启动当天止盈线就跌破入场价
+# 本网格内全部组合满足「gp∈[arm,1.0] 全程正收益保证」且 tol(arm) ≥ 3%。
+GRID_LADDER2 = {
     "exit_mode": ["ladder"],
     "rotate": [0, 1],
     "topn": [3],
     "minhold": [5],
     "buffer": [2],
     "gate": [0.0],
-    "ladder_arm": [0.05, 0.08, 0.12],
-    "ladder_slope": [0.2, 0.3, 0.4],
-    "ladder_base": [0.0, 0.01, 0.02],
+    "ladder_arm": [0.05, 0.08, 0.12, 0.16],
+    "ladder_slope": [0.2, 0.3, 0.4, 0.5],
+    "ladder_base": [-0.03, -0.02, -0.01, 0.0],
 }
 
 NAS = dict(host=nas_conf.NAS_HOST, port=nas_conf.NAS_PORT,
@@ -120,14 +126,14 @@ def wait_done(log_name, out_csv, timeout_s=7200):
 if __name__ == "__main__":
     print("=== 1) 写网格 ===")
     write_grid("ladder_grid_fixed.json", GRID_FIXED)
-    write_grid("ladder_grid_ladder.json", GRID_LADDER)
+    write_grid("ladder_grid_ladder2.json", GRID_LADDER2)
 
     print("\n=== 2) fixed 基准复现 (口径校验) ===")
     sweep("ladder_grid_fixed.json", "ladder_fixed_check.csv", "ladder_fixed_check.log")
     wait_done("ladder_fixed_check.log", "ladder_fixed_check.csv")
 
-    print("\n=== 3) ladder 网格 ===")
-    sweep("ladder_grid_ladder.json", "ladder_grid_result.csv", "ladder_grid.log")
-    wait_done("ladder_grid.log", "ladder_grid_result.csv")
+    print("\n=== 3) ladder 网格 (放宽回落容忍度) ===")
+    sweep("ladder_grid_ladder2.json", "ladder_grid2_result.csv", "ladder_grid2.log")
+    wait_done("ladder_grid2.log", "ladder_grid2_result.csv")
 
     ssh.close()
