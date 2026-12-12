@@ -36,6 +36,10 @@ CHAMPION = os.path.join(OUT_DIR, "ml_tb_champion.json")   # 当前保留的冠�
 TARGET_FLAG = os.path.join(OUT_DIR, "ml_tb_target_reached.json")
 AUTO_STDOUT = os.path.join(OUT_DIR, "ml_auto.log")
 LOCK = os.path.join(OUT_DIR, "ml_tb_auto.pid")
+# 暂停标志（2026-12-12 用户口径: 界面加临时开关用于调试, 循环仍以"是否达标"为依据）。
+# 文件落在 NAS 持久卷, 容器重建不丢; 存在即暂停, 删除即恢复。
+# 生效时机: 当前标签配置(构建+训练+模拟)跑完后, 在下一个配置开始前退出。
+PAUSE_FLAG = os.path.join(OUT_DIR, "ml_tb_paused")
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
 DISK_LOW_GB = float(os.environ.get("ZT_ML_DISK_LOW_GB", "6.0"))     # 低于此剩余空间触发清理
 DISK_TARGET_GB = float(os.environ.get("ZT_ML_DISK_TARGET_GB", "8.0"))  # 清理到此目标
@@ -583,6 +587,19 @@ def _unlock():
         pass
 
 
+def _paused() -> bool:
+    """暂停标志存在 → 本轮跑完当前配置后退出循环"""
+    return os.path.exists(PAUSE_FLAG)
+
+
+def _mark_paused(log: dict) -> None:
+    """把暂停状态写进状态文件, 界面可见"""
+    log["status"] = "paused"
+    log["message"] = "已手动暂停 (ml_tb_paused 标志存在), 删除该文件即恢复"
+    _save(log)
+    print("[pause] " + log["message"], flush=True)
+
+
 def _tried_keys(log: dict) -> set:
     keys = set()
     for e in log.get("experiments") or []:
@@ -635,6 +652,9 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
         if os.path.exists(TARGET_FLAG):
             print("[done] 目标已达成, 不再启动", flush=True)
             return
+        if _paused():
+            print("[pause] 暂停标志存在, 不启动", flush=True)
+            return
         log = _load_log()
         if log.get("status") == "passed":
             print("[done] 目标已达成, 不再启动", flush=True)
@@ -667,6 +687,9 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
         while True:
             progressed = False
             for lb in configs(cycle):
+                if _paused():
+                    _mark_paused(log)
+                    return
                 tag = _tag(lb)
                 if tag in finalized:
                     continue

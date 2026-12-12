@@ -136,6 +136,38 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(lb["featset"], "v2")
         self.assertAlmostEqual(lb["up"], 0.10)
 
+    def test_pause_flag(self):
+        """暂停标志文件存在 → _paused() 为真; 删除后恢复"""
+        with tempfile.TemporaryDirectory() as d:
+            flag = os.path.join(d, "ml_tb_paused")
+            old = auto.PAUSE_FLAG
+            auto.PAUSE_FLAG = flag
+            try:
+                self.assertFalse(auto._paused())
+                with open(flag, "w", encoding="utf-8") as f:
+                    f.write("paused by UI\n")
+                self.assertTrue(auto._paused())
+                os.remove(flag)
+                self.assertFalse(auto._paused())
+            finally:
+                auto.PAUSE_FLAG = old
+
+    def test_mark_paused_writes_status(self):
+        """暂停时状态文件写 status=paused, 界面可见"""
+        with tempfile.TemporaryDirectory() as d:
+            old_flag, old_log = auto.PAUSE_FLAG, auto.AUTO_LOG
+            auto.PAUSE_FLAG = os.path.join(d, "ml_tb_paused")
+            auto.AUTO_LOG = os.path.join(d, "ml_tb_auto.json")
+            try:
+                log = {"status": "running"}
+                auto._mark_paused(log)
+                self.assertEqual(log["status"], "paused")
+                with open(auto.AUTO_LOG, encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(saved["status"], "paused")
+            finally:
+                auto.PAUSE_FLAG, auto.AUTO_LOG = old_flag, old_log
+
     def test_pick_pair(self):
         res = dict(sim=dict(excess_annual=0.05), sim_gated=dict(excess_annual=-0.01))
         sim, gated = auto._pick_pair(res)

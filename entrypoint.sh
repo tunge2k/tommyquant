@@ -31,12 +31,19 @@ fi
 
 # 1.7 ML 自动研究循环 (常驻): 自动扩展标签/特征直到日均净收益达标
 #     达标后写 ml_tb_target_reached.json, 守护不再拉起; 单实例锁由脚本自身保证。
+#     暂停开关 (2026-12-12): 界面写 ml_tb_paused 标志文件 → 本守护不再拉起循环;
+#     删除该文件即恢复 (10 秒内生效)。暂停期间不消耗 CPU/磁盘。
 if [ "${ZT_ML_AUTO_DAEMON:-1}" = "1" ]; then
   (
     while true; do
       if [ -f /app/data/zt_research/ml_tb_target_reached.json ]; then
         echo "[entrypoint] ML 目标已达成, 研究循环停止"
         break
+      fi
+      if [ -f /app/data/zt_research/ml_tb_paused ]; then
+        echo "[entrypoint] ML 研究循环已暂停 (ml_tb_paused), 等待恢复"
+        sleep 30
+        continue
       fi
       python -X utf8 zt_ml_auto.py || true
       echo "[entrypoint] zt_ml_auto 退出, 10 秒后重启"

@@ -37,6 +37,36 @@ def _load(name):
         return None
 
 
+# ---- 研究循环暂停开关 (2026-12-12) ----
+# 标志文件与 zt_ml_auto.py / entrypoint.sh 共用同一路径; 容器内 Streamlit 进程
+# 与守护进程共享 NAS 持久卷, 写/删立即生效。
+PAUSE_FLAG_NAME = "ml_tb_paused"
+
+
+def _pause_path() -> str:
+    return os.path.join(_research_dir(), PAUSE_FLAG_NAME)
+
+
+def _is_paused() -> bool:
+    return os.path.exists(_pause_path())
+
+
+def _set_paused(paused: bool) -> str:
+    """写/删暂停标志文件; 返回操作结果文案"""
+    p = _pause_path()
+    try:
+        if paused:
+            if not os.path.exists(p):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("paused by UI\n")
+            return "ok"
+        if os.path.exists(p):
+            os.remove(p)
+        return "ok"
+    except OSError as e:
+        return f"err:{e}"
+
+
 def _result_names() -> list:
     """所有训练结果文件, 按 mtime 从新到旧"""
     items = []
@@ -457,6 +487,30 @@ def render(lang: str = "zh"):
     with tab6:
         st.markdown(T("**自动研究循环（未达标就持续调参/重训, 达标才放行生产）**",
                       "**Auto research loop (keep tuning until target, then production)**"))
+        # ---- 暂停开关 (调试用): 循环仍以"是否达标"为依据, 暂停只是临时闸门 ----
+        # widget key 随标志文件状态变化: 外部改文件后开关显示也跟着变（Streamlit
+        # 对已存在的 key 会保留旧状态, 换 key 才能让 value= 重新生效）
+        _paused_now = _is_paused()
+        _tgl = st.toggle(
+            T("⏸ 暂停研究循环（调试用）", "⏸ Pause research loop (debug)"),
+            value=_paused_now,
+            key=f"ml_auto_pause_{int(_paused_now)}",
+            help=T("打开后研究循环在当前配置跑完后停止，守护进程不再拉起；"
+                   "关闭后 30 秒内自动恢复。不影响数据更新与生产策略。",
+                   "Stops the research loop after the current config finishes; "
+                   "closing resumes within 30s."))
+        if _tgl != _paused_now:
+            _r = _set_paused(_tgl)
+            if _r.startswith("err:"):
+                st.error(T(f"暂停开关操作失败: {_r}", f"Failed to toggle pause: {_r}"))
+            else:
+                st.success(T("已暂停，恢复后守护进程会自动拉起" if _tgl else "已恢复，研究循环将自动重启",
+                             "Paused" if _tgl else "Resumed"))
+            st.rerun()
+        st.caption(T(f"标志文件: `{_pause_path()}` · 当前状态: "
+                     f"{'已暂停' if _paused_now else '运行中'}",
+                     f"Flag file: `{_pause_path()}` · "
+                     f"{'paused' if _paused_now else 'running'}"))
         st.code("docker exec -d tommyquant sh -c 'cd /app && python zt_ml_auto.py "
                 "> /app/data/zt_research/ml_auto_run.log 2>&1'", language="bash")
         st.caption(T("只看实验计划: python zt_ml_auto.py --plan",
