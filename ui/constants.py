@@ -13,6 +13,15 @@ CLASS_STRATEGIES = ("市值策略", "ETF策略")
 STRATEGY_NAMES = ([k for k in STRATEGIES if k in VISIBLE_STRATEGIES]
                   + [k for k in VISIBLE_STRATEGIES if k not in STRATEGIES])
 
+# 「今日选股」页下拉白名单 (独立于 VISIBLE_STRATEGIES, 不影响回测页):
+# 前 4 个走 STRATEGIES 函数表, 后 3 个走 engine.pick_adapters 适配层
+PICK_STRATEGIES = (
+    "小市值轮动·戴维斯双击", "动量+均线+小市值", "市值策略", "ETF策略",
+    "ML涨停概率", "ETF调仓策略", "ETF网格策略",
+)
+# 今日选股中走 ETF 列分支 (无财务/市值字段) 的策略
+PICK_ETF_STRATEGIES = ("ETF策略", "ETF调仓策略", "ETF网格策略")
+
 # 首页「策略绩效概览」并排对比的策略 (ETF调仓策略回测较慢, 不放进首页对比)
 DASH_STRATEGIES = ["ETF策略", "市值策略"]
 

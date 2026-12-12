@@ -48,6 +48,7 @@ __all__ = [
     "fmt_money", "market_colors", "paint_colors", "inject_css",
     # constants
     "VISIBLE_STRATEGIES", "CLASS_STRATEGIES", "STRATEGY_NAMES", "DASH_STRATEGIES",
+    "PICK_STRATEGIES", "PICK_ETF_STRATEGIES",
     "SWEEP_TUNABLES", "CLOSE_TIME_DISPLAY", "FILL_REASON_LABELS",
     "_parse_series", "_parse_codes",
     "DEFAULT_END", "DEFAULT_START_MC", "DEFAULT_START_ETF", "DEFAULT_START_ERC",

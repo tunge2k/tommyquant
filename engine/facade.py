@@ -85,12 +85,14 @@ def run_backtest(feat: dict, select_fn, strategy_params: dict = None,
 
 # ==================== 今日选股 ====================
 
-def get_today_picks(feat: dict, select_fn, strategy_params: dict = None, top_n: int = 10) -> pd.DataFrame:
-    """获取今日（或最新一个交易日）的选股"""
-    if strategy_params is None:
-        strategy_params = {}
-    strategy_params["top_n"] = 50  # 多取一些
+def get_today_picks(feat: dict, select_fn=None, strategy_params: dict = None,
+                    top_n: int = 10, selected=None) -> pd.DataFrame:
+    """获取今日（或最新一个交易日）的选股
 
+    selected: 外部已按策略优先级排好的代码列表 (feat 键名, 来自
+    engine.pick_adapters); 传入时跳过 select_fn, 返回顺序 = 传入顺序
+    (即策略优先级), 不做任何重排。
+    """
     if not feat:
         return pd.DataFrame()
 
@@ -108,9 +110,15 @@ def get_today_picks(feat: dict, select_fn, strategy_params: dict = None, top_n: 
             _row["_f"] = _ctx["map"].get(_sc)
             _row["_fmed"] = _ctx["median"]
 
-    selected = select_fn(latest_snap, **strategy_params)
+    if selected is None:
+        if select_fn is None:
+            return pd.DataFrame()
+        if strategy_params is None:
+            strategy_params = {}
+        strategy_params["top_n"] = 50  # 多取一些
+        selected = select_fn(latest_snap, **strategy_params)
 
-    # 构造结果
+    # 构造结果 (保持 selected 顺序, 顺序即策略优先级)
     rows = []
     for sc in selected[:top_n]:
         row = latest_snap.get(sc)
@@ -136,8 +144,5 @@ def get_today_picks(feat: dict, select_fn, strategy_params: dict = None, top_n: 
             "debt_ratio": f.get("debt_ratio"),
         })
 
-    df = pd.DataFrame(rows)
-    if not df.empty:
-        df = df.sort_values("ret_20", ascending=False)
-    return df
+    return pd.DataFrame(rows)
 

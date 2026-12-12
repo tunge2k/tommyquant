@@ -14,13 +14,12 @@ def render():
     _render_top_nav("picks", subtitle=t("picks_sub"))
     feat_data = require_data()
 
-    # 今日选股支持函数式策略 (含 ETF 策略, 复用 _filter_etf_universe 全套过滤)
-    _pick_strategies = [k for k in STRATEGY_NAMES if k in STRATEGIES]
+    # 今日选股 7 策略: 前 4 个走 STRATEGIES 函数表, 后 3 个走 pick_adapters 适配层
+    _pick_strategies = list(PICK_STRATEGIES)
     if st.session_state.get("today_strategy") not in _pick_strategies:
         st.session_state["today_strategy"] = _pick_strategies[0]
     strategy_choice = st.selectbox("选择选股策略", _pick_strategies, index=0, key="today_strategy")
-    select_fn = STRATEGIES[strategy_choice]
-    _is_etf = (strategy_choice == "ETF策略")
+    _is_etf = (strategy_choice in PICK_ETF_STRATEGIES)
 
     # 策略触发: 该策略需要但库内缺失的数据, 交给后台 Worker 补
     _need = request_strategy_data(strategy_choice, list(feat_data.keys()),
@@ -47,7 +46,19 @@ def render():
         _pick_params = {"top_n": 50}
 
     with st.spinner("🔍 筛选中..."):
-        picks = get_today_picks(feat_data, select_fn, strategy_params=_pick_params, top_n=15)
+        # 后 3 个策略: 适配层返回已按策略优先级排好的候选, facade 只保序不重排
+        if strategy_choice == "ML涨停概率":
+            from engine.pick_adapters import ml_pick_codes
+            picks = get_today_picks(feat_data, selected=ml_pick_codes(feat_data, 15), top_n=15)
+        elif strategy_choice == "ETF调仓策略":
+            from engine.pick_adapters import rebalance_rank
+            picks = get_today_picks(feat_data, selected=rebalance_rank(feat_data, 15), top_n=15)
+        elif strategy_choice == "ETF网格策略":
+            from engine.pick_adapters import grid_rank
+            picks = get_today_picks(feat_data, selected=grid_rank(feat_data, 15), top_n=15)
+        else:
+            picks = get_today_picks(feat_data, STRATEGIES[strategy_choice],
+                                    strategy_params=_pick_params, top_n=15)
 
     # 选股记录落库 (SQLite pick_record, 供后续跟踪胜率)
     if not picks.empty:
