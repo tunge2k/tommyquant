@@ -700,6 +700,28 @@ class TestSweep(unittest.TestCase):
              cfg.WINDOW, cfg.FILL_MODE) = old
             tb.sim._read_any = real_read
 
+    def test_pool_benchmark_dual(self):
+        """问题4 双基准: 有 pct 输出池子口径年化/超额; 无 pct 降级 None 不报错"""
+        tb, pd = self.tb, self.pd
+        df, oos = self._mk()
+        df["pct"] = 2.0
+        old_bars = tb.sim._load_bars
+        tb.sim._load_bars = lambda a, b: {}
+        try:
+            res = tb.sim._sim_ctx(tb.sim._load_ctx(data=df, oos=oos),
+                                  gate=False, cost=0.0)[0]
+            self.assertIsNotNone(res["benchmark_pool_annual"])
+            self.assertAlmostEqual(
+                res["excess_pool_annual"],
+                res["annual_return"] - res["benchmark_pool_annual"], places=3)
+            res2 = tb.sim._sim_ctx(
+                tb.sim._load_ctx(data=self._mk()[0], oos=oos),
+                gate=False, cost=0.0)[0]
+            self.assertIsNone(res2["benchmark_pool_annual"])
+            self.assertIsNone(res2["excess_pool_annual"])
+        finally:
+            tb.sim._load_bars = old_bars
+
     def test_grid_too_large_guard(self):
         """>200 组: 读盘之前就报错退出(返回 1)"""
         import json as J

@@ -60,6 +60,24 @@ def _benchmark_etf(start: str, end: str):
     return None
 
 
+def _benchmark_pool_annual(df: pd.DataFrame, dates, n_days: int):
+    """标的池等权基准年化（问题4 双基准）: 每日标的池候选 pct 的横截面均值复利。
+
+    `_benchmark` 是全市场等权（主板非 ST 3000+ 只）, 牛市窗口年化可达 70%+,
+    单边选股策略天然跑不赢——那是口径错配, 不是模型问题（2019-07~2021-08
+    val 段基准年化 +72.29% 即此例）。池子基准按「不选股、等权买当日全部
+    候选」计, 与策略年化对比即隔离出池子 beta 之后的选股层超额。
+    数据集已剔除 |pct|>11.5 的异常行（build.py BAD 过滤）, 不再二次裁剪;
+    合成测试数据无 pct 列时降级返回 None, 不影响其余指标。
+    """
+    if "pct" not in df.columns or not n_days:
+        return None
+    r = df.groupby("date")["pct"].mean() / 100.0
+    r = r.reindex(dates).fillna(0.0)
+    total = float((1 + r).prod() - 1)
+    return float((1 + total) ** (252 / max(n_days, 1)) - 1)
+
+
 _BARS_CACHE = {}
 
 
@@ -509,6 +527,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     bmk_eq = (1 + bmk).cumprod()
     bmk_total = float(bmk_eq.iloc[-1] - 1)
     bmk_ann = float((1 + bmk_total) ** (252 / max(n_days, 1)) - 1)
+    # 问题4: 双基准——标的池等权（全市场等权在单边牛市窗口不可比, 池子口径看选股层超额）
+    bmkp_ann = _benchmark_pool_annual(ctx["df"], equity_dates, n_days)
 
     per_year = {}
     eqs = pd.Series(eq, index=pd.to_datetime(equity_dates))
@@ -549,6 +569,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         benchmark_total=round(bmk_total, 4),
         benchmark_annual=round(bmk_ann, 4),
         excess_annual=round(float(ann - bmk_ann), 4),
+        benchmark_pool_annual=(round(bmkp_ann, 4) if bmkp_ann is not None else None),
+        excess_pool_annual=(round(float(ann - bmkp_ann), 4) if bmkp_ann is not None else None),
         gate=(gate_thresh if gate else None),
         per_year=per_year,
         fill_mode=fill_mode, limit_filter=bool(limit_filter),
@@ -628,6 +650,9 @@ def sim(gate: bool = True):
         print(f"  [cost_diag] 档A(0.002) 年化 {net['annual_return']:+.2%} vs "
               f"档B(0.001) 年化 {b['annual_return']:+.2%}")
     print(f"  扣费超额(单边成本 {COST:.2%}): {net['excess_annual']:+.2%}/年")
+    if net.get("excess_pool_annual") is not None:
+        print(f"  扣费超额(标的池等权基准 {net['benchmark_pool_annual']:+.2%}): "
+              f"{net['excess_pool_annual']:+.2%}/年")
     print(f"  零成本超额(gross): {gross_excess:+.2%}/年 → 成本吃掉 "
           f"{round(gross_excess - net['excess_annual'], 4):+.2%}/年 "
           f"(换手 {net['turnover_annual']} 倍/年)")
@@ -677,7 +702,8 @@ def sweep(grid_path: str, oos_path: str, out_path: str, force: bool = False):
     ctx = _load_ctx(oos=oos_path)
     print(f"[sweep] OOS={ctx['oos_path']} 日期范围={ctx['oos_dmin']} ~ {ctx['oos_dmax']} "
           f"行数={ctx['oos_rows']} 组合数={len(combos)}", flush=True)
-    perf_keys = ["annual_return", "benchmark_annual", "excess_annual", "max_drawdown",
+    perf_keys = ["annual_return", "benchmark_annual", "excess_annual",
+                 "benchmark_pool_annual", "excess_pool_annual", "max_drawdown",
                  "sharpe", "turnover_annual", "trades", "win_rate", "avg_hold",
                  "median_ret", "per_trade_avg"]
     rows = []

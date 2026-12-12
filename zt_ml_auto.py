@@ -308,6 +308,9 @@ def _metrics(res: dict) -> dict:
         max_drawdown=sim.get("max_drawdown"),
         annual_return=sim.get("annual_return"),
         benchmark_annual=sim.get("benchmark_annual"),
+        # 问题4 双基准: 标的池等权口径（只记录展示, 暂不参与达标判定）
+        benchmark_pool_annual=sim.get("benchmark_pool_annual"),
+        excess_pool_annual=sim.get("excess_pool_annual"),
         win_rate=sim.get("win_rate"), trades=sim.get("trades"),
         turnover_annual=sim.get("turnover_annual"),
         exit_mode=sim.get("exit_mode"), rotate=sim.get("rotate"),
@@ -789,6 +792,8 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                                max_drawdown=m.get("max_drawdown"),
                                annual_return=m.get("annual_return"),
                                benchmark_annual=m.get("benchmark_annual"),
+                               benchmark_pool_annual=m.get("benchmark_pool_annual"),
+                               excess_pool_annual=m.get("excess_pool_annual"),
                                win_rate=m.get("win_rate"), trades=m.get("trades"),
                                turnover_annual=m.get("turnover_annual"))
                     # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
