@@ -1,0 +1,62 @@
+{
+ "C_现状_含成本": {
+  "name": "C_现状_含成本",
+  "cost": 0.002,
+  "annual": 0.1859,
+  "excess": -0.0523,
+  "bmk": 0.2382,
+  "mdd": -0.3644,
+  "sharpe": 0.69,
+  "turnover": 25.82,
+  "trades": 518,
+  "win": 0.4286,
+  "per_trade": 0.00858,
+  "avg_hold": 6.39,
+  "secs": 15.8
+ },
+ "D_现状_零成本": {
+  "name": "D_现状_零成本",
+  "cost": 0.0,
+  "annual": 0.3137,
+  "excess": 0.0755,
+  "bmk": 0.2382,
+  "mdd": -0.348,
+  "sharpe": 1.008,
+  "turnover": 26.03,
+  "trades": 518,
+  "win": 0.4421,
+  "per_trade": 0.01262,
+  "avg_hold": 6.39,
+  "secs": 14.4
+ },
+ "A_去缓冲约束_含成本": {
+  "name": "A_去缓冲约束_含成本",
+  "cost": 0.002,
+  "annual": 0.1859,
+  "excess": -0.0523,
+  "bmk": 0.2382,
+  "mdd": -0.3644,
+  "sharpe": 0.69,
+  "turnover": 25.82,
+  "trades": 518,
+  "win": 0.4286,
+  "per_trade": 0.00858,
+  "avg_hold": 6.39,
+  "secs": 14.5
+ },
+ "B_去缓冲约束_零成本": {
+  "name": "B_去缓冲约束_零成本",
+  "cost": 0.0,
+  "annual": 0.3137,
+  "excess": 0.0755,
+  "bmk": 0.2382,
+  "mdd": -0.348,
+  "sharpe": 1.008,
+  "turnover": 26.03,
+  "trades": 518,
+  "win": 0.4421,
+  "per_trade": 0.01262,
+  "avg_hold": 6.39,
+  "secs": 14.4
+ }
+}

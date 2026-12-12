@@ -1,0 +1,216 @@
+{
+ "val_c0.0": {
+  "seg": "val",
+  "cost": 0.0,
+  "annual": 0.5337,
+  "excess": -0.1892,
+  "bmk": 0.7229,
+  "mdd": -0.1581,
+  "sharpe": 1.538,
+  "turnover": 23.64,
+  "trades": 202,
+  "per_trade": 0.01921,
+  "avg_hold": 6.57,
+  "secs": 4.9
+ },
+ "val_c0.0005": {
+  "seg": "val",
+  "cost": 0.0005,
+  "annual": 0.4968,
+  "excess": -0.2261,
+  "bmk": 0.7229,
+  "mdd": -0.1618,
+  "sharpe": 1.46,
+  "turnover": 23.67,
+  "trades": 202,
+  "per_trade": 0.01819,
+  "avg_hold": 6.57,
+  "secs": 4.9
+ },
+ "val_c0.001": {
+  "seg": "val",
+  "cost": 0.001,
+  "annual": 0.4609,
+  "excess": -0.2621,
+  "bmk": 0.7229,
+  "mdd": -0.1665,
+  "sharpe": 1.382,
+  "turnover": 23.7,
+  "trades": 202,
+  "per_trade": 0.01717,
+  "avg_hold": 6.57,
+  "secs": 4.9
+ },
+ "val_c0.0015": {
+  "seg": "val",
+  "cost": 0.0015,
+  "annual": 0.4258,
+  "excess": -0.2972,
+  "bmk": 0.7229,
+  "mdd": -0.1784,
+  "sharpe": 1.303,
+  "turnover": 23.72,
+  "trades": 202,
+  "per_trade": 0.01615,
+  "avg_hold": 6.57,
+  "secs": 5.6
+ },
+ "val_c0.002": {
+  "seg": "val",
+  "cost": 0.002,
+  "annual": 0.3915,
+  "excess": -0.3314,
+  "bmk": 0.7229,
+  "mdd": -0.194,
+  "sharpe": 1.225,
+  "turnover": 23.75,
+  "trades": 202,
+  "per_trade": 0.01514,
+  "avg_hold": 6.57,
+  "secs": 4.9
+ },
+ "val_c0.003": {
+  "seg": "val",
+  "cost": 0.003,
+  "annual": 0.3255,
+  "excess": -0.3975,
+  "bmk": 0.7229,
+  "mdd": -0.2244,
+  "sharpe": 1.068,
+  "turnover": 23.8,
+  "trades": 202,
+  "per_trade": 0.01311,
+  "avg_hold": 6.57,
+  "secs": 4.9
+ },
+ "val_exit": {
+  "到期": {
+   "n": 112,
+   "pct": 0.5545,
+   "avg_ret": 0.02187,
+   "avg_hold": 8.0,
+   "pnl_sum": 789159.1
+  },
+  "止损": {
+   "n": 57,
+   "pct": 0.2822,
+   "avg_ret": -0.10744,
+   "avg_hold": 4.61,
+   "pnl_sum": -1910445.7
+  },
+  "止盈": {
+   "n": 33,
+   "pct": 0.1634,
+   "avg_ret": 0.204,
+   "avg_hold": 5.09,
+   "pnl_sum": 2106397.52
+  }
+ },
+ "holdout_c0.0": {
+  "seg": "holdout",
+  "cost": 0.0,
+  "annual": 0.3137,
+  "excess": 0.0755,
+  "bmk": 0.2382,
+  "mdd": -0.348,
+  "sharpe": 1.008,
+  "turnover": 26.03,
+  "trades": 518,
+  "per_trade": 0.01262,
+  "avg_hold": 6.39,
+  "secs": 15.2
+ },
+ "holdout_c0.0005": {
+  "seg": "holdout",
+  "cost": 0.0005,
+  "annual": 0.2805,
+  "excess": 0.0423,
+  "bmk": 0.2382,
+  "mdd": -0.3521,
+  "sharpe": 0.928,
+  "turnover": 25.97,
+  "trades": 518,
+  "per_trade": 0.01161,
+  "avg_hold": 6.39,
+  "secs": 15.2
+ },
+ "holdout_c0.001": {
+  "seg": "holdout",
+  "cost": 0.001,
+  "annual": 0.2482,
+  "excess": 0.0099,
+  "bmk": 0.2382,
+  "mdd": -0.3562,
+  "sharpe": 0.849,
+  "turnover": 25.92,
+  "trades": 518,
+  "per_trade": 0.01059,
+  "avg_hold": 6.39,
+  "secs": 15.2
+ },
+ "holdout_c0.0015": {
+  "seg": "holdout",
+  "cost": 0.0015,
+  "annual": 0.2167,
+  "excess": -0.0216,
+  "bmk": 0.2382,
+  "mdd": -0.3603,
+  "sharpe": 0.769,
+  "turnover": 25.87,
+  "trades": 518,
+  "per_trade": 0.00958,
+  "avg_hold": 6.39,
+  "secs": 15.0
+ },
+ "holdout_c0.002": {
+  "seg": "holdout",
+  "cost": 0.002,
+  "annual": 0.1859,
+  "excess": -0.0523,
+  "bmk": 0.2382,
+  "mdd": -0.3644,
+  "sharpe": 0.69,
+  "turnover": 25.82,
+  "trades": 518,
+  "per_trade": 0.00858,
+  "avg_hold": 6.39,
+  "secs": 14.6
+ },
+ "holdout_c0.003": {
+  "seg": "holdout",
+  "cost": 0.003,
+  "annual": 0.1268,
+  "excess": -0.1114,
+  "bmk": 0.2382,
+  "mdd": -0.3724,
+  "sharpe": 0.531,
+  "turnover": 25.72,
+  "trades": 518,
+  "per_trade": 0.00656,
+  "avg_hold": 6.39,
+  "secs": 15.3
+ },
+ "holdout_exit": {
+  "到期": {
+   "n": 278,
+   "pct": 0.5367,
+   "avg_ret": 0.00822,
+   "avg_hold": 8.0,
+   "pnl_sum": 1041541.91
+  },
+  "止损": {
+   "n": 150,
+   "pct": 0.2896,
+   "avg_ret": -0.10588,
+   "avg_hold": 3.95,
+   "pnl_sum": -8701442.63
+  },
+  "止盈": {
+   "n": 90,
+   "pct": 0.1737,
+   "avg_ret": 0.20044,
+   "avg_hold": 5.47,
+   "pnl_sum": 9029707.5
+  }
+ }
+}
