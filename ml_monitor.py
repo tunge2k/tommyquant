@@ -149,40 +149,59 @@ def render(lang: str = "zh"):
     if st.button(T("🔄 刷新状态", "🔄 Refresh")):
         st.rerun()
 
-    status = _load("ml_tb_status.json") or {}
-    running = bool(status.get("running"))
-    stage = status.get("stage", "-")
-    progress = int(status.get("progress", 0) or 0)
-    msg = status.get("message", "")
-    upd = status.get("updated_at", "-")
-    text = f"{T('阶段', 'stage')}: {stage} · {msg} · {upd}"
-    if running:
-        st.success(text)
-    else:
-        st.info(text)
-    st.progress(min(max(progress, 0), 100) / 100, text=f"{progress}%")
+    # 方案 A (2026-12-13): 进度条改为「研究循环本批次完成度」+ 5 秒自动刷新。
+    # 旧实现读 ml_tb_status.json 的单阶段 progress (5→100 只有几个离散点),
+    # 且页面不会自动刷新, 观感就是「从来没动过」。
+    # 新口径: 本批次已试实验数 / (配置池 × EXEC_GRID), 单阶段信息并入文案;
+    # fragment 每 5 秒局部重绘本块, 不打断页面其余部分。
+    @st.fragment(run_every="5s")
+    def _live_progress():
+        status = _load("ml_tb_status.json") or {}
+        auto = _load("ml_tb_auto.json") or {}
+        running = bool(status.get("running"))
+        stage = status.get("stage", "-")
+        msg = status.get("message", "")
+        upd = status.get("updated_at", "-")
+        cycle = int(auto.get("cycle", 1) or 1)
+        exps = auto.get("experiments") or []
+        tried = sum(1 for e in exps if int(e.get("cycle", 0) or 0) == cycle)
+        try:  # 配置池/执行网格大小直接复用研究循环定义, 避免两处口径漂移
+            from zt_ml_auto import EXEC_GRID, configs
+            total = max(1, len(list(configs(cycle))) * len(EXEC_GRID))
+        except Exception:
+            total = max(1, tried)
+        pct = min(100.0, tried / total * 100.0)
+        text = f"{T('阶段', 'stage')}: {stage} · {msg} · {T('心跳', 'beat')} {upd}"
+        if running:
+            st.success(text)
+        else:
+            st.info(text)
+        st.progress(pct / 100.0,
+                    text=T(f"批次 {cycle} 进度: {tried}/{total} 组实验 ({pct:.1f}%)",
+                           f"Cycle {cycle}: {tried}/{total} experiments ({pct:.1f}%)"))
+        if auto:
+            tgt = float(auto.get("target_daily", 0.01) or 0.01)
+            bst = auto.get("best") or {}
+            fin = auto.get("final") or {}
+            stt = auto.get("status", "-")
+            badge = {"passed": "✅", "failed": "❌", "error": "❌"}.get(stt, "⏳")
+            st.caption(T(
+                f"{badge} 研究循环 {stt} · 批次 {auto.get('cycle', '-')} · "
+                f"累计已试 {auto.get('round', '-')} 组 · 目标 {tgt * 100:.2f}%/日 · "
+                f"当前最优 {_pct(bst.get('daily_mean_ret'), 3)}/日 "
+                f"({bst.get('label') or '-'}) · 终判 {_pct(fin.get('daily_mean_ret'), 3)}/日",
+                f"{badge} Research loop {stt} · cycle {auto.get('cycle', '-')} · "
+                f"tried {auto.get('round', '-')} · target {tgt * 100:.2f}%/day · "
+                f"best {_pct(bst.get('daily_mean_ret'), 3)}/day "
+                f"({bst.get('label') or '-'}) · final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
+            if auto.get("message"):
+                st.caption(auto["message"])
+            if auto.get("last_error"):
+                st.caption(T(f"最近一次异常: {auto['last_error']}（循环会自动重试）",
+                             f"Last error: {auto['last_error']} (auto retry)"))
 
+    _live_progress()
     auto = _load("ml_tb_auto.json") or {}
-    if auto:
-        tgt = float(auto.get("target_daily", 0.01) or 0.01)
-        bst = auto.get("best") or {}
-        fin = auto.get("final") or {}
-        stt = auto.get("status", "-")
-        badge = {"passed": "✅", "failed": "❌", "error": "❌"}.get(stt, "⏳")
-        st.caption(T(
-            f"{badge} 研究循环 {stt} · 批次 {auto.get('cycle', '-')} · "
-            f"已试 {auto.get('round', '-')} 组 · 目标 {tgt * 100:.2f}%/日 · "
-            f"当前最优 {_pct(bst.get('daily_mean_ret'), 3)}/日 "
-            f"({bst.get('label') or '-'}) · 终判 {_pct(fin.get('daily_mean_ret'), 3)}/日",
-            f"{badge} Research loop {stt} · cycle {auto.get('cycle', '-')} · "
-            f"tried {auto.get('round', '-')} · target {tgt * 100:.2f}%/day · "
-            f"best {_pct(bst.get('daily_mean_ret'), 3)}/day "
-            f"({bst.get('label') or '-'}) · final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
-        if auto.get("message"):
-            st.caption(auto["message"])
-        if auto.get("last_error"):
-            st.caption(T(f"最近一次异常: {auto['last_error']}（循环会自动重试）",
-                         f"Last error: {auto['last_error']} (auto retry)"))
 
     champ = _load("ml_tb_champion.json") or {}
     champ_file = champ.get("file") if champ else ""
