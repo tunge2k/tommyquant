@@ -884,6 +884,20 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
         _unlock()
 
 
+def _promote(lb: dict, tag: str):
+    """终判通过 → 按生产契约晋升生产模型 (全自动化, 零人工)。
+    失败不影响研究循环: 生产模型保持不变, 只记日志。"""
+    try:
+        import prod_export
+        champ = {"label": tag, "selected_on": "val", "phase": "val",
+                 "file": os.path.basename(_dataset_path(lb))}
+        s = prod_export.export(champ=champ)
+        print(f"[promote] 冠军 {tag} 已晋升生产模型: "
+              f"特征 {s['features_kept']}/{s['features_in']}", flush=True)
+    except Exception as e:
+        print(f"[promote] 晋升失败, 生产模型保持不变: {e}", flush=True)
+
+
 def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     """val 达标后跑一次 75/25 终判(留出段); 通过且超越冠军才算真正达标。
     同一份 log 里同一标签只允许执行一次: 重复执行读缓存, reused=true, 不重算。
@@ -958,6 +972,7 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     log["final"] = fin
     if passed:
         _mark_passed(log, fin)
+        _promote(lb, tag)          # 全自动化: 终判通过即晋升生产模型
     else:
         log["status"] = "running"
         log["message"] = (f"终判未达标/未超越冠军 {tag}: "

@@ -153,99 +153,6 @@ def _lgb_params():
                 num_threads=8, verbose=-1)
 
 
-def _walk(df, mode):
-    """单口径 walk-forward 训练 + 回测"""
-    import lightgbm as lgb
-    from sklearn.metrics import roc_auc_score
-
-    print(f"\n===== 口径: {mode}  ({len(df)} 行, 正样本 {int(df['y'].sum())}) =====",
-          flush=True)
-    params = _lgb_params()
-    records, last_model = [], None
-    for ty in range(FIRST_TEST_YEAR, int(df["year"].max()) + 1):
-        tr = df[df["year"] < ty]
-        te = df[df["year"] == ty]
-        if len(te) < 100 or len(tr) < 1000 or te["y"].nunique() < 2:
-            continue
-        t1 = time.time()
-        model = lgb.train(params, lgb.Dataset(tr[FEATURES], label=tr["y"]),
-                          num_boost_round=300)
-        p = model.predict(te[FEATURES])
-        auc = float(roc_auc_score(te["y"], p))
-        te = te.assign(p=p)
-        last_model = model
-
-        ics, hits, bases, rets, bmk, gaps, lims = [], [], [], [], [], [], []
-        for _, g_ in te.groupby("date"):
-            if len(g_) >= 50 and g_["y"].nunique() > 1:
-                ics.append(g_["p"].rank().corr(g_["y"].rank()))
-            elig = g_[g_["nxt_tradable"].fillna(1) == 1]
-            elig = elig[elig["nxt2_open"].notna() & (elig["nxt_open"] > 0)]
-            if len(elig) < TOP_K:
-                continue
-            top = elig.nlargest(TOP_K, "p")
-            hits.append(float(top["y"].mean()))
-            bases.append(float(elig["y"].mean()))
-            rets.append(float((top["nxt2_open"] / top["nxt_open"] - 1 - COST).mean()))
-            bmk.append(float((elig["nxt2_open"] / elig["nxt_open"] - 1).mean()))
-            gaps.append(float((top["nxt_open"] / top["t_close"] - 1).mean()))
-            lims.append(float((top["is_limit"] == 1).mean()))
-
-        cum = float(np.prod([1 + x for x in rets]) - 1) if rets else float("nan")
-        cum_b = float(np.prod([1 + x for x in bmk]) - 1) if bmk else float("nan")
-        rec = dict(year=ty, n_train=len(tr), n_test=len(te),
-                   auc=round(auc, 4),
-                   ic=round(float(np.nanmean(ics)) if ics else float("nan"), 4),
-                   days=len(rets),
-                   hit=round(float(np.mean(hits)), 4) if hits else None,
-                   base=round(float(np.mean(bases)), 4) if bases else None,
-                   ret=round(cum, 4), bmk=round(cum_b, 4),
-                   ex=round(cum - cum_b, 4),
-                   t1_gap=round(float(np.mean(gaps)), 4) if gaps else None,
-                   pick_limit=round(float(np.mean(lims)), 4) if lims else None)
-        records.append(rec)
-        print(f"{ty}: AUC {rec['auc']:.3f} IC {rec['ic']:+.3f} "
-              f"命中 {rec['hit']:.3f}/基准 {rec['base']:.3f} | "
-              f"策略 {rec['ret']:+.1%} 基准 {rec['bmk']:+.1%} 超额 {rec['ex']:+.1%} | "
-              f"T+1跳空 {rec['t1_gap']:+.2%} 选股中T日已涨停 {rec['pick_limit']:.0%} "
-              f"[{time.time()-t1:.0f}s]", flush=True)
-
-    imp = []
-    if last_model is not None:
-        gain = last_model.feature_importance("gain")
-        order = np.argsort(gain)[::-1][:15]
-        imp = [dict(name=FEATURES[i], gain=float(gain[i])) for i in order]
-
-    recent = [r for r in records if r["year"] in (2023, 2024, 2025)]
-    gate = bool(recent) and all(r["ex"] > 0 for r in recent)
-    return dict(mode=mode, n_rows=int(len(df)),
-                period=f"{records[0]['year']}-{records[-1]['year']}" if records else "",
-                years=records, importance=imp, gate_pass=gate)
-
-
-def train():
-    df = pd.read_parquet(PARQ)
-    df = df[df["y"].notna()].copy()
-    df["year"] = df["date"].str[:4].astype(int)
-    df["y"] = df["y"].astype("int8")
-    print(f"数据集 {len(df)} 行, 正样本 {int(df['y'].sum())}", flush=True)
-
-    models = {}
-    models["all"] = _walk(df, "all")
-    models["first_board"] = _walk(df[df["is_limit"] == 0].copy(), "first_board")
-
-    out = dict(cost=COST, top_k=TOP_K, models=models)
-    with open(RESULT, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=1)
-
-    for name, m in models.items():
-        print(f"\n[{name}] 特征重要度 Top10:")
-        for x in m["importance"][:10]:
-            print(f"  {x['name']:<14} {x['gain']:.0f}")
-        print(f"[{name}] 决策门（2023-2025 逐年扣费超额均 > 0）: "
-              f"{'PASS' if m['gate_pass'] else 'FAIL'}")
-    print(f"\n结果已写入 {RESULT}", flush=True)
-
 
 def export_env():
     """导出市场情绪序列 (T-1 口径) 供回测引擎在线打分读取
@@ -312,11 +219,9 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     if cmd == "build":
         build()
-    elif cmd == "train":
-        train()
     elif cmd == "all":
         build()
-        train()
+        fit()
     elif cmd == "env":
         export_env()
     elif cmd == "fit":
