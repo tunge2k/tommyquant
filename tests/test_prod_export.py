@@ -110,8 +110,8 @@ class TestExportDry(unittest.TestCase):
         mock_train.return_value = (mock_booster, {"ret1": 100, "amp": 50,
                                                   "mom5": 0.001})
         import ml_limit_up as mlu
-        champ = dict(label="w20_cont_v2", selected_on="val", phase="val",
-                     featset="v1")
+        champ = dict(label="w20_u10_d6_cont_v2", selected_on="val", phase="val",
+                     featset="v2")
         # 构造最小数据集: 只含 3 个契约特征 + y
         import pandas as pd
         ds_cols = ["ret1", "amp", "mom5", "y"]
@@ -119,9 +119,9 @@ class TestExportDry(unittest.TestCase):
             old_out = pe.OUT_DIR
             pe.OUT_DIR = d
             try:
+                # _lb_from_tag("w20_u10_d6_cont_v2") → _data_tag → "w20_cont_v2"
                 ds_path = os.path.join(d, "ml_tb_dataset_w20_cont_v2.parquet")
                 pd.DataFrame({c: [1.0] * 10 for c in ds_cols}).to_parquet(ds_path)
-                champ["file"] = ds_path
                 s = pe.export(champ=champ, dry=True)
                 self.assertEqual(s["features_in"], 3)
                 self.assertEqual(s["features_kept"], 2)   # mom5 gain<0.5% 被剔除
@@ -132,16 +132,15 @@ class TestExportDry(unittest.TestCase):
 
     @patch("prod_export._train")
     def test_dry_no_contract_features_raises(self, mock_train):
-        champ = dict(label="t1", selected_on="val", phase="val")
+        champ = dict(label="w20_u10_d6_cont_v2", selected_on="val", phase="val")
         import pandas as pd
         with tempfile.TemporaryDirectory() as d:
             old_out = pe.OUT_DIR
             pe.OUT_DIR = d
             try:
-                ds_path = os.path.join(d, "ml_tb_dataset_t1.parquet")
+                ds_path = os.path.join(d, "ml_tb_dataset_w20_cont_v2.parquet")
                 # 数据集不含任何契约特征
                 pd.DataFrame({"y": [1, 0], "other_col": [1.0, 2.0]}).to_parquet(ds_path)
-                champ["file"] = ds_path
                 with self.assertRaises(ValueError):
                     pe.export(champ=champ, dry=True)
             finally:

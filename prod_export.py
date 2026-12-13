@@ -27,7 +27,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
 import ml_limit_up as mlu
-from zt_ml_auto import CHAMPION, OUT_DIR  # 研究循环的冠军与产物目录
+from zt_ml_auto import CHAMPION, OUT_DIR, _data_tag, _lb_from_tag  # 研究循环的冠军与产物目录
 
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 MODEL_PATH = os.path.join(MODEL_DIR, "ml_first_board.txt")
@@ -49,8 +49,10 @@ def _load_champion() -> dict:
 
 
 def _dataset_of(champ: dict) -> str:
-    name = champ.get("file") or f"ml_tb_dataset_{champ.get('label', '')}.parquet"
-    path = os.path.join(OUT_DIR, os.path.basename(name))
+    """冠军数据集路径: 用 _lb_from_tag + _data_tag 构造 parquet 文件名"""
+    lb = _lb_from_tag(champ.get("label", ""))
+    tag = _data_tag(lb)
+    path = os.path.join(OUT_DIR, f"ml_tb_dataset_{tag}.parquet")
     if not os.path.exists(path):
         raise FileNotFoundError(f"冠军数据集不存在: {path}")
     return path
