@@ -14,7 +14,9 @@ class TestConfigPool(unittest.TestCase):
         self.assertEqual(auto.EXIT_MODE, "fixed")
         self.assertFalse(auto.ROTATE)
         self.assertEqual(auto.TP, 0.0)
-        self.assertEqual(len(auto.EXEC_GRID), 8 * len(auto.TP_GRID))
+        # issue #10: EXEC_GRID 增加 pos∈(0.90,0.70) 两档 → gate(2)×topn(2)×minhold(2)×pos(2)=16/tp档
+        self.assertEqual(len(auto.EXEC_GRID), 16 * len(auto.TP_GRID))
+        self.assertEqual({c["pos"] for c in auto.EXEC_GRID}, {0.90, 0.70})
 
     def test_research_rotate_default_off(self):
         """问题2 诊断结论: 研究层 config.ROTATE 默认必须关闭, 与生产 zt_ml_auto.ROTATE 对齐。

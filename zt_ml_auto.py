@@ -74,10 +74,33 @@ UPDN = [(0.10, 0.06), (0.08, 0.05), (0.15, 0.08),
         (0.06, 0.04), (0.20, 0.10), (0.12, 0.07)]
 
 # 执行参数网格（复用同一份模型, 只重跑组合模拟, 成本低）。
-# exit_mode/rotate 由环境常量固化（trail 禁用、换出关闭）; tp 纳入网格维度,
-# 冠军比较仍在 val 段进行（留出段只终判一次, 语义不变）
-EXEC_GRID = [dict(gate=g, topn=n, minhold=h, buffer=2, tp=tp)
-             for g in (0.90, 0.0) for n in (3, 5) for h in (3, 5) for tp in TP_GRID]
+# exit_mode/rotate 由环境常量固化（trail 禁用、换出关闭）; tp 纳入网格维度;
+# issue #10: TARGET_POS 90/70 两档条件部署进枚举, 让数据说话（固定 75% 的
+# 闲置资金既是钝刀也是机会成本——信号强时没钱可买, 信号弱时空闲照付）。
+# 冠军比较仍在主评估段进行（留出段只终判一次, 语义不变）
+EXEC_GRID = [dict(gate=g, topn=n, minhold=h, buffer=2, tp=tp, pos=p)
+             for g in (0.90, 0.0) for n in (3, 5) for h in (3, 5)
+             for tp in TP_GRID for p in (0.90, 0.70)]
+
+
+def _exec_key(cfg: dict) -> str:
+    """执行参数唯一键（tried 去重用）: 与 EXEC_GRID 字段一一对应, 消除两处拼接漂移"""
+    return (f"{cfg['gate']:.2f}|{cfg['topn']}|{cfg['minhold']}"
+            f"|{cfg['buffer']}|{cfg['tp']:.2f}|{cfg['pos']:.2f}")
+
+
+def _wf_ic_gate(wf_report: dict) -> tuple:
+    """issue #10 四道门槛之「IC 方向一致」新口径:
+    12 个年度 OOS 段 Rank IC 方向一致 —— 允许个别年份为负,
+    但不得连续两年以上为负（≥3 年连续负 IC 说明策略方向不稳定）。
+    返回 (passed, 最长连续负 IC 年数, 年度段数)"""
+    ics = [v.get("ic") for v in (wf_report or {}).values()
+           if isinstance(v, dict) and v.get("ic") is not None]
+    run = worst = 0
+    for ic in ics:
+        run = run + 1 if ic < 0 else 0
+        worst = max(worst, run)
+    return worst <= 2, worst, len(ics)
 
 
 def _tag(lb: dict) -> str:
@@ -179,11 +202,15 @@ def _untagged_dataset(lb: dict) -> str:
 
 
 def _val_done(tag: str, data_path: str) -> bool:
-    """上次已在 val 段训练完（结果晚于数据集）则跳过重训, 便于中断后续跑"""
+    """主评估已训练完（结果晚于数据集）则跳过重训, 便于中断后续跑。
+    issue #10: 接受 wf（walk-forward 主评估, train 产出）与旧 val 两种 phase,
+    旧结果保留断点续跑能力; 留出段终判(phase=holdout)不算主评估完成。"""
     p = os.path.join(OUT_DIR, f"ml_tb_result_{tag}.json")
     if not (os.path.exists(p) and data_path and os.path.exists(data_path)):
         return False
     res = _read(tag)
+    if res.get("phase") == "wf":
+        return os.path.getmtime(p) >= os.path.getmtime(data_path)
     if res.get("phase") != "val" or not res.get("split"):
         return False
     return os.path.getmtime(p) >= os.path.getmtime(data_path)
@@ -285,6 +312,16 @@ def _metrics(res: dict) -> dict:
         except (TypeError, KeyError, ValueError):
             return None
 
+    # issue #10: walk-forward 分年报告 = train() 逐年 IC × sim per_year 分年收益/回撤
+    sim_years = sim.get("per_year") or {}
+    wf_report = {}
+    for y, m in (res.get("years") or {}).items():
+        if not (isinstance(m, dict) and m.get("ic") is not None):
+            continue
+        py = sim_years.get(str(y)) or {}
+        wf_report[str(y)] = dict(ic=m.get("ic"), annual_return=py.get("ret"),
+                                 max_drawdown=py.get("mdd"))
+
     return dict(
         daily_mean_ret=sim.get("daily_mean_ret"),
         excess_annual=_ex(sim),                    # 扣费后年化超额(主口径)
@@ -314,7 +351,8 @@ def _metrics(res: dict) -> dict:
         win_rate=sim.get("win_rate"), trades=sim.get("trades"),
         turnover_annual=sim.get("turnover_annual"),
         exit_mode=sim.get("exit_mode"), rotate=sim.get("rotate"),
-        tp_pct=sim.get("tp_pct"))
+        tp_pct=sim.get("tp_pct"),
+        wf_report=wf_report)                      # 12 个年度 OOS 段分年报告
 
 
 def _judge(m: dict) -> tuple:
@@ -338,6 +376,15 @@ def _judge(m: dict) -> tuple:
             ratio = m.get("ic_pos_ratio")
             if ratio is None or ratio < 0.6:
                 reasons.append(f"IC>0 年份占比 {ratio} < 60%")
+        # issue #10 四道门槛: 主评估的 12 个年度 OOS 段 IC 方向一致
+        # （允许个别年份为负, 但不得连续两年以上为负）。
+        # 仅当主评估是 walk-forward（wf_report 存在）时判定; 旧结果与终判(75/25
+        # holdout)不带 wf_report, 保持原口径不受影响。
+        rep = m.get("wf_report")
+        if rep:
+            ok, worst, n = _wf_ic_gate(rep)
+            if not ok:
+                reasons.append(f"年度 OOS IC 连续 {worst} 年为负 ({n} 段)")
     dd = m.get("max_drawdown")
     if dd is None or dd < MAX_DD_FLOOR:
         reasons.append(f"回撤 {dd} 劣于下限 {MAX_DD_FLOOR:.0%}")
@@ -696,13 +743,14 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 tag = _tag(lb)
                 if tag in finalized:
                     continue
-                if all(f"{tag}|{c['gate']:.2f}|{c['topn']}|{c['minhold']}|{c['buffer']}|{c['tp']:.2f}"
-                       in tried for c in EXEC_GRID):
+                if all(f"{tag}|{_exec_key(c)}" in tried for c in EXEC_GRID):
                     continue
                 progressed = True
 
+                # issue #10: 主评估改为 walk-forward（train, 12 个年度 OOS 段）,
+                # 不再用单一切分的 val 段训练; 75/25 留出段只留给终判一次
                 data = _dataset_path(lb)
-                env = _env_for(lb, ZT_ML_PHASE="val", ZT_ML_VAL_RATIO=VAL_RATIO)
+                env = _env_for(lb)
                 if lb["label"] == "cont":
                     env["ZT_ML_DATA"] = data   # cont 数据集按 (窗口,特征) 唯一, up/dn 共用
                 reuse = ""
@@ -735,11 +783,11 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     print(f"[reuse] {tag} ← {os.path.basename(reuse)}", flush=True)
 
                 if not _val_done(tag, data):
-                    log["message"] = f"批次 {cycle} · val 训练 {tag}"
+                    log["message"] = f"批次 {cycle} · walk-forward 训练 {tag}"
                     _save(log)
-                    print(f"[val] {tag} 训练/验证", flush=True)
-                    if _run(["holdout"], env) != 0:
-                        log["last_error"] = f"val 训练 {tag} 失败"
+                    print(f"[wf] {tag} walk-forward 训练 (12 个年度 OOS 段)", flush=True)
+                    if _run(["train"], env) != 0:
+                        log["last_error"] = f"walk-forward 训练 {tag} 失败"
                         _save(log)
                         print(f"[error] {log['last_error']}", flush=True)
                         time.sleep(5)
@@ -748,20 +796,20 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     print(f"[skip] {tag} val 已完成, 直接复用", flush=True)
 
                 for cfg in EXEC_GRID:
-                    key = (f"{tag}|{cfg['gate']:.2f}|{cfg['topn']}"
-                           f"|{cfg['minhold']}|{cfg['buffer']}|{cfg['tp']:.2f}")
+                    key = f"{tag}|{_exec_key(cfg)}"
                     if key in tried:
                         continue
                     sim_env = dict(env)
                     sim_env.update(
                         ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
                         ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
-                        ZT_ML_POS=POS, ZT_ML_EXIT=EXIT_MODE,
+                        ZT_ML_POS=cfg["pos"], ZT_ML_EXIT=EXIT_MODE,
                         ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
                         ZT_ML_FILL_MODE=FILL_MODE,
                         ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
                     name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
-                            f"hold{cfg['minhold']} buf{cfg['buffer']} tp{cfg['tp']:.2f}")
+                            f"hold{cfg['minhold']} buf{cfg['buffer']} "
+                            f"tp{cfg['tp']:.2f} pos{cfg['pos']:.0%}")
                     log["round"] = len(log["experiments"]) + 1
                     log["message"] = f"批次 {cycle} · 实验 {log['round']}: {name}"
                     _save(log)
@@ -795,7 +843,8 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                                benchmark_pool_annual=m.get("benchmark_pool_annual"),
                                excess_pool_annual=m.get("excess_pool_annual"),
                                win_rate=m.get("win_rate"), trades=m.get("trades"),
-                               turnover_annual=m.get("turnover_annual"))
+                               turnover_annual=m.get("turnover_annual"),
+                               wf_report=m.get("wf_report"))
                     # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
                     # 5 仓组合靠几笔运气交易刷出的日均收益不再主导排序);
                     # alpha_score 缺失(旧结果无 overall 段)时退回旧口径
@@ -932,7 +981,8 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         return
     env.update(ZT_ML_TOPN=best["topn"], ZT_ML_GATE=best["gate"],
                ZT_ML_MINHOLD=best["minhold"], ZT_ML_BUFFER=best["buffer"],
-               ZT_ML_POS=POS, ZT_ML_EXIT=best.get("exit_mode", EXIT_MODE),
+               ZT_ML_POS=(best.get("pos") or POS),   # issue #10: 复用冠军胜出的 pos 档位
+               ZT_ML_EXIT=best.get("exit_mode", EXIT_MODE),
                ZT_ML_ROTATE=int(best.get("rotate", int(ROTATE))),
                ZT_ML_TP=best.get("tp", TP),
                ZT_ML_FILL_MODE=best.get("fill_mode", FILL_MODE),

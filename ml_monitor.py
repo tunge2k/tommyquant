@@ -153,7 +153,8 @@ def render(lang: str = "zh"):
     # 5 秒刷新内必有可见变化 (已进行 X 分 Y 秒 每次都跳动)。
     # 批次总进度 (1440 组, 一组实验 20-40 分钟 ≈ 0.07%) 粒度太粗, 降级为 caption;
     # 顺带保留心跳时间——本次就是靠它发现循环被 ml_tb_paused 暂停了 19 小时。
-    _STAGE_SECONDS = {"build": 420, "holdout": 900, "sim": 300, "val": 600, "cv": 900}
+    _STAGE_SECONDS = {"build": 420, "holdout": 900, "sim": 300, "val": 600, "cv": 900,
+                      "wf": 2700}     # issue #10: walk-forward 12 个年度段 ≈ 45 分钟
 
     @st.fragment(run_every="5s")
     def _live_progress():

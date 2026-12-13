@@ -175,6 +175,10 @@ def train():
     years = {}
     oos_parts = []
     importances = []
+    # issue #10: walk-forward 升级为主评估（12 个年度 OOS 段）; 状态回写供容器页面观察
+    years_total = int(df["year"].max()) - FIRST_TEST_YEAR + 1
+    _status(running=True, stage="wf", progress=5,
+            message=f"walk-forward 主评估: {years_total} 个年度 OOS 段")
     for ty in range(FIRST_TEST_YEAR, int(df["year"].max()) + 1):
         cutoff, gap = _train_cutoff(dates, ty)
         tr = df[df["date"] <= cutoff]
@@ -193,6 +197,10 @@ def train():
                                        "score": p.astype("float32")}))
         imp = model.feature_importance("gain")
         importances.append(imp / imp.sum())
+        prog = 5 + int(85 * (ty - FIRST_TEST_YEAR + 1) / max(years_total, 1))
+        _status(stage="wf", progress=prog,
+                message=f"walk-forward {ty}/{FIRST_TEST_YEAR + years_total - 1}: "
+                        f"IC {m['ic']:+.3f}")
         print(f"{ty}: cutoff {cutoff} (隔离 {gap} 交易日) | IC {m['ic']:+.3f} "
               f"AUC胜率 {m['auc_win']:.3f} | Top5 {m['top5']:+.2%} "
               f"Top10 {m['top10']:+.2%} 全市场 {m['univ']:+.2%} | "
@@ -200,6 +208,11 @@ def train():
 
     oos = pd.concat(oos_parts, ignore_index=True)
     oos.to_parquet(OOS_PARQ, index=False)
+    # issue #10: 全跨度 overall alpha 指标（_metrics 需要 ov.ic_ir/days 算 alpha_score）,
+    # 只 merge ret_tb 一列, 避免复制全特征面板
+    full = oos.merge(df[["date", "symbol", "ret_tb"]],
+                     on=["date", "symbol"], how="inner")
+    overall = _alpha_metrics(full, full["score"].to_numpy())
     imp = np.mean(importances, axis=0) if importances else np.zeros(len(FEATURES))
     order = np.argsort(imp)[::-1][:15]
     importance = [dict(name=FEATURES[i], gain=round(float(imp[i]), 4)) for i in order]
@@ -207,8 +220,10 @@ def train():
     for x in importance:
         print(f"  {x['name']:<18} {x['gain']:.3f}")
 
-    res = dict(cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+    res = dict(phase="wf", mode="walk_forward",   # issue #10: 主评估标识, _val_done 据此续跑
+               cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
+               first_test_year=FIRST_TEST_YEAR,
                dataset=dict(rows=int(len(df)),
                             start=str(df["date"].min()), end=str(df["date"].max()),
                             pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),
@@ -216,9 +231,12 @@ def train():
                             hit_dn=round(float((df["ret_tb"] <= -DN_PCT + 0.001).mean()), 4),
                             max_ret_mean=round(float(df["max_ret"].mean()), 4),
                             fut_limit=round(float(df["fut_limit"].mean()), 4)),
-               event_study=event, importance=importance, years={str(k): v for k, v in years.items()})
+               overall=overall, event_study=event, importance=importance,
+               years={str(k): v for k, v in years.items()})
     with open(RESULT, "w", encoding="utf-8") as f:
         json.dump(res, f, ensure_ascii=False, indent=1)
+    _status(running=False, stage="wf_done", progress=100,
+            message=f"walk-forward 完成: {len(years)} 个年度 OOS 段")
     print(f"\nOOS 打分 {len(oos)} 行 → {OOS_PARQ}", flush=True)
 
 
