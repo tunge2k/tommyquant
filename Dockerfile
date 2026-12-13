@@ -53,6 +53,7 @@ COPY macro_source.py .
 COPY rt_feed.py .
 COPY custom_strategy.py .
 COPY ml_limit_up.py .
+COPY prod_export.py .
 COPY ml_monitor.py .
 COPY research/zt_ml_tb ./research/zt_ml_tb
 COPY zt_ml_auto.py .
