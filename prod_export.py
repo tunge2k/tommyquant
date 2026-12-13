@@ -58,11 +58,29 @@ def _dataset_of(champ: dict) -> str:
     return path
 
 
-def _train(df: pd.DataFrame, features: list, label_mode: str) -> tuple:
+def _label_col(label_mode: str, df: pd.DataFrame) -> str:
+    """根据标签口径选数据集列: cont→max_ret, triple→label_ret, binary→max_ret 阈值化"""
+    if label_mode == "cont" and "max_ret" in df.columns:
+        return "max_ret"
+    if label_mode == "triple" and "label_ret" in df.columns:
+        return "label_ret"
+    # 兜底: 有 max_ret 用 max_ret, 有 label_ret 用 label_ret
+    for c in ("max_ret", "label_ret"):
+        if c in df.columns:
+            return c
+    raise ValueError(f"数据集无标签列 (max_ret/label_ret), 可用列: {list(df.columns)[:10]}")
+
+
+def _train(df: pd.DataFrame, features: list, label_mode: str,
+           label_col: str) -> tuple:
     """按契约特征训练; 返回 (booster, gain 字典)。"""
     import lightgbm as lgb
     X = df[features].astype("float32").to_numpy()
-    y = df["y"].to_numpy()
+    y_raw = df[label_col].to_numpy()
+    if label_mode == "binary":
+        y = (y_raw > 0).astype(int)
+    else:
+        y = y_raw
     if label_mode == "binary":
         model = lgb.LGBMClassifier(n_estimators=EARLY_STOP, learning_rate=0.03,
                                   num_leaves=31, subsample=0.8,
@@ -91,9 +109,11 @@ def export(champ: dict | None = None, dry: bool = False) -> dict:
     champ = champ or _load_champion()
     ds = _dataset_of(champ)
     df = pd.read_parquet(ds)
-    label_mode = "binary" if champ.get("label") in ("binary", "first_board") \
-        else str(champ.get("label", "binary"))
-    featset = champ.get("featset", "v1")
+    # 从冠军 tag 解析标签口径: w20_u10_d6_cont_v2 → label="cont"
+    lb = _lb_from_tag(champ.get("label", ""))
+    label_mode = lb.get("label", "cont")
+    featset = champ.get("featset", lb.get("featset", "v1"))
+    label_col = _label_col(label_mode, df)
 
     # 契约 = PROD_FEATURES ∩ 数据集实际列
     features = [f for f in mlu.PROD_FEATURES if f in df.columns]
@@ -101,11 +121,11 @@ def export(champ: dict | None = None, dry: bool = False) -> dict:
     if not features:
         raise ValueError("冠军数据集无任何契约特征, 拒绝晋升")
 
-    booster, gain = _train(df, features, label_mode)
+    booster, gain = _train(df, features, label_mode, label_col)
     features2 = _prune(gain, features)
     if len(features2) < len(features):
         # 剔除后重训一次, 保证模型与最终特征列表一致
-        booster, gain = _train(df, features2, label_mode)
+        booster, gain = _train(df, features2, label_mode, label_col)
     pruned = [f for f in features if f not in features2]
 
     summary = {

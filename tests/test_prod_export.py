@@ -112,9 +112,9 @@ class TestExportDry(unittest.TestCase):
         import ml_limit_up as mlu
         champ = dict(label="w20_u10_d6_cont_v2", selected_on="val", phase="val",
                      featset="v2")
-        # 构造最小数据集: 只含 3 个契约特征 + y
+        # 构造最小数据集: 只含 3 个契约特征 + max_ret (cont 标签列)
         import pandas as pd
-        ds_cols = ["ret1", "amp", "mom5", "y"]
+        ds_cols = ["ret1", "amp", "mom5", "max_ret"]
         with tempfile.TemporaryDirectory() as d:
             old_out = pe.OUT_DIR
             pe.OUT_DIR = d
@@ -140,7 +140,7 @@ class TestExportDry(unittest.TestCase):
             try:
                 ds_path = os.path.join(d, "ml_tb_dataset_w20_cont_v2.parquet")
                 # 数据集不含任何契约特征
-                pd.DataFrame({"y": [1, 0], "other_col": [1.0, 2.0]}).to_parquet(ds_path)
+                pd.DataFrame({"max_ret": [1, 0], "other_col": [1.0, 2.0]}).to_parquet(ds_path)
                 with self.assertRaises(ValueError):
                     pe.export(champ=champ, dry=True)
             finally:
