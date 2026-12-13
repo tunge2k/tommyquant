@@ -53,6 +53,24 @@ if [ "${ZT_ML_AUTO_DAEMON:-1}" = "1" ]; then
   echo "ML 研究循环守护已启动 (pid=$!)"
 fi
 
+# 1.8 生产模型月度滚动重训 (cron 替代): 每月 1 号自动用当前冠军重训生产模型
+#     prod_export.export() 失败只打日志不中断, 旧模型保持不变
+if [ "${ZT_ML_PROD_CRON:-1}" = "1" ]; then
+  (
+    while true; do
+      day=$(date +%d)
+      if [ "$day" = "01" ] && [ -f /app/data/zt_research/ml_tb_champion.json ]; then
+        echo "[entrypoint] 月度重训: $(date +%Y-%m-%d) 用当前冠军重训生产模型"
+        python -X utf8 prod_export.py || true
+        echo "[entrypoint] 月度重训完成, 等待下月"
+      fi
+      # 每小时检查一次, 1 号当天只跑一次
+      sleep 3600
+    done
+  ) &
+  echo "月度重训守护已启动 (pid=$!)"
+fi
+
 # 2. 前台启动 Streamlit (主进程)
 exec streamlit run streamlit_app.py \
     --server.port=8501 \
