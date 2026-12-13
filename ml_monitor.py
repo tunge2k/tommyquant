@@ -149,19 +149,47 @@ def render(lang: str = "zh"):
     if st.button(T("🔄 刷新状态", "🔄 Refresh")):
         st.rerun()
 
-    # 方案 A (2026-12-13): 进度条改为「研究循环本批次完成度」+ 5 秒自动刷新。
-    # 旧实现读 ml_tb_status.json 的单阶段 progress (5→100 只有几个离散点),
-    # 且页面不会自动刷新, 观感就是「从来没动过」。
-    # 新口径: 本批次已试实验数 / (配置池 × EXEC_GRID), 单阶段信息并入文案;
-    # fragment 每 5 秒局部重绘本块, 不打断页面其余部分。
+    # 方案 A v2 (2026-12-13): 主进度条改为「当前实验阶段进度」, 按时间估算,
+    # 5 秒刷新内必有可见变化 (已进行 X 分 Y 秒 每次都跳动)。
+    # 批次总进度 (1440 组, 一组实验 20-40 分钟 ≈ 0.07%) 粒度太粗, 降级为 caption;
+    # 顺带保留心跳时间——本次就是靠它发现循环被 ml_tb_paused 暂停了 19 小时。
+    _STAGE_SECONDS = {"build": 420, "holdout": 900, "sim": 300, "val": 600, "cv": 900}
+
     @st.fragment(run_every="5s")
     def _live_progress():
         status = _load("ml_tb_status.json") or {}
         auto = _load("ml_tb_auto.json") or {}
         running = bool(status.get("running"))
-        stage = status.get("stage", "-")
+        stage = str(status.get("stage", "-") or "-")
         msg = status.get("message", "")
-        upd = status.get("updated_at", "-")
+        upd = str(status.get("updated_at", "-") or "-")
+        paused = os.path.exists(os.path.join(_research_dir(), "ml_tb_paused"))
+
+        # updated_at 只在阶段切换时写入, 「now - updated_at」即当前阶段已耗时
+        elapsed = 0.0
+        try:
+            t0 = datetime.strptime(upd[:19], "%Y-%m-%d %H:%M:%S")
+            elapsed = max(0.0, (datetime.now() - t0).total_seconds())
+        except Exception:
+            pass
+        typ = float(_STAGE_SECONDS.get(stage, 300.0))
+        frac = min(elapsed / typ, 0.95) if running else 0.0
+        mins, secs = divmod(int(elapsed), 60)
+
+        head = T(f"阶段: {stage} · {msg}", f"Stage: {stage} · {msg}")
+        if paused:
+            st.warning(head + T(" · ⏸ 研究循环已暂停 (ml_tb_paused)",
+                                " · loop paused (ml_tb_paused)"))
+        elif running:
+            st.success(head)
+        else:
+            st.info(head)
+        st.progress(frac, text=T(
+            f"当前实验 {stage}: 已进行 {mins}分{secs:02d}秒 / 预计约 {typ / 60:.0f} 分钟"
+            f"（{frac * 100:.1f}%）",
+            f"Current run {stage}: {mins}m{secs:02d}s elapsed / ~{typ / 60:.0f}min"
+            f" expected ({frac * 100:.1f}%)"))
+        # 批次总进度: 只作说明性小字
         cycle = int(auto.get("cycle", 1) or 1)
         exps = auto.get("experiments") or []
         tried = sum(1 for e in exps if int(e.get("cycle", 0) or 0) == cycle)
@@ -171,14 +199,11 @@ def render(lang: str = "zh"):
         except Exception:
             total = max(1, tried)
         pct = min(100.0, tried / total * 100.0)
-        text = f"{T('阶段', 'stage')}: {stage} · {msg} · {T('心跳', 'beat')} {upd}"
-        if running:
-            st.success(text)
-        else:
-            st.info(text)
-        st.progress(pct / 100.0,
-                    text=T(f"批次 {cycle} 进度: {tried}/{total} 组实验 ({pct:.1f}%)",
-                           f"Cycle {cycle}: {tried}/{total} experiments ({pct:.1f}%)"))
+        st.caption(T(
+            f"批次 {cycle} 总进度: {tried}/{total} 组实验 ({pct:.1f}%) · 心跳 {upd}"
+            f" · 累计已试 {auto.get('round', '-')} 组",
+            f"Cycle {cycle}: {tried}/{total} experiments ({pct:.1f}%) · beat {upd}"
+            f" · total tried {auto.get('round', '-')}"))
         if auto:
             tgt = float(auto.get("target_daily", 0.01) or 0.01)
             bst = auto.get("best") or {}
