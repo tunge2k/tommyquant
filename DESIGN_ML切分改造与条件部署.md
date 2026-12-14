@@ -25,6 +25,7 @@
 | TARGET_POS 两档 | EXEC_GRID 增加 pos∈(0.90, 0.70)；sim_env `ZT_ML_POS=cfg["pos"]`；执行参数键 `_exec_key` 统一拼接（含 pos），tried 去重两处共用 | zt_ml_auto.py |
 | 终判 pos 复用 | `ZT_ML_POS = best.get("pos") or POS`——冠军在哪个档位胜出，终判就按哪个档位验证 | zt_ml_auto.py `_final_judge` |
 | 断点续跑 | `train()` 结果写 `phase="wf"`；`_val_done` 接受 wf（mtime 晚于数据集）与旧 val，holdout 结果不算主评估完成 | zt_ml_auto.py |
+| 滚动衔接 | 旧 val 配置直接跳过（`res0.phase not in ("wf",)` → skip）：避免 180 配置 × 16 键的过时 val 重刷淹没 wf 评估；历史行保留，新评估只在 wf 口径上进行 | zt_ml_auto.py 主循环 |
 | 状态回写 | `train()` 逐年 `_status(stage="wf")`，进度条可见；`ml_monitor._STAGE_SECONDS["wf"]=2700` | train.py / ml_monitor.py |
 | overall alpha 指标 | `train()` 补 overall=`_alpha_metrics`(全跨度 OOS ∷ ret_tb 轻量 merge)，保住 alpha_score 冠军排序键 | train.py |
 

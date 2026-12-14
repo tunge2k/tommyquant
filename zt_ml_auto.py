@@ -743,6 +743,13 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 tag = _tag(lb)
                 if tag in finalized:
                     continue
+                res0 = _read(tag)
+                if res0 and res0.get("phase") not in ("wf",):
+                    # issue #10: 主评估已切 walk-forward。旧 val 结果的配置不再用
+                    # 新 pos 网格重刷——180 配置 × 16 键的过时重刷要花数天,
+                    # 且 val 口径结果与新 wf 口径不可比, 会污染实验表;
+                    # 这些配置的历史行保留, 新评估只在 wf 口径上进行。
+                    continue
                 if all(f"{tag}|{_exec_key(c)}" in tried for c in EXEC_GRID):
                     continue
                 progressed = True

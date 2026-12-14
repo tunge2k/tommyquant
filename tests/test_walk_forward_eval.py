@@ -145,5 +145,40 @@ class TestValDoneWfPhase(unittest.TestCase):
                 self.assertFalse(auto._val_done("t", data))
 
 
+class TestLegacyConfigSkip(unittest.TestCase):
+    """issue #10 滚动衔接: 旧 val 配置不再用新 pos 网格重刷, 直接跳过"""
+
+    def _write_res(self, tmp, phase):
+        d = os.path.join(tmp, "research")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "ml_tb_result_t.json")
+        with open(p, "w") as f:
+            json.dump({"phase": phase} if phase == "wf" else
+                      {"phase": phase, "split": {"a": 1}}, f)
+        return d
+
+    def test_legacy_val_result_skips_regrid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._write_res(tmp, "val")
+            with mock.patch.object(auto, "OUT_DIR", d):
+                res0 = auto._read("t")
+                self.assertTrue(res0 and res0.get("phase") not in ("wf",))
+
+    def test_wf_result_not_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._write_res(tmp, "wf")
+            with mock.patch.object(auto, "OUT_DIR", d):
+                res0 = auto._read("t")
+                self.assertFalse(res0 and res0.get("phase") not in ("wf",))
+
+    def test_missing_result_not_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "research")
+            os.makedirs(d, exist_ok=True)
+            with mock.patch.object(auto, "OUT_DIR", d):
+                res0 = auto._read("t")
+                self.assertFalse(res0)
+
+
 if __name__ == "__main__":
     unittest.main()
