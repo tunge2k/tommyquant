@@ -128,13 +128,28 @@ CREATE TABLE IF NOT EXISTS zt_day_progress (
 
 
 def _n(x):
-    """NaN -> None"""
-    try:
-        import math
-        v = float(x)
-        return None if math.isnan(v) else v
-    except (TypeError, ValueError):
+    """sqlite 兼容化: None/NaN → None; numpy 数值 → python 原生; 字符串原样。
+
+    旧版对不可 float 化的值一律返回 None —— '000001.SZ' → None、
+    '20100428' → 20100428.0, 导致事件表 ts_code 全空（issue #12 实查根因）。
+    """
+    if x is None:
         return None
+    if isinstance(x, str):
+        return x
+    try:
+        if x != x:                      # NaN
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(x, (bool, int)):
+        return int(x)
+    if isinstance(x, float):
+        return float(x)
+    try:
+        return x.item()                 # numpy 标量
+    except AttributeError:
+        return x
 
 
 def trading_days(pro, start=START_DAY):

@@ -226,6 +226,16 @@ class TestInsertGuard(unittest.TestCase):
             conn, "zt_forecast", df,
             ["ts_code", "ann_date", "end_date"]), 1)
 
+    def test_n_keeps_strings(self):
+        """根因修复回归: 字符串原样, 数字串不再 float 化, NaN → None"""
+        import zt_backfill
+        self.assertEqual(zt_backfill._n("000001.SZ"), "000001.SZ")
+        self.assertEqual(zt_backfill._n("20100428"), "20100428")
+        self.assertIsNone(zt_backfill._n(float("nan")))
+        self.assertIsNone(zt_backfill._n(None))
+        self.assertEqual(zt_backfill._n(3.5), 3.5)
+        self.assertEqual(zt_backfill._n(7), 7)
+
 
 class TestStrategyRequirements(unittest.TestCase):
     """验收 2/改动一: 策略声明事件依赖, ensure_for_strategy 能触发补数"""
