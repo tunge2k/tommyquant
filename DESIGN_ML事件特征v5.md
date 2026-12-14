@@ -75,6 +75,18 @@ zt_ml_tb build (FEATSET=v5)
 - 接口无权限 → 预检失败即跳过该子任务 + 降级方案说明，不进 call_retry 空转。
 - 容器布局差异 → `zt_backfill._default_db()` 优先 `data/zt_research/zt_research.db`。
 - 部署缺口 → `zt_backfill.py` 首次加入部署清单（此前容器内不存在）。
+- `_insert_df` 防呆 → cols_want 含 ts_code 但 df 缺列或全空 → 拒写返回 -1，
+  调用方不 mark day_progress（留待重试），杜绝「行数>0 但数据不可用」。
+- `_n()` 根因（2026-12-14 实查）→ 旧版对不可 float 化字符串一律返回 None
+  （`'000001.SZ'` → None）、数字串 float 化（`'20100428'` → 20100428.0），
+  导致四表 ts_code 全空、日期带 `.0`，SQLite TEXT affinity 存成坏字符串。
+  修复后字符串原样、NaN → None、numpy 标量 → python 原生（commit 3cfe7fb）。
+  教训：三次清库重补（490383/110467/27318/80803 行 → 清 → 重补仍坏 → 修 `_n` 后第三次重补成功）。
+- **旧拷贝陷阱（2026-12-14 二次实查）**→ `/app/data/zt_research/`（挂载卷, 跨容器重建
+  存活）里存有 12月4日 的旧版 `zt_backfill.py`；外部触发方以 cwd=该目录运行
+  `python -u zt_backfill.py ann` 时命中旧代码，第三次重补期间再度写入 9.4 万行坏数据。
+  处置：用 /app 修复版覆盖该旧拷贝 + 杀残留进程 + 第四次彻底清库后单进程干净重补。
+  教训：挂载卷内的脚本副本不受 Dockerfile 白名单管控，属部署盲区。
 
 ## 7. 测试设计（tests/test_event_features.py，14 项）
 

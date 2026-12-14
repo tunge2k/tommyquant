@@ -12,7 +12,7 @@
 | T5 | build.py 事件表合并（PIT） | build.py | _read_event_tables/_ffill_spread/_merge_events_v5 + v5 分支 + 覆盖率打印 | 前视守护单测 | T2 | ✅ |
 | T6 | features.py + config.py v5 特征 | features.py, config.py | _add_v5_features；FEATURES_V5/EXTRA | 清单与基线快照单测 | T5 | ✅ |
 | T7 | 测试 + py_compile + 全量 | tests/test_event_features.py | 14 项单测 | 全过 + 全量 OK | T3~T6 | ✅ 14 项 OK；全量 551 OK |
-| T8 | 文档 + commit/push/deploy + 容器验收 | 三件套 + _commit_msg.txt | 容器 v5 build 冒烟 + issue 回报 | 验收 1/3/4 逐条 | T7 | 🔄 进行中 |
+| T8 | 文档 + commit/push/deploy + 容器验收 | 三件套 + _commit_msg.txt | 容器 v5 build 冒烟 + issue 回报 | 验收 1/3/4 逐条 | T7 | 🔄 进行中（_n 根因修复 3cfe7fb 已部署，第三次全量重补进行中） |
 
 ## 数据层实查结论（T4 首次全量的处理）
 

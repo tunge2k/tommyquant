@@ -123,6 +123,8 @@ def _norm8(s):
 def _ts_to_symbol(s: pd.Series) -> pd.Series:
     """ts_code (000001.SZ) → symbol (sz000001), 与 zt_backfill.ts_to_symbol 同口径"""
     p = s.astype(str).str.split(".", n=1, expand=True)
+    if p.shape[1] < 2:            # 全部无后缀/空帧 → 全部无效
+        return pd.Series(np.nan, index=s.index, dtype="object")
     return p[1].str.lower() + p[0]
 
 
@@ -150,8 +152,11 @@ def _read_event_tables(c):
             out[key] = _empty_event(cols)
             continue
         t = pd.read_sql(f"SELECT {','.join(cols)} FROM {table}", c)
+        n_raw = len(t)
         t = t.dropna(subset=["ts_code"])
         t = t[t["ts_code"].astype(str).str.contains(".", regex=False)].copy()
+        print(f"  事件表 {table}: 总行 {n_raw} → 有效(ts_code 含.) {len(t)}",
+              flush=True)
         t["symbol"] = _ts_to_symbol(t["ts_code"])
         t["_day"] = t[day_col].map(_norm8)
         out[key] = t
@@ -179,6 +184,10 @@ def _ffill_spread(df, ev, cols):
         for dst in cols.values():
             df[dst] = np.nan
         return df
+    # 目标列统一 object dtype: fc_ann/ex_ann 要存日期字符串, 若某组先写入全 NaN,
+    # pandas 2.x 会把列推断成 float64, 后续赋日期串直接 TypeError (2026-12-14 冒烟实查)
+    for dst in cols.values():
+        df[dst] = pd.Series(np.nan, index=df.index, dtype="object")
     dates = np.sort(df["date"].unique())
     groups = dict(list(ev.groupby("symbol", sort=False)))
     for sym, sub in df.groupby("symbol", sort=False):
