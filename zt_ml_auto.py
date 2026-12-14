@@ -40,6 +40,9 @@ LOCK = os.path.join(OUT_DIR, "ml_tb_auto.pid")
 # 文件落在 NAS 持久卷, 容器重建不丢; 存在即暂停, 删除即恢复。
 # 生效时机: 当前标签配置(构建+训练+模拟)跑完后, 在下一个配置开始前退出。
 PAUSE_FLAG = os.path.join(OUT_DIR, "ml_tb_paused")
+# issue #13 改动一: 研究循环启动前按策略声明做数据缺口判断的口径
+STRATEGY_NAME = "涨停事件研究"
+RESEARCH_START = "2005-01-01"   # 与 research/zt_ml_tb/config.py START_DATE 保持一致
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
 DISK_LOW_GB = float(os.environ.get("ZT_ML_DISK_LOW_GB", "6.0"))     # 低于此剩余空间触发清理
 DISK_TARGET_GB = float(os.environ.get("ZT_ML_DISK_TARGET_GB", "8.0"))  # 清理到此目标
@@ -677,6 +680,32 @@ def _mark_passed(log: dict, final: dict):
     print("\n[passed] " + log["message"], flush=True)
 
 
+def _ensure_data() -> dict:
+    """issue #13 改动一: 研究循环启动前按「涨停事件研究」声明查库补数。
+
+    闭环: 启动前查库 → 事件四表(toplist/forecast/express/suspend)任一为空
+    则触发 backfill_ann 补齐 → 补齐后再进入数据集构建。与 update_worker 的
+    盘后增量是两条并列路径, 不可互替（启动判断兜底 + 盘后日常增量）。
+    - ann 分支写入 zt_backfill.DB_PATH（随 ZT_DB_PATH 落研究库）,
+      与 build 读的事件表同库;
+    - daily_bar 分支检查的是 data_store(stock.db, 固定路径)的行情覆盖, 而研究
+      行情由 zt_backfill 在研究库自建自维护 (zt_daily_bar), 故 symbols 传空,
+      避免研究循环启动时误触生产库全市场下载;
+    - 容错: 判断/补数失败只记警告, 不阻塞研究循环（缺事件数据时 build 的
+      事件特征覆盖率日志会显式暴露）。
+    """
+    try:
+        import data_manager
+        r = data_manager.ensure_for_strategy(
+            STRATEGY_NAME, [], RESEARCH_START, time.strftime("%Y-%m-%d"))
+        print(f"[ensure] 启动前数据判断: {r}", flush=True)
+        return r
+    except Exception as e:
+        print(f"[warn] 启动前数据判断失败, 不阻塞研究循环: "
+              f"{type(e).__name__}: {e}", flush=True)
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
 def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
          max_configs: int = 0):
     if plan_only:
@@ -724,6 +753,11 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             print(f"[champion] 保留 {champ.get('file')} · 年化 "
                   f"{champ.get('annual_return', 0):+.2%} · 回撤 "
                   f"{champ.get('max_drawdown', 0):+.2%}", flush=True)
+
+        # issue #13 改动一: 判断必须在特征构建之前 —— 启动前按策略声明查库,
+        # 事件表缺失先补齐再进入配置循环（失败不阻塞, 结果落 log 界面可见）
+        log["ensure"] = _ensure_data()
+        _save(log)
 
         tried = _tried_keys(log)
         best = log.get("best")

@@ -289,5 +289,40 @@ class TestStrategyRequirements(unittest.TestCase):
             bf.assert_called_once()
 
 
+class TestAutoEnsureWiring(unittest.TestCase):
+    """验收 1/改动一: zt_ml_auto 研究循环启动前接入 ensure_for_strategy 判断"""
+
+    def test_ensure_data_calls_strategy_check(self):
+        import zt_ml_auto
+        with mock.patch("data_manager.ensure_for_strategy") as p:
+            p.return_value = {"ok": True,
+                              "datasets": {"ann": {"cached": True}}}
+            r = zt_ml_auto._ensure_data()
+        self.assertTrue(r["ok"])
+        args, _ = p.call_args
+        self.assertEqual(args[0], "涨停事件研究")
+        # 研究行情由 zt_backfill 在研究库自维护, symbols 传空避免误触生产库下载
+        self.assertEqual(args[1], [])
+
+    def test_ensure_data_failure_not_blocking(self):
+        """判断/补数失败只降级返回, 不抛异常阻塞研究循环"""
+        import zt_ml_auto
+        with mock.patch("data_manager.ensure_for_strategy",
+                        side_effect=RuntimeError("网络断")):
+            r = zt_ml_auto._ensure_data()
+        self.assertFalse(r["ok"])
+        self.assertIn("RuntimeError", r["error"])
+
+    def test_main_calls_ensure_before_loop(self):
+        """生产调用点必须存在于 main() 且在配置循环之前（特征构建前判断）"""
+        import inspect
+        import zt_ml_auto
+        src = inspect.getsource(zt_ml_auto.main)
+        self.assertIn("_ensure_data()", src)
+        self.assertLess(src.index("_ensure_data()"),
+                        src.index("while True"),
+                        "启动判断必须先于配置循环")
+
+
 if __name__ == "__main__":
     unittest.main()
