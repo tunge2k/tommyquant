@@ -102,6 +102,13 @@ class TestNorm8(unittest.TestCase):
         self.assertEqual(build._norm8("nan"), "nan")
         self.assertEqual(build._norm8("2026-12-04"), "2026-12-04")
 
+    def test_ts_to_symbol_degenerate(self):
+        # 空帧/全无后缀 → 全 NaN, 不抛 KeyError（容器冒烟曾炸在这里）
+        self.assertTrue(build._ts_to_symbol(pd.Series([], dtype="object")).isna().all())
+        self.assertTrue(build._ts_to_symbol(pd.Series(["abc", "def"])).isna().all())
+        self.assertEqual(build._ts_to_symbol(pd.Series(["000001.SZ"])).iloc[0],
+                         "sz000001")
+
 
 class TestV5Config(unittest.TestCase):
     """验收 5: v5 独立枚举; v1~v4 基线可复现（输出列不变）"""
@@ -178,6 +185,46 @@ class TestUpdateWorkerAnn(unittest.TestCase):
             update_worker.run_task({"id": 2, "dataset": "ann", "params": "{}"})
             calls = [c.args[1] for c in tu.call_args_list]
         self.assertIn("failed", calls)
+
+
+class TestInsertGuard(unittest.TestCase):
+    """验收 1 防呆: 缺 ts_code 拒绝写入（返回 -1, 不写行）, 杜绝静默坏数据"""
+
+    def _conn(self):
+        import sqlite3
+        import zt_backfill
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(zt_backfill.DDL)
+        return conn
+
+    def test_rejects_missing_ts_code(self):
+        import zt_backfill
+        conn = self._conn()
+        df = pd.DataFrame({"ann_date": ["20250101"], "end_date": ["20250331"]})
+        self.assertEqual(zt_backfill._insert_df(
+            conn, "zt_forecast", df,
+            ["ts_code", "ann_date", "end_date"]), -1)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM zt_forecast").fetchone()[0], 0)
+
+    def test_rejects_all_null_ts_code(self):
+        import zt_backfill
+        conn = self._conn()
+        df = pd.DataFrame({"ts_code": [None, None],
+                           "ann_date": ["20250101"] * 2,
+                           "end_date": ["20250331"] * 2})
+        self.assertEqual(zt_backfill._insert_df(
+            conn, "zt_forecast", df,
+            ["ts_code", "ann_date", "end_date"]), -1)
+
+    def test_accepts_good_rows(self):
+        import zt_backfill
+        conn = self._conn()
+        df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": ["20250101"],
+                           "end_date": ["20250331"]})
+        self.assertEqual(zt_backfill._insert_df(
+            conn, "zt_forecast", df,
+            ["ts_code", "ann_date", "end_date"]), 1)
 
 
 class TestStrategyRequirements(unittest.TestCase):

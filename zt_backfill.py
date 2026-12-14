@@ -339,7 +339,17 @@ def _periods():
 
 
 def _insert_df(conn, table, df, cols_want):
-    """按列名取交集写入; 列不齐时缺列补 NULL, 避免列数错位"""
+    """按列名取交集写入; 列不齐时缺列补 NULL, 避免列数错位。
+
+    防呆（issue #12）: 需要 ts_code 的表若返回缺该列或全空 → 拒绝写入并返回 -1
+    （调用方不 mark day_progress, 留待重试）。背景: 2026-12-14 实查发现分析方
+    侧补数曾把 ts_code 全写成 NULL —— 行数>0 但数据不可用, 属静默失败。
+    """
+    if "ts_code" in cols_want and ("ts_code" not in df.columns
+                                   or df["ts_code"].notna().sum() == 0):
+        print(f"  [防呆] {table}: 返回缺 ts_code 或全空, 拒绝写入 "
+              f"(返回列: {list(df.columns)[:8]})", flush=True)
+        return -1
     cols = [c for c in cols_want if c in df.columns]
     rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
     if rows:
@@ -368,6 +378,8 @@ def backfill_forecast():
                        ["ts_code", "ann_date", "end_date", "type", "p_change_min",
                         "p_change_max", "net_profit_min", "net_profit_max",
                         "summary", "change_reason"])
+        if n < 0:
+            continue                     # 防呆拦截, 不 mark, 留待重试
         mark(conn, "forecast", p, n)
         conn.commit()
         print(f"forecast {p}: +{n}", flush=True)
@@ -393,6 +405,8 @@ def backfill_express():
                        ["ts_code", "ann_date", "end_date", "revenue",
                         "operate_profit", "n_income", "revenue_yoy",
                         "n_income_yoy"])
+        if n < 0:
+            continue
         mark(conn, "express", p, n)
         conn.commit()
         print(f"express {p}: +{n}", flush=True)
@@ -413,6 +427,8 @@ def backfill_suspend():
             continue
         n = _insert_df(conn, "zt_suspend", df,
                        ["ts_code", "trade_date", "suspend_type", "suspend_timing"])
+        if n < 0:
+            continue
         mark(conn, "suspend", y, n)
         conn.commit()
         print(f"suspend {y}: +{n}", flush=True)
@@ -440,6 +456,8 @@ def backfill_toplist():
                         "turnover_rate", "amount", "l_sell", "l_buy", "l_amount",
                         "net_amount", "net_rate", "amount_rate", "float_values",
                         "explain"])
+        if n < 0:
+            continue
         mark(conn, "toplist", d, n)
         conn.commit()
         if i % 100 == 0:
