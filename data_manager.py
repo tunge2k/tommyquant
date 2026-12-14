@@ -14,6 +14,7 @@ import logging
 import os
 import subprocess
 import sys
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
@@ -199,6 +200,8 @@ STRATEGY_REQUIREMENTS = {
                "note": "ETF 池按动量排名, 无财务/分红依赖"},
     "ETF调仓策略": {"datasets": ["daily_bar", "etf_index_val"], "lookback_days": 250,
                  "note": "PE/PB/百分位取自蛋卷「跟踪指数」估值, 无映射的 ETF 不参与该指标排序"},
+    "涨停事件研究": {"datasets": ["daily_bar", "ann"], "lookback_days": 250,
+                 "note": "涨停前择时 ML 依赖: 龙虎榜/业绩预告/业绩快报/停复牌 (zt_research 库事件表)"},
 }
 
 
@@ -1927,6 +1930,34 @@ def global_markets_updated_at() -> float:
 
 # ==================== 策略触发: 按需补全 ====================
 
+def _ensure_ann_events() -> dict:
+    """事件数据（issue #12）缺失时触发补数。
+
+    首次全量补数很慢（龙虎榜 5000+ 交易日），只手动/首次触发；四表任一为空
+    （或表不存在）才调用 backfill_ann，日常增量由 update_worker 盘后步骤负责。
+    复用 zt_day_progress 断点续传，重复调用只补缺口。
+    """
+    try:
+        import zt_backfill
+    except Exception as e:
+        return {"error": f"zt_backfill 不可用: {e}"}
+    conn = sqlite3.connect(zt_backfill.DB_PATH, timeout=60)
+    empty = []
+    try:
+        for t in ("zt_toplist", "zt_forecast", "zt_express", "zt_suspend"):
+            try:
+                if conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0:
+                    empty.append(t)
+            except sqlite3.OperationalError:
+                empty.append(t)          # 表不存在 → 视为空
+    finally:
+        conn.close()
+    if not empty:
+        return {"cached": True}
+    counts = zt_backfill.backfill_ann()
+    return {"backfilled": True, "empty_tables": empty, "counts": counts}
+
+
 def ensure_for_strategy(strategy: str, symbols: list[str],
                         start: str, end: str, progress_cb=None) -> dict:
     """策略运行前调用: 只下载该策略声明需要、且库里缺失的数据"""
@@ -1941,6 +1972,8 @@ def ensure_for_strategy(strategy: str, symbols: list[str],
             res["datasets"]["fundamental"] = ensure_fundamentals(quarters=2)
         else:
             res["datasets"]["fundamental"] = {"cached": True, **st}
+    if "ann" in req["datasets"]:
+        res["datasets"]["ann"] = _ensure_ann_events()
     res["ok"] = all(isinstance(v, dict) for v in res["datasets"].values())
     return res
 

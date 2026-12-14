@@ -28,7 +28,13 @@ import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # 研究库独立于生产 stock.db; NAS 上脚本与库同放 data/zt_research/
-DB_PATH = os.environ.get("ZT_DB_PATH") or os.path.join(BASE, "data", "zt_research.db")
+def _default_db() -> str:
+    """容器内研究库在 data/zt_research/ 子目录; 本地旧布局直接放 data/ 下"""
+    sub = os.path.join(BASE, "data", "zt_research", "zt_research.db")
+    return sub if os.path.exists(sub) else os.path.join(BASE, "data", "zt_research.db")
+
+
+DB_PATH = os.environ.get("ZT_DB_PATH") or _default_db()
 
 MAIN_STAR_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003",
                       "688", "689")
@@ -442,12 +448,66 @@ def backfill_toplist():
     print("toplist 完成")
 
 
+# 四个事件接口的降级说明（issue #12: 无权限必须明确报错, 禁止静默写 0 行）
+ANN_FALLBACK = {
+    "forecast": "forecast_vip 需 2000 积分; 无权限可临时用 announcement 接口逐条拉取(慢 10 倍以上), 或给 Tushare 账号提积分",
+    "express": "express 需 2000 积分; 无权限可临时用 announcement 接口筛「业绩快报」标题, 或提积分",
+    "suspend": "suspend_d 为基础接口, 连续失败多为限频, 稍后自动重试即可",
+    "toplist": "top_list 为基础接口, 连续失败多为限频, 稍后自动重试即可",
+}
+
+
+def check_ann_permissions(pro) -> dict:
+    """逐一探测四个事件接口权限: 失败打印明确报错 + 降级方案, 返回可用集合。
+
+    不预检就全量跑的话, 无权限的子任务会在 call_retry 里空转 6 次重试后
+    静默留下 0 行 —— 这正是 2026-12-14 核查发现的「整张表 0 行」根因之一。
+    """
+    probes = {
+        "forecast": lambda: pro.forecast_vip(period="20250331"),
+        "express": lambda: pro.express(period="20250331"),
+        "suspend": lambda: pro.suspend_d(start_date="20250101", end_date="20250110"),
+        "toplist": lambda: pro.top_list(trade_date="20250110"),
+    }
+    ok = {}
+    for key, fn in probes.items():
+        try:
+            fn()
+            ok[key] = True
+        except Exception as e:
+            ok[key] = False
+            print(f"[ann 预检] {key} 不可用: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            print(f"[ann 预检]   降级方案: {ANN_FALLBACK.get(key, '无')}", flush=True)
+    return ok
+
+
 def backfill_ann():
-    backfill_forecast()
-    backfill_express()
-    backfill_suspend()
-    backfill_toplist()
-    print("ann 完成")
+    pro = get_pro()
+    ok = check_ann_permissions(pro)
+    if ok.get("forecast"):
+        backfill_forecast()
+    else:
+        print("[ann] forecast 跳过（接口不可用, 见上方降级方案）", flush=True)
+    if ok.get("express"):
+        backfill_express()
+    else:
+        print("[ann] express 跳过（接口不可用, 见上方降级方案）", flush=True)
+    if ok.get("suspend"):
+        backfill_suspend()
+    else:
+        print("[ann] suspend 跳过（接口不可用, 见上方降级方案）", flush=True)
+    if ok.get("toplist"):
+        backfill_toplist()
+    else:
+        print("[ann] toplist 跳过（接口不可用, 见上方降级方案）", flush=True)
+    conn = get_conn()
+    try:
+        counts = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  for t in ("zt_toplist", "zt_forecast", "zt_express", "zt_suspend")}
+    finally:
+        conn.close()
+    print(f"ann 完成, 各表行数: {counts}", flush=True)
+    return counts
 
 
 # ---------------- verify / stats ----------------

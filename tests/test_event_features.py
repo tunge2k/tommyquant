@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""issue #12: 事件数据链路测试 — update_worker 触发 / 前视守护 / v5 特征集 / 基线可复现"""
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from research.zt_ml_tb import build  # noqa: E402
+from research.zt_ml_tb import features  # noqa: E402
+
+# 8 个连续交易日（YYYY-MM-DD 字符串, 与研究库口径一致）
+DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=8)]
+
+
+def _df():
+    return pd.DataFrame({"symbol": ["sz000001"] * len(DATES), "date": DATES})
+
+
+def _events():
+    """事件帧（与 _read_event_tables 输出同构）:
+    - 预告 ann_date = DATES[4]（对前 4 行是未来 → 不可见）
+    - 快报 ann_date = DATES[2]（对 DATES[2] 当日即生效）
+    - 龙虎榜 trade_date = DATES[3]（盘后生效 → DATES[4] 才可见）
+    - 停复牌 trade_date = DATES[1]（顺延到 DATES[2] 可见）
+    """
+    fc = pd.DataFrame({"symbol": ["sz000001"], "_day": [DATES[4]],
+                       "p_change_mid": [20.0], "pre_inc": [1.0]})
+    ex = pd.DataFrame({"symbol": ["sz000001"], "_day": [DATES[2]],
+                       "n_income_yoy": [30.0], "revenue_yoy": [10.0]})
+    tl = pd.DataFrame({"symbol": ["sz000001"], "_day": [DATES[3]],
+                       "net_amount": [100.0], "float_values": [1000.0]})
+    su = pd.DataFrame({"symbol": ["sz000001"], "_day": [DATES[1]]})
+    return fc, ex, tl, su
+
+
+def _row(out, d):
+    return out.loc[out["date"] == d].iloc[0]
+
+
+class TestPitGuard(unittest.TestCase):
+    """验收 4: 前视守护 — ann_date > T 的预告不影响 T 日特征; 龙虎榜 T 日盘后才可见"""
+
+    def test_forecast_future_ann_invisible(self):
+        out = build._merge_events_v5(_df(), *_events())
+        self.assertTrue(np.isnan(_row(out, DATES[3])["fc_days"]),
+                        "ann_date 在 T 之后的预告不得影响 T 日 fc_days")
+        self.assertEqual(_row(out, DATES[4])["fc_days"], 0.0,
+                         "公告日当日 (ann_date == T) 可见")
+        self.assertAlmostEqual(_row(out, DATES[5])["fc_days"],
+                               (pd.Timestamp(DATES[5]) - pd.Timestamp(DATES[4])).days)
+
+    def test_express_same_day_visible(self):
+        out = build._merge_events_v5(_df(), *_events())
+        # ann_date <= T 当日生效（issue 口径: T 日可用 ann_date <= T 的记录）
+        self.assertAlmostEqual(_row(out, DATES[2])["ex_income_yoy"], 30.0)
+        self.assertTrue(np.isnan(_row(out, DATES[1])["ex_income_yoy"]))
+
+    def test_toplist_shifted_one_day(self):
+        out = build._merge_events_v5(_df(), *_events())
+        self.assertEqual(_row(out, DATES[3])["lhb_evt_cnt"], 0.0,
+                         "龙虎榜 trade_date=T 当日不可见（盘后才生效）")
+        self.assertEqual(_row(out, DATES[4])["lhb_evt_cnt"], 1.0)
+        self.assertAlmostEqual(_row(out, DATES[4])["lhb_net_ratio_evt"], 0.1)
+
+    def test_suspend_shifted_and_rolling(self):
+        out = build._merge_events_v5(_df(), *_events())
+        self.assertEqual(_row(out, DATES[1])["susp_evt"], 0.0)
+        self.assertEqual(_row(out, DATES[2])["susp_evt"], 1.0)
+
+    def test_v5_features_flags(self):
+        out = features._add_v5_features(build._merge_events_v5(_df(), *_events()))
+        self.assertEqual(_row(out, DATES[3])["has_forecast_20"], 0.0)
+        self.assertEqual(_row(out, DATES[4])["has_forecast_20"], 1.0)
+        self.assertEqual(_row(out, DATES[2])["has_express_20"], 1.0)
+        self.assertEqual(_row(out, DATES[4])["lhb_cnt5"], 1.0)
+        self.assertEqual(_row(out, DATES[2])["susp20"], 1.0)
+        # 近 5 日窗口滑出后: DATES[7] 距快报公告日已超 20 日? 不, 但 lhb_cnt5 应仍为 1
+        self.assertEqual(_row(out, DATES[7])["lhb_cnt5"], 1.0)
+
+    def test_empty_event_tables(self):
+        """事件表全空（链路未跑过）→ 列仍存在, 计数 0 / 数值 NaN, 不报错"""
+        empty = pd.DataFrame()
+        out = build._merge_events_v5(_df(), empty, empty, empty, empty)
+        for col in ("fc_days", "fc_pc_mid", "ex_income_yoy", "lhb_net_ratio_evt"):
+            self.assertTrue(np.isnan(out[col]).all())
+        self.assertTrue((out["lhb_evt_cnt"] == 0).all())
+        self.assertTrue((out["susp_evt"] == 0).all())
+
+
+class TestNorm8(unittest.TestCase):
+    def test_float_suffix_and_plain(self):
+        self.assertEqual(build._norm8("20261204.0"), "2026-12-04")
+        self.assertEqual(build._norm8("20261204"), "2026-12-04")
+        self.assertEqual(build._norm8("nan"), "nan")
+        self.assertEqual(build._norm8("2026-12-04"), "2026-12-04")
+
+
+class TestV5Config(unittest.TestCase):
+    """验收 5: v5 独立枚举; v1~v4 基线可复现（输出列不变）"""
+
+    def _cfg(self):
+        import importlib.util
+        path = os.path.join(ROOT, "research", "zt_ml_tb", "config.py")
+        spec = importlib.util.spec_from_file_location("_cfg_v5_probe", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_v5_feature_list(self):
+        old = {k: os.environ.pop(k) for k in ("ZT_ML_FEATSET",) if k in os.environ}
+        os.environ["ZT_ML_FEATSET"] = "v5"
+        try:
+            mod = self._cfg()
+            self.assertEqual(len(mod.FEATURES_V5), len(mod.FEATURES_V1) + 11)
+            self.assertEqual(mod.FEATURES, mod.FEATURES_V5)
+            for col in ("fc_days", "fc_pc_mid", "fc_pre_inc", "has_forecast_20",
+                        "ex_income_yoy", "ex_rev_yoy", "has_express_20",
+                        "lhb_cnt5", "lhb_cnt20", "lhb_net_ratio", "susp20"):
+                self.assertIn(col, mod.FEATURES)
+        finally:
+            os.environ.pop("ZT_ML_FEATSET", None)
+            os.environ.update(old)
+
+    def test_v1_to_v4_baseline_unchanged(self):
+        old = {k: os.environ.pop(k) for k in ("ZT_ML_FEATSET", "ZT_ML_V4_EXTRA")
+               if k in os.environ}
+        try:
+            mod = self._cfg()
+            self.assertEqual(mod.FEATURES, mod.FEATURES_V1)
+            os.environ["ZT_ML_FEATSET"] = "v4"
+            mod4 = self._cfg()
+            # v4 结构 = V1 + FEATURES_V4 (V1+V4_EXTRA[]): 不被 v5 改动污染
+            self.assertEqual(mod4.FEATURES, mod4.FEATURES_V1 + mod4.FEATURES_V4)
+            self.assertNotIn("lhb_cnt5", mod4.FEATURES)
+            os.environ["ZT_ML_FEATSET"] = "v2"
+            mod2 = self._cfg()
+            self.assertEqual(mod2.FEATURES,
+                             mod2.FEATURES_V1 + mod2.FEATURES_V2)
+        finally:
+            os.environ.pop("ZT_ML_FEATSET", None)
+            os.environ.pop("ZT_ML_V4_EXTRA", None)
+            os.environ.update(old)
+
+
+class TestUpdateWorkerAnn(unittest.TestCase):
+    """验收 2: update_worker 数据集枚举能触发事件补数"""
+
+    def test_run_task_ann_triggers_backfill(self):
+        import update_worker
+        import zt_backfill
+        calls = []
+        with mock.patch.object(zt_backfill, "backfill_ann",
+                               side_effect=lambda: {"zt_toplist": 1}), \
+             mock.patch.object(update_worker.data_store, "task_update") as tu, \
+             mock.patch.object(update_worker.data_store, "task_recover_stale",
+                               return_value=0):
+            update_worker.run_task({"id": 1, "dataset": "ann", "params": "{}"})
+            calls = [c.args[1] for c in tu.call_args_list]
+        self.assertIn("done", calls)
+        self.assertNotIn("failed", calls)
+
+    def test_run_task_ann_failure_marks_failed(self):
+        import update_worker
+        import zt_backfill
+        with mock.patch.object(zt_backfill, "backfill_ann",
+                               side_effect=RuntimeError("boom")), \
+             mock.patch.object(update_worker.data_store, "task_update") as tu, \
+             mock.patch.object(update_worker.data_store, "task_recover_stale",
+                               return_value=0):
+            update_worker.run_task({"id": 2, "dataset": "ann", "params": "{}"})
+            calls = [c.args[1] for c in tu.call_args_list]
+        self.assertIn("failed", calls)
+
+
+class TestStrategyRequirements(unittest.TestCase):
+    """验收 2/改动一: 策略声明事件依赖, ensure_for_strategy 能触发补数"""
+
+    def test_strategy_declares_ann(self):
+        import data_manager
+        req = data_manager.STRATEGY_REQUIREMENTS["涨停事件研究"]
+        self.assertIn("ann", req["datasets"])
+        self.assertEqual(data_manager.requirements_for("涨停事件研究"), req)
+
+    def test_ensure_ann_events_cached_when_populated(self):
+        import data_manager
+        import zt_backfill
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "r.db")
+            import sqlite3
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE zt_toplist (ts_code TEXT)")
+            conn.execute("INSERT INTO zt_toplist VALUES ('x')")
+            for t in ("zt_forecast", "zt_express", "zt_suspend"):
+                conn.execute(f"CREATE TABLE {t} (ts_code TEXT)")
+                conn.execute(f"INSERT INTO {t} VALUES ('y')")
+            conn.commit()
+            conn.close()
+            with mock.patch.object(zt_backfill, "DB_PATH", db), \
+                 mock.patch.object(zt_backfill, "backfill_ann") as bf:
+                r = data_manager._ensure_ann_events()
+            self.assertEqual(r, {"cached": True})
+            bf.assert_not_called()
+
+    def test_ensure_ann_events_triggers_when_empty(self):
+        import data_manager
+        import zt_backfill
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "r.db")
+            with mock.patch.object(zt_backfill, "DB_PATH", db), \
+                 mock.patch.object(zt_backfill, "backfill_ann",
+                                   return_value={"zt_toplist": 1}) as bf:
+                r = data_manager._ensure_ann_events()
+            self.assertTrue(r.get("backfilled"))
+            bf.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

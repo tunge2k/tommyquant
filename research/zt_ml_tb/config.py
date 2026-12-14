@@ -26,7 +26,7 @@ OUT_DIR = os.path.dirname(DB)
 TAG = os.environ.get("ZT_ML_TAG", "")                    # 输出后缀, 如 w10_cont
 WINDOW = int(os.environ.get("ZT_ML_WINDOW", "5"))        # 预测/持有窗口（交易日）
 LABEL_MODE = os.environ.get("ZT_ML_LABEL", "cont")       # cont=连续max_ret; triple=三重障碍
-FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+龙虎榜/涨停事件/估值/业绩
+FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+涨停事件/估值/情绪; v5=+公告/龙虎榜/停复牌事件(issue #12)
 UP_PCT = float(os.environ.get("ZT_ML_UP", "0.10"))       # 止盈阈值
 DN_PCT = float(os.environ.get("ZT_ML_DN", "0.06"))       # 止损阈值
 TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
@@ -162,10 +162,25 @@ VOL_SPIKE_ALL = ["vol_spike5", "vol_spike20", "amt_spike20",
                  "vol_spike_x_ret", "vol_spike_x_pos", "limit_up_spike"]
 FEATURES_V4 = FEATURES_V1 + [
     f for f in os.environ.get("ZT_ML_V4_EXTRA", "").split(",") if f.strip()]
+# v5（issue #12）: 事件特征集 — 龙虎榜/业绩预告/业绩快报/停复牌, PIT 对齐。
+# 严禁修改 V1~V4 与现有基线行为; v5 独立枚举, 不进入 FEATSETS 自动循环
+# （数据/特征就绪后的评估另行安排, 遵循 holdout 只终判一次纪律）。
+FEATURES_V5_EXTRA = [
+    # 业绩预告: 距公告日天数 / 预增幅度中值 (p_change_min+max)/2 / 是否预增 / 近20日有公告
+    "fc_days", "fc_pc_mid", "fc_pre_inc", "has_forecast_20",
+    # 业绩快报: 收入/净利同比 / 近20日有快报
+    "ex_income_yoy", "ex_rev_yoy", "has_express_20",
+    # 龙虎榜: 近5/20日上榜次数 / 最近一次净买额占流通市值比
+    "lhb_cnt5", "lhb_cnt20", "lhb_net_ratio",
+    # 停复牌: 近20日是否停牌过
+    "susp20",
+]
+FEATURES_V5 = FEATURES_V1 + FEATURES_V5_EXTRA
 FEATURES = (FEATURES_V1
             + (FEATURES_V2 if FEATSET in _V2_SETS else [])
             + (FEATURES_V3 if FEATSET == "v3" else [])
-            + (FEATURES_V4 if FEATSET == "v4" else []))
+            + (FEATURES_V4 if FEATSET == "v4" else [])
+            + (FEATURES_V5_EXTRA if FEATSET == "v5" else []))
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [

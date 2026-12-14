@@ -131,3 +131,29 @@ def _add_v4_features(df: pd.DataFrame) -> pd.DataFrame:
         df[c] = df[c].astype("float32")
     return df
 
+
+def _add_v5_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v5（issue #12）: 事件特征滚动聚合。
+
+    输入 df 已由 build._merge_events_v5 按 PIT 对齐合并逐行事件列
+    （fc_days/fc_pc_mid/fc_pre_inc/ex_income_yoy/ex_rev_yoy/ex_days/
+    lhb_evt_cnt/lhb_net_ratio_evt/susp_evt）。此处只做滚动:
+    - 近 5/20 日事件次数（当前行的事件已是 T-1 及更早 trade_date, 无前视）
+    - 龙虎榜净买占比取最近一次事件值（ffill 限 20 日, 过旧则回 NaN）
+    - 距公告日 <= 20 日的标志位（「无事件 ≠ 0」: 数值列保留 NaN, 标志位区分）
+    """
+    g = df.groupby("symbol", sort=False)
+    df["lhb_cnt5"] = g["lhb_evt_cnt"].transform(
+        lambda s: s.rolling(5, min_periods=1).sum()).astype("float32")
+    df["lhb_cnt20"] = g["lhb_evt_cnt"].transform(
+        lambda s: s.rolling(20, min_periods=1).sum()).astype("float32")
+    df["lhb_net_ratio"] = g["lhb_net_ratio_evt"].transform(
+        lambda s: s.ffill(limit=20)).astype("float32")
+    df["susp20"] = (g["susp_evt"].transform(
+        lambda s: s.rolling(20, min_periods=1).sum()) > 0).astype("float32")
+    df["has_forecast_20"] = (df["fc_days"].notna()
+                             & (df["fc_days"] <= 20)).astype("float32")
+    df["has_express_20"] = (df["ex_days"].notna()
+                            & (df["ex_days"] <= 20)).astype("float32")
+    return df
+

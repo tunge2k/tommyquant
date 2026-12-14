@@ -19,9 +19,10 @@ from .config import (DB, OUT_DIR, DATA_PARQ, STATUS, FEATURES, WINDOW,
                      START_DATE, TRAIN_RATIO, FIRST_TEST_YEAR)
 from . import config
 from .config import (CV_PURGE, FEATSET, LABEL_LOGIC_VER, TARGET_POS,
-                     VOL_SPIKE_ALL, _V2_SETS)
+                     VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5)
 from .features import (_add_v2_features, _add_v3_features,
-                        _add_v4_features, _board_limit, _is_main)
+                        _add_v4_features, _add_v5_features,
+                        _board_limit, _is_main)
 
 def _purge_days() -> int:
     """purge 交易日数：必须 >= 标签 horizon (config.WINDOW)，否则训练集末尾标签会伸进测试段"""
@@ -109,6 +110,147 @@ def _label_prices(E, UP, DN, UPO, OP, CL, up_pct, dn_pct):
     return ret_tb, exit_price
 
 
+def _norm8(s):
+    """Tushare YYYYMMDD → YYYY-MM-DD; 兼容历史入库的 '20261204.0' 浮点字符串"""
+    s = str(s)
+    if len(s) == 10 and s.endswith(".0") and s[:8].isdigit():
+        s = s[:8]
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+    return s
+
+
+def _ts_to_symbol(s: pd.Series) -> pd.Series:
+    """ts_code (000001.SZ) → symbol (sz000001), 与 zt_backfill.ts_to_symbol 同口径"""
+    p = s.astype(str).str.split(".", n=1, expand=True)
+    return p[1].str.lower() + p[0]
+
+
+def _empty_event(cols):
+    return pd.DataFrame({c: pd.Series(dtype="object") for c in cols})
+
+
+def _read_event_tables(c):
+    """读四张事件表并做 PIT 前置规范化（issue #12）:
+    日期统一 YYYY-MM-DD、ts_code → symbol、数值转 numeric、衍生列预计算。
+    表不存在时返回空帧（数据链路未跑过不报错, 覆盖率统计会如实显示 0）。"""
+    spec = {
+        "fc": ("zt_forecast", "ann_date",
+               ["ts_code", "ann_date", "type", "p_change_min", "p_change_max"]),
+        "ex": ("zt_express", "ann_date",
+               ["ts_code", "ann_date", "n_income_yoy", "revenue_yoy"]),
+        "tl": ("zt_toplist", "trade_date",
+               ["ts_code", "trade_date", "net_amount", "float_values"]),
+        "su": ("zt_suspend", "trade_date", ["ts_code", "trade_date"]),
+    }
+    out = {}
+    for key, (table, day_col, cols) in spec.items():
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                     (table,)).fetchone() is None:
+            out[key] = _empty_event(cols)
+            continue
+        t = pd.read_sql(f"SELECT {','.join(cols)} FROM {table}", c)
+        t = t.dropna(subset=["ts_code"])
+        t = t[t["ts_code"].astype(str).str.contains(".", regex=False)].copy()
+        t["symbol"] = _ts_to_symbol(t["ts_code"])
+        t["_day"] = t[day_col].map(_norm8)
+        out[key] = t
+    fc, ex, tl = out["fc"], out["ex"], out["tl"]
+    # 预告衍生: 预增幅度中值 + 是否预增（type 含「预增」）
+    fc["p_change_mid"] = ((pd.to_numeric(fc["p_change_min"], errors="coerce")
+                           + pd.to_numeric(fc["p_change_max"], errors="coerce")) / 2)
+    fc["pre_inc"] = fc["type"].astype(str).str.contains(
+        "预增", na=False).astype("float32")
+    for col in ("n_income_yoy", "revenue_yoy"):
+        ex[col] = pd.to_numeric(ex[col], errors="coerce")
+    for col in ("net_amount", "float_values"):
+        tl[col] = pd.to_numeric(tl[col], errors="coerce")
+    return fc, ex, tl, out["su"]
+
+
+def _ffill_spread(df, ev, cols):
+    """(symbol, ann_date) 粒度 → 全日历前向填充: T 日取最近 ann_date <= T 的值。
+
+    业绩预告/快报按公告日生效（不是 end_date 报告期）——公告日是公众首次可见日,
+    用 end_date 会让 T 日提前看到未来报告期的业绩, 构成前视。
+    cols: {事件表列(含 _evday): 数据集列名}; 事件表空 → 目标列全 NaN。
+    """
+    if ev is None or ev.empty:
+        for dst in cols.values():
+            df[dst] = np.nan
+        return df
+    dates = np.sort(df["date"].unique())
+    groups = dict(list(ev.groupby("symbol", sort=False)))
+    for sym, sub in df.groupby("symbol", sort=False):
+        e = groups.get(sym)
+        if e is None or e.empty:
+            for dst in cols.values():
+                df.loc[sub.index, dst] = np.nan
+            continue
+        e = e.groupby("_day", as_index=False).last()
+        e["_evday"] = e["_day"]
+        e = e.set_index("_day").sort_index()
+        cal = (e.reindex(pd.Index(dates).union(e.index))
+               .sort_index().ffill().reindex(dates))
+        picked = cal.reindex(sub["date"].to_numpy())
+        for src, dst in cols.items():
+            df.loc[sub.index, dst] = picked[src].to_numpy()
+    return df
+
+
+def _merge_events_v5(df, fc, ex, tl, su):
+    """issue #12: 事件表合并到行情主表, 严格 PIT 对齐:
+    - 预告/快报: ann_date <= T 生效（ffill_spread）
+    - 龙虎榜/停复牌: trade_date 盘后才生效 → 顺延到下一交易日才可见
+    - 「无事件 ≠ 0」: 数值列保留 NaN 由标志位区分, 计数类默认 0
+    """
+    df = _ffill_spread(df, fc, {"_evday": "fc_ann", "p_change_mid": "fc_pc_mid",
+                                "pre_inc": "fc_pre_inc"})
+    df = _ffill_spread(df, ex, {"_evday": "ex_ann", "n_income_yoy": "ex_income_yoy",
+                                "revenue_yoy": "ex_rev_yoy"})
+    dts = pd.to_datetime(df["date"], errors="coerce")
+    df["fc_days"] = (dts - pd.to_datetime(df["fc_ann"], errors="coerce")).dt.days
+    df["ex_days"] = (dts - pd.to_datetime(df["ex_ann"], errors="coerce")).dt.days
+
+    dates = np.sort(df["date"].unique())
+    dpos = {d: i for i, d in enumerate(dates)}
+
+    def _eff(ev):
+        """稀疏事件顺延: trade_date 当日盘后才可得 → 生效日 = 下一交易日"""
+        ev = ev.copy()
+        ev["_pos"] = ev["_day"].map(dpos)
+        ev = ev.dropna(subset=["_pos"])
+        ev["_pos"] = ev["_pos"].astype("int64") + 1
+        ev = ev[ev["_pos"] < len(dates)]
+        ev["_effdate"] = [dates[i] for i in ev["_pos"]]
+        return ev
+
+    if tl is None or tl.empty:
+        df["lhb_evt_cnt"] = 0.0
+        df["lhb_net_ratio_evt"] = np.nan
+    else:
+        t = _eff(tl)
+        agg = t.groupby(["symbol", "_effdate"]).agg(
+            lhb_evt_cnt=("net_amount", "size"),
+            _net=("net_amount", "sum"), _flt=("float_values", "sum")).reset_index()
+        agg["lhb_net_ratio_evt"] = agg["_net"] / agg["_flt"].replace(0, np.nan)
+        df = df.merge(agg[["symbol", "_effdate", "lhb_evt_cnt", "lhb_net_ratio_evt"]],
+                      left_on=["symbol", "date"], right_on=["symbol", "_effdate"],
+                      how="left")
+        df["lhb_evt_cnt"] = df["lhb_evt_cnt"].fillna(0.0)
+        df = df.drop(columns=["_effdate"])
+    if su is None or su.empty:
+        df["susp_evt"] = 0.0
+    else:
+        s = _eff(su)
+        agg = s.groupby(["symbol", "_effdate"]).size().rename("susp_evt").reset_index()
+        df = df.merge(agg, left_on=["symbol", "date"],
+                      right_on=["symbol", "_effdate"], how="left")
+        df["susp_evt"] = df["susp_evt"].fillna(0.0)
+        df = df.drop(columns=["_effdate"])
+    return df
+
+
 def build():
     t0 = time.time()
     _status(running=True, stage="build", progress=5, message="读取研究库行情")
@@ -132,6 +274,10 @@ def build():
     env = pd.read_sql(
         "SELECT date,up_count,max_streak,star_count,st_count FROM zt_market_daily", c)
     env["date"] = env["date"].astype(str)
+    ev = None
+    if FEATSET == "v5":
+        print("读取事件表（龙虎榜/预告/快报/停复牌）...", flush=True)
+        ev = _read_event_tables(c)
     c.close()
 
     # ---- 市场情绪（T-1 口径）----
@@ -153,6 +299,10 @@ def build():
     df = df.merge(basic, on=["symbol", "date"], how="left")
     df = df.merge(env, on="date", how="left")
     del bars, lim, basic, env
+    if ev is not None:
+        print("合并事件数据（PIT 对齐, issue #12）...", flush=True)
+        df = _merge_events_v5(df, *ev)
+        del ev
 
 
     df["is_one_price"] = pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0)
@@ -285,6 +435,10 @@ def build():
         print("计算 v4 放巨量事件因子（issue #6）...", flush=True)
         df = _add_v4_features(df)
         g = df.groupby("symbol", sort=False)
+    if FEATSET == "v5":
+        print("计算 v5 事件特征（issue #12）...", flush=True)
+        df = _add_v5_features(df)
+        g = df.groupby("symbol", sort=False)
 
     print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
     g = df.groupby("symbol", sort=False)
@@ -377,6 +531,12 @@ def build():
     for col in ("entry_open", "exit_price", "ret_tb", "max_ret", "label_ret", "close",
                 "amount_ma20", "env_up_ma5", "env_up_ratio", "t1_gap"):
         out[col] = out[col].astype("float32")
+    if FEATSET == "v5":
+        # 验收 3: 事件特征非空率必须显式输出, 禁止静默全空
+        ev_cols = [f for f in FEATURES_V5 if f not in FEATURES_V1]
+        print("事件特征覆盖率（非空率, 全空即事件链路未通）:", flush=True)
+        for col in ev_cols:
+            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
     out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
     out.to_parquet(DATA_PARQ, index=False)
     with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:

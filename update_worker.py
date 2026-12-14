@@ -210,6 +210,16 @@ def after_close(fundamentals: bool = False):
     r = _run_step("ETF 指数估值", data_manager.ensure_etf_index_valuation, 300)
     if r is not None:
         logger.info(f"ETF 指数估值: {r}")
+    # 事件数据 (issue #12): 龙虎榜/业绩预告/快报/停复牌, 复用 zt_day_progress
+    # 断点续传 —— 首次全量已手动触发过, 日常只需增量, 每步限时防卡死主流程
+    def _ann_sync():
+        import zt_backfill
+        zt_backfill.backfill_ann()
+        return {"ok": True}
+
+    r = _run_step("事件数据", _ann_sync, 1800)
+    if r is not None:
+        logger.info("事件数据同步完成")
     # 宏观序列 (AKShare 主源 + 中债备份 + whatsid 三参): 仅展示用, 单源失败不影响其他源
     try:
         import macro_source
@@ -325,6 +335,11 @@ def run_task(t: dict):
         elif ds == "realtime":
             n = data_manager.ensure_realtime(params.get("symbols"))
             r = {"rows": n}
+        elif ds == "ann":
+            # issue #12: 事件数据补数（龙虎榜/预告/快报/停复牌）,
+            # 复用 zt_day_progress 断点续传; 权限预检失败会明确跳过不写 0 行
+            import zt_backfill
+            r = {"ann": zt_backfill.backfill_ann()}
         else:
             r = data_manager.ensure_bars(
                 params.get("symbols") or data_store.list_symbols(),
