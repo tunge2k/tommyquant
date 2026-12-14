@@ -200,8 +200,12 @@ STRATEGY_REQUIREMENTS = {
                "note": "ETF 池按动量排名, 无财务/分红依赖"},
     "ETF调仓策略": {"datasets": ["daily_bar", "etf_index_val"], "lookback_days": 250,
                  "note": "PE/PB/百分位取自蛋卷「跟踪指数」估值, 无映射的 ETF 不参与该指标排序"},
-    "涨停事件研究": {"datasets": ["daily_bar", "ann"], "lookback_days": 250,
-                 "note": "涨停前择时 ML 依赖: 龙虎榜/业绩预告/业绩快报/停复牌 (zt_research 库事件表)"},
+    "涨停事件研究": {"datasets": ["daily_bar", "ann", "fundamental"], "lookback_days": 250,
+                 "note": "涨停前择时 ML 依赖: 事件表 (龙虎榜/业绩预告/业绩快报/停复牌) + 季报财务 "
+                         "(财务健康: ROE/资产负债率/流动比率/速动比率/ROIC; "
+                         "现金流: 每股经营现金流/自由现金流/经营现金流占营收; "
+                         "估值: PE/PB/总市值; ST 标记)。"
+                         "按 ann_date PIT 对齐, T 日盘后可得, 不得使用未公告财报。"},
 }
 
 
@@ -1098,14 +1102,107 @@ def _to_float(v):
         return None
 
 
-def ensure_fundamentals(quarters: int = 4, progress_cb=None) -> dict:
-    """
-    批量拉取全市场季报 + 估值快照 (akshare 批量接口, 每季度只需 3 次请求)
-    数据: 营收/净利及同比、ROE、毛利率、资产负债率、所处行业、PE/PB/总市值
-    附加: 每股经营现金流、营业利润 (不良标的识别), ST 标记, 分红送配记录
+def _fetch_quarter_items(q: str) -> list[dict]:
+    """拉取单个报告期的全市场财报 (业绩报表+资产负债表+利润表+现金流量表)
+
+    派生字段:
+      ocf_to_revenue = 经营性现金流净额 / 营业收入 × 100
+      ebt / fin_exp  = 利润总额 / 财务费用 (ROIC 中间量, 供个股明细回填联算)
+      ann_date       = 各表公告日期的最大值 —— 整行 PIT 保守: 任一来源晚公告,
+                       整行延后生效, 保证行内任何字段在 ann_date 之前都不可见。
+    业绩报表是主表, 失败时抛异常由调用方记录; 其余表失败按缺表降级 (字段 None)。
     """
     import akshare as ak
 
+    yj = ak.stock_yjbb_em(date=q)
+    if yj is None or yj.empty:
+        raise RuntimeError(f"业绩报表 {q} 返回空")
+
+    debt_map, ta_map, zc_ann = {}, {}, {}
+    try:
+        zc = ak.stock_zcfz_em(date=q)
+        if zc is not None and not zc.empty:
+            for _, r in zc.iterrows():
+                code = str(_col(r, ["股票代码", "代码"], ""))
+                debt_map[code] = _to_float(_col(r, ["资产负债率"]))
+                ta_map[code] = _to_float(_col(r, ["资产-总资产", "总资产"]))
+                zc_ann[code] = _norm_ann(_col(r, ["公告日期"]))
+    except Exception:
+        pass
+    # 利润表: 营业利润 (不良识别) / 利润总额+财务费用 (ROIC)
+    op_map, ebt_map, fin_map, lr_ann = {}, {}, {}, {}
+    try:
+        lr = ak.stock_lrb_em(date=q)
+        if lr is not None and not lr.empty:
+            for _, r in lr.iterrows():
+                code = str(_col(r, ["股票代码", "代码"], ""))
+                op_map[code] = _to_float(_col(r, ["营业利润"]))
+                ebt_map[code] = _to_float(_col(r, ["利润总额"]))
+                fin_map[code] = _to_float(_col(r, ["营业总支出-财务费用", "财务费用"]))
+                lr_ann[code] = _norm_ann(_col(r, ["公告日期"]))
+    except Exception:
+        pass
+    # 现金流量表: 经营性现金流净额 (经营现金流占营收)
+    ocf_map, cf_ann = {}, {}
+    try:
+        cf = ak.stock_xjll_em(date=q)
+        if cf is not None and not cf.empty:
+            for _, r in cf.iterrows():
+                code = str(_col(r, ["股票代码", "代码"], ""))
+                ocf_map[code] = _to_float(
+                    _col(r, ["经营性现金流-现金流量净额", "经营活动产生的现金流量净额"]))
+                cf_ann[code] = _norm_ann(_col(r, ["公告日期"]))
+    except Exception:
+        pass
+
+    items = []
+    for _, r in yj.iterrows():
+        code = str(_col(r, ["股票代码", "代码"], ""))
+        # 只要沪深A股 (排除北交所/新三板/B股等, 避免脏 symbol)
+        if not code or not code.startswith(("60", "68", "00", "30")):
+            continue
+        symbol = f"sh{code}" if code.startswith("6") else f"sz{code}"
+        name = str(_col(r, ["股票简称", "简称"], "") or "")
+        revenue = _to_float(_col(r, ["营业总收入-营业总收入", "营业收入-营业收入", "营业收入"]))
+        ocf = ocf_map.get(code)
+        anns = [a for a in (_norm_ann(_col(r, ["最新公告日期", "公告日期"])),
+                            zc_ann.get(code), lr_ann.get(code), cf_ann.get(code)) if a]
+        items.append({
+            "symbol": symbol,
+            "report_date": q,
+            "ann_date": max(anns) if anns else None,
+            "eps": _to_float(_col(r, ["每股收益"])),
+            "bps": _to_float(_col(r, ["每股净资产"])),
+            "revenue": revenue,
+            "net_profit": _to_float(_col(r, ["净利润-净利润", "净利润"])),
+            "revenue_yoy": _to_float(_col(r, ["营业总收入-同比增长", "营业收入-同比增长"])),
+            "profit_yoy": _to_float(_col(r, ["净利润-同比增长"])),
+            "roe": _to_float(_col(r, ["净资产收益率"])),
+            "gross_margin": _to_float(_col(r, ["销售毛利率"])),
+            "debt_ratio": debt_map.get(code),
+            "goodwill": None,
+            "goodwill_ratio": None,
+            "industry": _col(r, ["所处行业", "行业"]),
+            # --- 不良标的识别字段 ---
+            "ocf_per_share": _to_float(_col(r, ["每股经营现金流量"])),
+            "operating_profit": op_map.get(code),
+            # --- 财务健康/现金流 (issue #16) ---
+            "ocf_to_revenue": (round(ocf / revenue * 100, 4)
+                               if ocf is not None and revenue else None),
+            "ebt": ebt_map.get(code),
+            "fin_exp": fin_map.get(code),
+            # ST/*ST/退市整理: 以最新简称标记 (监管风险/财务造假高发池)
+            "is_st": 1 if ("ST" in name.upper() or name.endswith("退")) else 0,
+        })
+    return items
+
+
+def ensure_fundamentals(quarters: int = 4, progress_cb=None) -> dict:
+    """
+    批量拉取全市场季报 + 估值快照 (每季度 4 次请求)
+    数据: 营收/净利及同比、ROE、毛利率、资产负债率、所处行业、PE/PB/总市值
+    附加: 每股经营现金流、经营现金流占营收、营业利润、ST 标记, 分红送配记录
+    """
     # 清理历史脏数据 (北交所/新三板/B股)
     try:
         data_store.cleanup_fundamentals()
@@ -1115,63 +1212,9 @@ def ensure_fundamentals(quarters: int = 4, progress_cb=None) -> dict:
     total, quarters_ok = 0, 0
     for qi, q in enumerate(_recent_quarters(quarters)):
         try:
-            yj = ak.stock_yjbb_em(date=q)
+            items = _fetch_quarter_items(q)
         except Exception:
             continue
-        if yj is None or yj.empty:
-            continue
-        zc = None
-        try:
-            zc = ak.stock_zcfz_em(date=q)
-        except Exception:
-            pass
-        # 利润表: 营业利润 (识别利润依赖营业外/变卖资产)
-        op_map = {}
-        try:
-            lr = ak.stock_lrb_em(date=q)
-            if lr is not None and not lr.empty:
-                for _, r in lr.iterrows():
-                    code = str(_col(r, ["股票代码", "代码"], ""))
-                    op_map[code] = _to_float(_col(r, ["营业利润"]))
-        except Exception:
-            pass
-
-        debt_map = {}
-        if zc is not None and not zc.empty:
-            for _, r in zc.iterrows():
-                code = str(_col(r, ["股票代码", "代码"], ""))
-                debt_map[code] = _to_float(_col(r, ["资产负债率"]))
-
-        items = []
-        for _, r in yj.iterrows():
-            code = str(_col(r, ["股票代码", "代码"], ""))
-            # 只要沪深A股 (排除北交所/新三板/B股等, 避免脏 symbol)
-            if not code or not code.startswith(("60", "68", "00", "30")):
-                continue
-            symbol = f"sh{code}" if code.startswith("6") else f"sz{code}"
-            name = str(_col(r, ["股票简称", "简称"], "") or "")
-            items.append({
-                "symbol": symbol,
-                "report_date": q,
-                "ann_date": _norm_ann(_col(r, ["最新公告日期", "公告日期"])),
-                "eps": _to_float(_col(r, ["每股收益"])),
-                "bps": _to_float(_col(r, ["每股净资产"])),
-                "revenue": _to_float(_col(r, ["营业总收入-营业总收入", "营业收入-营业收入", "营业收入"])),
-                "net_profit": _to_float(_col(r, ["净利润-净利润", "净利润"])),
-                "revenue_yoy": _to_float(_col(r, ["营业总收入-同比增长", "营业收入-同比增长"])),
-                "profit_yoy": _to_float(_col(r, ["净利润-同比增长"])),
-                "roe": _to_float(_col(r, ["净资产收益率"])),
-                "gross_margin": _to_float(_col(r, ["销售毛利率"])),
-                "debt_ratio": debt_map.get(code),
-                "goodwill": None,
-                "goodwill_ratio": None,
-                "industry": _col(r, ["所处行业", "行业"]),
-                # --- 不良标的识别字段 ---
-                "ocf_per_share": _to_float(_col(r, ["每股经营现金流量"])),
-                "operating_profit": op_map.get(code),
-                # ST/*ST/退市整理: 以最新简称标记 (监管风险/财务造假高发池)
-                "is_st": 1 if ("ST" in name.upper() or name.endswith("退")) else 0,
-            })
         n = data_store.upsert_fundamentals(items)
         total += n
         quarters_ok += 1
@@ -1200,6 +1243,150 @@ def ensure_fundamentals(quarters: int = 4, progress_cb=None) -> dict:
 
     return {"rows": total, "quarters": quarters_ok, "valuation": updated,
             "dividends": div_res.get("rows", 0)}
+
+
+def _backfill_quarters(start_q: str, end_q: str) -> list[str]:
+    """[start_q, end_q] 内的报告期升序列表 (YYYYMMDD 季末)"""
+    y0, y1 = int(start_q[:4]), int(end_q[:4])
+    out = []
+    for y in range(y0, y1 + 1):
+        for md in ("0331", "0630", "0930", "1231"):
+            d = f"{y}{md}"
+            if start_q <= d <= end_q:
+                out.append(d)
+    return out
+
+
+def backfill_fundamentals(start_q: str = "20120930", end_q: str = None,
+                          refresh: bool = False, progress_cb=None) -> dict:
+    """历史报告期批量回填 (季度批接口, 每期 4 次请求)
+
+    覆盖 ML 训练区间 (issue #16): 默认从 2012Q3 起 (FIRST_TEST_YEAR=2014 之前留足
+    PIT 可见的历史财报)。断点续跑: 库内已有该报告期行数 > 0 则跳过 (refresh 重拉)。
+    某期业绩报表失败计入 failed, 不静默; 若一期都没写进去则抛 RuntimeError。
+    """
+    end = end_q or max(_recent_quarters(1))
+    quarters = _backfill_quarters(str(start_q), str(end))
+    if not quarters:
+        raise ValueError(f"回填区间为空: [{start_q}, {end}]")
+    conn = data_store.get_conn()
+    have = dict(conn.execute(
+        "SELECT report_date, COUNT(*) FROM fundamental GROUP BY report_date").fetchall())
+    conn.close()
+    cached, failed, total = 0, [], 0
+    for qi, q in enumerate(quarters):
+        if have.get(q, 0) > 0 and not refresh:
+            cached += 1
+            continue
+        try:
+            items = _fetch_quarter_items(q)
+        except Exception as e:
+            failed.append({"quarter": q, "error": f"{type(e).__name__}: {e}"})
+            if progress_cb:
+                progress_cb(qi + 1, len(quarters), q, 0, str(e))
+            continue
+        n = data_store.upsert_fundamentals(items)
+        total += n
+        data_store.coverage_set("fundamental", f"Q{q}", q, q, n)
+        if progress_cb:
+            progress_cb(qi + 1, len(quarters), q, n)
+    if failed and total == 0 and cached == 0:
+        raise RuntimeError(f"财报回填全源失败, 无任何报告期写入: {failed[:3]}")
+    return {"quarters_total": len(quarters), "quarters_cached": cached,
+            "quarters_failed": failed, "rows": total}
+
+
+def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
+                                progress_cb=None) -> dict:
+    """个股维度回填资产负债表/现金流量表明细 → 流动比率/速动比率/FCFF/ROIC
+
+    每股 2 次请求拿到全部报告期, 只更新 fundamental 表已有的 (symbol, report_date)
+    行 (覆盖范围与季度批回填一致); ann_date 取与已有公告日的最大值, 整行 PIT 保守。
+    派生: current_ratio=流动资产/流动负债; quick_ratio=(流动资产-存货)/流动负债;
+          fcff=经营现金流净额-购建固定资产等支付现金; roic=(利润总额+财务费用)/
+          (总资产-流动负债)×100 (投入资本口径, 分母 <=0 不算)。
+    断点续跑: 库内已有非空 current_ratio 的标的跳过。
+    单股两表全失败计入 failed 继续; 一只都没成功则抛 RuntimeError (禁止静默 0 行)。
+    """
+    import akshare as ak
+    import time as _time
+
+    conn = data_store.get_conn()
+    if not symbols:
+        symbols = [r[0] for r in conn.execute(
+            "SELECT DISTINCT symbol FROM fundamental").fetchall()]
+    done = {r[0] for r in conn.execute(
+        "SELECT DISTINCT symbol FROM fundamental "
+        "WHERE current_ratio IS NOT NULL").fetchall()}
+    conn.close()
+    todo = [s for s in symbols if s not in set(done)]
+    ok_cnt, fail_cnt, rows_updated = 0, [], 0
+    for i, sym in enumerate(todo):
+        code, mkt = sym[2:], ("SH" if sym.startswith("sh") else "SZ")
+        try:
+            bal = ak.stock_balance_sheet_by_report_em(symbol=f"{mkt}{code}")
+            cf = ak.stock_cash_flow_sheet_by_report_em(symbol=f"{mkt}{code}")
+        except Exception as e:
+            fail_cnt.append({"symbol": sym, "error": f"{type(e).__name__}: {e}"})
+            if progress_cb:
+                progress_cb(i + 1, len(todo), sym, 0, str(e))
+            _time.sleep(sleep_s)
+            continue
+        bm, cm = {}, {}
+        for _, r in (bal if bal is not None else pd.DataFrame()).iterrows():
+            rd = str(r.get("REPORT_DATE", ""))[:10].replace("-", "")
+            if len(rd) != 8:
+                continue
+            bm[rd] = (_to_float(r.get("TOTAL_CURRENT_ASSETS")),
+                      _to_float(r.get("TOTAL_CURRENT_LIAB")),
+                      _to_float(r.get("INVENTORY")),
+                      _to_float(r.get("TOTAL_ASSETS")),
+                      _norm_ann(str(r.get("NOTICE_DATE") or "")[:10] or None))
+        for _, r in (cf if cf is not None else pd.DataFrame()).iterrows():
+            rd = str(r.get("REPORT_DATE", ""))[:10].replace("-", "")
+            if len(rd) != 8:
+                continue
+            cm[rd] = (_to_float(r.get("NETCASH_OPERATE")),
+                      _to_float(r.get("CONSTRUCT_LONG_ASSET")),
+                      _norm_ann(str(r.get("NOTICE_DATE") or "")[:10] or None))
+        # 与该标的已有的季度行逐期联算并写回
+        conn = data_store.get_conn()
+        existing = conn.execute(
+            "SELECT report_date, ebt, fin_exp, ann_date FROM fundamental "
+            "WHERE symbol=?", (sym,)).fetchall()
+        ups = []
+        for rd, ebt, fin_exp, ann0 in existing:
+            tca, tcl, inv, ta = bm.get(rd, (None, None, None, None))
+            ocf, capex, cf_ann = cm.get(rd, (None, None, None))
+            cur = (round(tca / tcl, 4) if tca is not None and tcl else None)
+            quick = (round((tca - inv) / tcl, 4)
+                     if tca is not None and inv is not None and tcl else None)
+            fcff = (round(ocf - capex, 2)
+                    if ocf is not None and capex is not None else None)
+            ic = (ta - tcl) if ta is not None and tcl is not None else None
+            roic = (round((ebt + fin_exp) / ic * 100, 4)
+                    if ebt is not None and fin_exp is not None
+                    and ic and ic > 0 else None)
+            anns = [a for a in (ann0, bm.get(rd, (None,) * 5)[4],
+                                cm.get(rd, (None, None, None))[2]) if a]
+            ann = max(anns) if anns else ann0
+            ups.append((cur, quick, fcff, roic, ann, sym, rd))
+        if ups:
+            conn.executemany(
+                "UPDATE fundamental SET current_ratio=?, quick_ratio=?, fcff=?, "
+                "roic=?, ann_date=? WHERE symbol=? AND report_date=?", ups)
+            conn.commit()
+            rows_updated += len(ups)
+        conn.close()
+        ok_cnt += 1
+        if progress_cb:
+            progress_cb(i + 1, len(todo), sym, len(ups))
+        _time.sleep(sleep_s)
+    if fail_cnt and ok_cnt == 0 and rows_updated == 0:
+        raise RuntimeError(f"财报明细回填全源失败, 无任何标的成功: {fail_cnt[:3]}")
+    return {"symbols_total": len(todo), "symbols_cached": len(done),
+            "symbols_ok": ok_cnt, "symbols_failed": fail_cnt,
+            "rows_updated": rows_updated}
 
 
 def _dividend_periods(years: int = 6) -> list[str]:

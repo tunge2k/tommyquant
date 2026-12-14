@@ -19,7 +19,8 @@ from .config import (DB, OUT_DIR, DATA_PARQ, STATUS, FEATURES, WINDOW,
                      START_DATE, TRAIN_RATIO, FIRST_TEST_YEAR)
 from . import config
 from .config import (CV_PURGE, FEATSET, LABEL_LOGIC_VER, TARGET_POS,
-                     VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5)
+                     VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5,
+                     FEATURES_V6_EXTRA)
 from .features import (_add_v2_features, _add_v3_features,
                         _add_v4_features, _add_v5_features,
                         _board_limit, _is_main)
@@ -260,6 +261,58 @@ def _merge_events_v5(df, fc, ex, tl, su):
     return df
 
 
+_FUND_COLS = ["symbol", "report_date", "ann_date", "roe", "gross_margin",
+              "debt_ratio", "revenue_yoy", "profit_yoy", "ocf_to_revenue",
+              "fcff", "revenue", "current_ratio", "quick_ratio", "roic"]
+
+
+def _load_fundamentals():
+    """读生产 stock.db 的 fundamental 表 (只读), 规范化 + 派生 fcff/revenue。
+
+    路径随 ZT_SYS_DB 或「研究库上级目录下的 stock.db」推断 (与 config._system_fees
+    同一套推断)。无库/无表返回空帧 (覆盖率如实为 0, 不报错)。
+    ann_date 为空的行丢弃: 无公告日无法 PIT 定位, 宁缺毋滥。
+    """
+    sys_db = os.environ.get("ZT_SYS_DB") or os.path.join(
+        os.path.dirname(os.path.dirname(DB)), "stock.db")
+    if not os.path.exists(sys_db):
+        print(f"  财务库不存在: {sys_db} → 财报特征全 NaN", flush=True)
+        return pd.DataFrame({c: pd.Series(dtype="object") for c in _FUND_COLS})
+    fconn = sqlite3.connect(f"file:{sys_db}?mode=ro", uri=True, timeout=60)
+    try:
+        t = pd.read_sql(
+            f"SELECT {','.join(_FUND_COLS)} FROM fundamental WHERE ann_date IS NOT NULL",
+            fconn)
+    finally:
+        fconn.close()
+    t = t.dropna(subset=["symbol"]).drop_duplicates(["symbol", "report_date"])
+    for col in _FUND_COLS[3:]:
+        t[col] = pd.to_numeric(t[col], errors="coerce")
+    t["fun_fcff_rev"] = (t["fcff"] / t["revenue"].replace(0, np.nan) * 100).astype("float32")
+    t["symbol"] = t["symbol"].astype(str)
+    t["_day"] = t["ann_date"].astype(str).map(_norm8)
+    t = t.drop(columns=["report_date", "ann_date", "fcff", "revenue"])
+    print(f"  fundamental: {len(t)} 行 / {t['symbol'].nunique()} 标的", flush=True)
+    return t
+
+
+def _merge_fundamentals(df, fund):
+    """issue #16: 财报合并到行情主表, 严格 PIT 对齐。
+
+    (symbol, ann_date) 粒度 → 全日历前向填充: T 日取最近 ann_date <= T 的财报。
+    无财报 → NaN, 由 fun_has 标志位区分「无数据」; ann_date 取整行各公告日的
+    最大值 (数据模块侧), 保证行内任何字段在 ann_date 之前都不可见。
+    """
+    m = {"_evday": "fun_ann", "roe": "fun_roe", "gross_margin": "fun_gross_margin",
+         "debt_ratio": "fun_debt_ratio", "revenue_yoy": "fun_revenue_yoy",
+         "profit_yoy": "fun_profit_yoy", "ocf_to_revenue": "fun_ocf_rev",
+         "fun_fcff_rev": "fun_fcff_rev", "current_ratio": "fun_current_ratio",
+         "quick_ratio": "fun_quick_ratio", "roic": "fun_roic"}
+    df = _ffill_spread(df, fund, m)
+    df["fun_has"] = df["fun_roe"].notna().astype("float32")
+    return df
+
+
 def build():
     t0 = time.time()
     _status(running=True, stage="build", progress=5, message="读取研究库行情")
@@ -288,6 +341,10 @@ def build():
         print("读取事件表（龙虎榜/预告/快报/停复牌）...", flush=True)
         ev = _read_event_tables(c)
     c.close()
+    fund = None
+    if FEATSET == "v6":
+        print("读取财报数据（生产 fundamental, ann_date PIT）...", flush=True)
+        fund = _load_fundamentals()
 
     # ---- 市场情绪（T-1 口径）----
     env = env.sort_values("date")
@@ -312,6 +369,10 @@ def build():
         print("合并事件数据（PIT 对齐, issue #12）...", flush=True)
         df = _merge_events_v5(df, *ev)
         del ev
+    if fund is not None:
+        print("合并财报数据（ann_date PIT 对齐, issue #16）...", flush=True)
+        df = _merge_fundamentals(df, fund)
+        del fund
 
 
     df["is_one_price"] = pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0)
@@ -545,6 +606,11 @@ def build():
         ev_cols = [f for f in FEATURES_V5 if f not in FEATURES_V1]
         print("事件特征覆盖率（非空率, 全空即事件链路未通）:", flush=True)
         for col in ev_cols:
+            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
+    if FEATSET == "v6":
+        # issue #16: 财报特征非空率必须显式输出, 禁止静默全空
+        print("财报特征覆盖率（非空率, 全空即财报链路未通）:", flush=True)
+        for col in FEATURES_V6_EXTRA:
             print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
     out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
     out.to_parquet(DATA_PARQ, index=False)

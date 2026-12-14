@@ -671,14 +671,17 @@ def upsert_fundamentals(items: list[dict]) -> int:
             "INSERT OR REPLACE INTO fundamental "
             "(symbol,report_date,ann_date,eps,bps,revenue,net_profit,revenue_yoy,profit_yoy,"
             " roe,gross_margin,debt_ratio,goodwill,goodwill_ratio,pe_ttm,pb,total_mv,industry,"
-            " ocf_per_share,operating_profit,is_st,updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " ocf_per_share,operating_profit,is_st,ocf_to_revenue,ebt,fin_exp,"
+            " current_ratio,quick_ratio,fcff,roic,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (it["symbol"], it["report_date"], it.get("ann_date"), it.get("eps"), it.get("bps"),
              it.get("revenue"), it.get("net_profit"), it.get("revenue_yoy"), it.get("profit_yoy"),
              it.get("roe"), it.get("gross_margin"), it.get("debt_ratio"), it.get("goodwill"),
              it.get("goodwill_ratio"), it.get("pe_ttm"), it.get("pb"), it.get("total_mv"),
              it.get("industry"), it.get("ocf_per_share"), it.get("operating_profit"),
-             it.get("is_st"), now))
+             it.get("is_st"), it.get("ocf_to_revenue"), it.get("ebt"), it.get("fin_exp"),
+             it.get("current_ratio"), it.get("quick_ratio"), it.get("fcff"), it.get("roic"),
+             now))
         n += 1
     conn.commit()
     conn.close()

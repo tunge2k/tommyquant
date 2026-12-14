@@ -434,6 +434,17 @@ def init_db():
             conn.execute(f"ALTER TABLE fundamental ADD COLUMN {col} {typ}")
         except Exception:
             pass
+    # fundamental 兼容升级: 财务健康/现金流字段 (issue #16)
+    #   ocf_to_revenue = 经营现金流净额/营业收入×100 (季度批接口派生)
+    #   ebt/fin_exp    = 利润总额/财务费用 (ROIC 中间量, 存列供个股明细回填时联算)
+    #   current_ratio/quick_ratio/fcff/roic = 个股维度报表回填派生
+    for col, typ in (("ocf_to_revenue", "REAL"), ("ebt", "REAL"), ("fin_exp", "REAL"),
+                     ("current_ratio", "REAL"), ("quick_ratio", "REAL"),
+                     ("fcff", "REAL"), ("roic", "REAL")):
+        try:
+            conn.execute(f"ALTER TABLE fundamental ADD COLUMN {col} {typ}")
+        except Exception:
+            pass
     # ===== 分红送配记录 (长期不分红识别) =====
     conn.execute("""
         CREATE TABLE IF NOT EXISTS dividend (

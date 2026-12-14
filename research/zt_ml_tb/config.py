@@ -26,7 +26,7 @@ OUT_DIR = os.path.dirname(DB)
 TAG = os.environ.get("ZT_ML_TAG", "")                    # 输出后缀, 如 w10_cont
 WINDOW = int(os.environ.get("ZT_ML_WINDOW", "5"))        # 预测/持有窗口（交易日）
 LABEL_MODE = os.environ.get("ZT_ML_LABEL", "cont")       # cont=连续max_ret; triple=三重障碍
-FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+涨停事件/估值/情绪; v5=+公告/龙虎榜/停复牌事件(issue #12)
+FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+涨停事件/估值/情绪; v5=+公告/龙虎榜/停复牌事件(issue #12); v6=+财报基本面(issue #16)
 UP_PCT = float(os.environ.get("ZT_ML_UP", "0.10"))       # 止盈阈值
 DN_PCT = float(os.environ.get("ZT_ML_DN", "0.06"))       # 止损阈值
 TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
@@ -228,11 +228,28 @@ FEATURES_V5_EXTRA = [
     "susp20",
 ]
 FEATURES_V5 = FEATURES_V1 + FEATURES_V5_EXTRA
+# v6（issue #16）: 财报基本面特征 — 生产 fundamental 表 (ann_date PIT 对齐)。
+# 独立特征集, 不进入 FEATSETS 自动循环 (先单因子 IC 筛查, 达标字段另行安排入模)。
+# 注: fundamental 表的 pe_ttm/pb/total_mv 是「估值快照」写在最新一期上, 无 PIT 性,
+#     不入特征 (估值分位已由 v2 的 pe_rank/pb_rank 从 zt_daily_basic 日频提供)。
+FEATURES_V6_EXTRA = [
+    # 财务健康
+    "fun_roe", "fun_gross_margin", "fun_debt_ratio",
+    "fun_current_ratio", "fun_quick_ratio", "fun_roic",
+    # 成长
+    "fun_revenue_yoy", "fun_profit_yoy",
+    # 现金流
+    "fun_ocf_rev", "fun_fcff_rev",
+    # 无财报标志位 (NaN≠0, 无数据时 0)
+    "fun_has",
+]
+FEATURES_V6 = FEATURES_V1 + FEATURES_V6_EXTRA
 FEATURES = (FEATURES_V1
             + (FEATURES_V2 if FEATSET in _V2_SETS else [])
             + (FEATURES_V3 if FEATSET == "v3" else [])
             + (FEATURES_V4 if FEATSET == "v4" else [])
-            + (FEATURES_V5_EXTRA if FEATSET == "v5" else []))
+            + (FEATURES_V5_EXTRA if FEATSET == "v5" else [])
+            + (FEATURES_V6_EXTRA if FEATSET == "v6" else []))
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [
