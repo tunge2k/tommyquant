@@ -157,6 +157,26 @@ def _event_study(df):
     return rows[:15]
 
 
+def _wf_test_years(df) -> tuple[list, dict]:
+    """issue #14 改动二: walk-forward 年度 OOS 段排除不完整年度。
+
+    数据内最大年份视为「进行中」——数据管道每日增量, 半年度/未满年样本的
+    IC 噪声大, 会污染「各年 IC 方向一致」门槛判定（zt_ml_auto._wf_ic_gate）。
+    不按交易日数阈值判定: 阈值法在 12 月中下旬会误放行接近满年的进行中年份,
+    「排除最大年份」确定性最强。max_year == FIRST_TEST_YEAR（数据过短, 无
+    历史 OOS 年可排）时不排除, 避免年度段清空。
+
+    返回 (参与 walk-forward 的年份列表, 排除明细 {年份: 原因/数据末端/行数})
+    """
+    max_year = int(df["year"].max())
+    if max_year > FIRST_TEST_YEAR:
+        excluded = {str(max_year): dict(
+            reason="不完整年度(issue #14)", last_date=str(df["date"].max()),
+            bars=int((df["year"] == max_year).sum()))}
+        return list(range(FIRST_TEST_YEAR, max_year)), excluded
+    return list(range(FIRST_TEST_YEAR, max_year + 1)), {}
+
+
 def train():
     df = pd.read_parquet(DATA_PARQ)
     df["year"] = df["date"].str[:4].astype(int)
@@ -175,11 +195,15 @@ def train():
     years = {}
     oos_parts = []
     importances = []
-    # issue #10: walk-forward 升级为主评估（12 个年度 OOS 段）; 状态回写供容器页面观察
-    years_total = int(df["year"].max()) - FIRST_TEST_YEAR + 1
+    # issue #14 改动二: 排除不完整年度（数据内最大年份）, 半年样本不进年度门槛
+    test_years, excluded_years = _wf_test_years(df)
+    if excluded_years:
+        print(f"排除不完整年度: {json.dumps(excluded_years, ensure_ascii=False)}",
+              flush=True)
+    years_total = len(test_years)
     _status(running=True, stage="wf", progress=5,
             message=f"walk-forward 主评估: {years_total} 个年度 OOS 段")
-    for ty in range(FIRST_TEST_YEAR, int(df["year"].max()) + 1):
+    for ty in test_years:
         cutoff, gap = _train_cutoff(dates, ty)
         tr = df[df["date"] <= cutoff]
         te = df[df["year"] == ty]
@@ -224,6 +248,7 @@ def train():
                cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                first_test_year=FIRST_TEST_YEAR,
+               excluded_years=excluded_years,   # issue #14 改动二: 分年报告标注排除
                dataset=dict(rows=int(len(df)),
                             start=str(df["date"].min()), end=str(df["date"].max()),
                             pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),

@@ -859,11 +859,15 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                         log["last_error"] = f"sim 失败: {name}"
                         _save(log)
                         continue
-                    m = _metrics(_read(tag))
+                    r_json = _read(tag)
+                    m = _metrics(r_json)
                     row = dict(round=log["round"], label=tag, cycle=cycle,
                                featset=lb["featset"], window=lb["window"],
                                mode=lb["label"], up=lb["up"], dn=lb["dn"],
                                data=data, exit_mode=EXIT_MODE, rotate=int(ROTATE), **cfg,
+                               # issue #14: 成本口径切换(0.002→系统真实费率)后实验表
+                               # 新旧行不可直接横向比较, 每行显式记录 cost
+                               cost=(r_json or {}).get("cost"),
                                fill_mode=FILL_MODE, target_mode=TARGET_MODE,
                                daily_mean_ret=m.get("daily_mean_ret"),
                                excess_annual=m.get("excess_annual"),

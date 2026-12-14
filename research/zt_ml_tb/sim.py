@@ -23,7 +23,7 @@ from .config import (RESULT, ROLL_RESULT, CV_RESULT, EQUITY, TRADES,
                      FEATURES, TAG, _SFX, TARGET_POS, LADDER_ARM, LADDER_SLOPE,
                      LADDER_BASE, COST_DIAG, TRAIN_RATIO, FIRST_TEST_YEAR,
                      START_DATE, CV_FOLDS, CV_PURGE, OOS_PARQ, MONO,
-                     COST, COST_SENS, LABEL_MODE, MIN_AMOUNT, TARGET_DAILY)
+                     COST, COST_SENS, COST_SOURCE, LABEL_MODE, MIN_AMOUNT, TARGET_DAILY)
 
 def _max_dd(equity: np.ndarray) -> float:
     peak = np.maximum.accumulate(equity)
@@ -637,7 +637,8 @@ def sim(gate: bool = True):
         if k not in ("per_year", "cost_sensitivity"):
             print(f"  {k:<22} {v}")
     print("  分年:", json.dumps(out["per_year"], ensure_ascii=False))
-    print(f"  成本口径: COST={COST} 为单边（买入 ×(1+cost), 卖出 ×(1-cost), 双边合计 {2 * COST:.2%}）")
+    print(f"  成本口径: COST={COST:.6f} 单边（买入 ×(1+cost), 卖出 ×(1-cost), "
+          f"双边合计 {2 * COST:.2%}）· 来源: {COST_SOURCE}")
     if COST_DIAG:
         b = _sim_once(gate, 0.001)[0]
         out["cost_diag"] = dict(
@@ -647,7 +648,7 @@ def sim(gate: bool = True):
                          excess_annual=net["excess_annual"]),
             stage_b=dict(cost=0.001, annual_return=b["annual_return"],
                          excess_annual=b["excess_annual"]))
-        print(f"  [cost_diag] 档A(0.002) 年化 {net['annual_return']:+.2%} vs "
+        print(f"  [cost_diag] 档A({COST:.4f}) 年化 {net['annual_return']:+.2%} vs "
               f"档B(0.001) 年化 {b['annual_return']:+.2%}")
     print(f"  扣费超额(单边成本 {COST:.2%}): {net['excess_annual']:+.2%}/年")
     if net.get("excess_pool_annual") is not None:

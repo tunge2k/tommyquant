@@ -75,7 +75,7 @@ MAX_HOLD = int(os.environ.get("ZT_ML_MAXHOLD", "0"))       # 最长持有交易�
 # next_open = 次日开盘成交（已废弃: 已触发却拖到次日, 与现实不符）
 # 可验证约束: 任何一笔成交价必须落在当日 [最低价, 最高价] 内, 越界即视为回测错误。
 # 跳空处理: 止盈跳空高开按 max(开盘价, 障碍价); 止损跳空低开按 min(开盘价, 止损价)。
-# 滑点: COST 单边固定费率近似（佣金+印花+滑点）, 买卖各扣一次; 档位级模型待议。
+# 滑点: COST 单边固定费率近似, 默认系统真实费率(issue #14), 买卖各扣一次; 档位级模型待议。
 FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")  # barrier=障碍价 | close=触发日收盘 | next_open=次日开盘
 LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"  # 止盈触发日封板→顺延下一可交易日按开盘成交
 COST_DIAG = os.environ.get("ZT_ML_COST_DIAG", "0") == "1"        # 打印实际生效 COST 口径 + 0.002/0.001 两档对照
@@ -109,7 +109,59 @@ CV_PURGE = 12                 # purge 下限: 每折验证集前至少留 12 个
 
 
 
-COST = float(os.environ.get("ZT_ML_COST", "0.002"))   # 单边成本（佣金+印花+滑点）
+# ---- 成本口径（issue #14 改动一: 默认对齐系统真实费率, 不再写死 0.002）----
+# 系统费率存于生产 stock.db 的 app_settings 表（views/settings.py 可改）:
+#   买入单边 = 佣金 + 过户费 + 滑点;  卖出单边 = 佣金 + 印花税 + 过户费 + 滑点
+# 默认值(佣金 0.000115 / 印花 0.0005 / 过户 0.00001 / 滑点 0.001)对应
+# 买入 0.1125% + 卖出 0.1625%, 双边合计 ≈0.275%。
+# ML 回测沿用对称单边费率结构（买入×(1+cost), 卖出×(1-cost)）, COST 取买卖两侧
+# 均值, 双边合计与真实一致。佣金最低额(默认 1 元)忽略: 组合单笔成交额远超免佣
+# 门槛, 固定费率近似误差可忽略。
+# 显式设置 ZT_ML_COST 即回退旧口径对照（如 ZT_ML_COST=0.002 复现历史实验）。
+# 这是校准口径, 不是放松门槛——四道门槛数值不变。
+_REAL_FEES_DEFAULT = dict(commission=0.000115, stamp=0.0005,
+                          transfer=0.00001, slip=0.001)
+
+
+def _system_fees() -> dict:
+    """读系统真实费率(app_settings, 只读); 读取失败回退默认值, 不阻塞研究链路"""
+    import sqlite3
+    sys_db = (os.environ.get("ZT_SYS_DB")
+              or os.path.join(os.path.dirname(os.path.dirname(DB)), "stock.db"))
+    if not os.path.exists(sys_db):
+        return dict(_REAL_FEES_DEFAULT)
+    try:
+        conn = sqlite3.connect(f"file:{sys_db}?mode=ro", uri=True, timeout=10)
+        try:
+            out = {}
+            for key, name in (("cost_commission_rate", "commission"),
+                              ("cost_stamp_tax_rate", "stamp"),
+                              ("cost_transfer_fee_rate", "transfer"),
+                              ("cost_slippage_rate", "slip")):
+                row = conn.execute(
+                    "SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+                out[name] = float(row[0]) if row else _REAL_FEES_DEFAULT[name]
+            return out
+        finally:
+            conn.close()
+    except Exception:
+        return dict(_REAL_FEES_DEFAULT)
+
+
+def _real_single_side_cost() -> float:
+    """真实费率的对称单边近似 = (买入单边 + 卖出单边) / 2"""
+    f = _system_fees()
+    buy = f["commission"] + f["transfer"] + f["slip"]
+    sell = f["commission"] + f["stamp"] + f["transfer"] + f["slip"]
+    return (buy + sell) / 2
+
+
+if os.environ.get("ZT_ML_COST", "").strip():
+    COST = float(os.environ["ZT_ML_COST"])
+    COST_SOURCE = f"env ZT_ML_COST={COST} (旧口径对照)"
+else:
+    COST = _real_single_side_cost()
+    COST_SOURCE = "系统真实费率(app_settings)"
 COST_SENS = [float(x) for x in os.environ.get("ZT_ML_COST_SENS", "").split(",")
              if x.strip()]        # 成本敏感性扫描档位(单边), 如 ZT_ML_COST_SENS=0.0015,0.002,0.003
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
