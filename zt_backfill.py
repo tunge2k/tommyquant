@@ -8,6 +8,7 @@
   ann      依次跑 forecast/express/suspend/toplist
   forecast 业绩预告 (forecast_vip 按报告期) -> zt_forecast
   express  业绩快报 (express 按报告期) -> zt_express
+  express_yoy 业绩快报同比 (东财 stock_yjkb_em 回填, Tushare 不回 yoy)
   suspend  停复牌 (suspend_d 按年) -> zt_suspend
   toplist  龙虎榜 (top_list 按交易日) -> zt_toplist
   verify   与独立来源交叉验证收盘价 (默认对比生产库 stock.db; ZT_REF_DB=baostock 走在线)
@@ -429,6 +430,67 @@ def backfill_express():
     print("express 完成")
 
 
+def _em_suffix(code6: str) -> str | None:
+    """东财 6 位代码 → 交易所后缀; 研究范围外 (北交所等) 返回 None"""
+    if code6.startswith("6"):
+        return "SH"
+    if code6.startswith(("0", "3")):
+        return "SZ"
+    return None
+
+
+def backfill_express_yoy():
+    """业绩快报同比回填 (东财 stock_yjkb_em)。
+
+    背景 (issue #12): Tushare express 接口的 revenue_yoy/n_income_yoy 字段
+    2019~2026 各年全部为空, v5 特征集 ex_income_yoy/ex_rev_yoy 因此全空。
+    东财接口按报告期提供「营业收入-同比增长」「净利润-同比增长」(单位 %),
+    按 ts_code+end_date 回填 UPDATE 到 zt_express (不新增行, 只补同比列);
+    断点续传走 zt_day_progress(dataset='express_yoy')。
+    """
+    import akshare as ak
+
+    conn = get_conn()
+    conn.executescript(DDL)
+    periods = [r[0] for r in conn.execute(
+        "SELECT DISTINCT end_date FROM zt_express ORDER BY end_date")]
+    done = done_days(conn, "express_yoy")
+    todo = [p for p in periods if p not in done]
+    print(f"express_yoy: 报告期 {len(periods)}, 待回填 {len(todo)}", flush=True)
+    for p in todo:
+        try:
+            df = ak.stock_yjkb_em(date=p)
+        except Exception as e:
+            print(f"  express_yoy {p} 拉取失败: {str(e)[:80]}, 留待重试",
+                  flush=True)
+            time.sleep(5)
+            continue
+        n = 0
+        if df is not None and not df.empty:
+            need = {"股票代码": "code", "营业收入-同比增长": "rev_yoy",
+                    "净利润-同比增长": "inc_yoy"}
+            if all(c in df.columns for c in need):
+                sub = df[list(need)].rename(columns=need).copy()
+                sub["code"] = sub["code"].astype(str).str.split(".").str[0].str.zfill(6)
+                sub["ts_code"] = sub["code"].map(
+                    lambda c: f"{c}.{_em_suffix(c)}" if _em_suffix(c) else None)
+                sub = sub.dropna(subset=["ts_code"])
+                rows = [(_n(v), _n(w), tc, p) for tc, v, w in
+                        zip(sub["ts_code"], sub["rev_yoy"], sub["inc_yoy"])]
+                before = conn.total_changes
+                conn.executemany("UPDATE zt_express SET revenue_yoy=?, n_income_yoy=? "
+                                 "WHERE ts_code=? AND end_date=?", rows)
+                n = conn.total_changes - before   # changes() 只报最后一条语句
+            else:
+                print(f"  express_yoy {p}: 返回缺同比列, 跳过", flush=True)
+        mark(conn, "express_yoy", p, n)
+        conn.commit()
+        print(f"express_yoy {p}: 更新 {n} 行", flush=True)
+        time.sleep(1)
+    conn.close()
+    print("express_yoy 完成")
+
+
 def backfill_suspend():
     """停复牌: 按年"""
     pro = get_pro()
@@ -525,6 +587,8 @@ def backfill_ann():
         backfill_express()
     else:
         print("[ann] express 跳过（接口不可用, 见上方降级方案）", flush=True)
+    # 同比列补源: Tushare express 不回 yoy, 用东财回填 (表空则自动空跑)
+    backfill_express_yoy()
     if ok.get("suspend"):
         backfill_suspend()
     else:
@@ -657,6 +721,7 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     {"bars": backfill_bars, "basic": backfill_basic, "limits": backfill_limits,
      "ann": backfill_ann, "forecast": backfill_forecast,
-     "express": backfill_express, "suspend": backfill_suspend,
+     "express": backfill_express, "express_yoy": backfill_express_yoy,
+     "suspend": backfill_suspend,
      "toplist": backfill_toplist, "verify": verify, "stats": stats,
      "progress": progress}.get(cmd, lambda: print(__doc__))()

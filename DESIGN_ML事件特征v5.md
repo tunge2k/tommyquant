@@ -87,6 +87,14 @@ zt_ml_tb build (FEATSET=v5)
   `python -u zt_backfill.py ann` 时命中旧代码，第三次重补期间再度写入 9.4 万行坏数据。
   处置：用 /app 修复版覆盖该旧拷贝 + 杀残留进程 + 第四次彻底清库后单进程干净重补。
   教训：挂载卷内的脚本副本不受 Dockerfile 白名单管控，属部署盲区。
+- **express 同比数据源缺失**→ Tushare express 接口 revenue_yoy/n_income_yoy
+  2019~2026 各年 0 非空（用户拍板：数据源不限定 Tushare）。新增
+  `backfill_express_yoy()`：东财 stock_yjkb_em 按报告期拉同比（单位 %），
+  按 ts_code+end_date UPDATE 回填（不新增行），断点续传 dataset='express_yoy'；
+  回填后 23670/27318 行有值（86.6%），v5 特征覆盖率 ex_*_yoy 57.4%。
+- `_ffill_spread` 目标列 dtype → fc_ann/ex_ann 存日期字符串，某组先写全 NaN 时
+  pandas 2.x 推断成 float64，后续赋日期串 TypeError（冒烟实查）；目标列统一
+  初始化为 object dtype（commit 6f90370）。
 
 ## 7. 测试设计（tests/test_event_features.py，14 项）
 

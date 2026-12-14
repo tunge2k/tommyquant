@@ -15,6 +15,7 @@ if ROOT not in sys.path:
 
 from research.zt_ml_tb import build  # noqa: E402
 from research.zt_ml_tb import features  # noqa: E402
+import zt_backfill  # noqa: E402
 
 # 8 个连续交易日（YYYY-MM-DD 字符串, 与研究库口径一致）
 DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=8)]
@@ -108,6 +109,15 @@ class TestNorm8(unittest.TestCase):
         self.assertTrue(build._ts_to_symbol(pd.Series(["abc", "def"])).isna().all())
         self.assertEqual(build._ts_to_symbol(pd.Series(["000001.SZ"])).iloc[0],
                          "sz000001")
+
+    def test_em_suffix_mapping(self):
+        # 东财 6 位代码 → 交易所后缀; 北交所等研究范围外返回 None
+        self.assertEqual(zt_backfill._em_suffix("600001"), "SH")
+        self.assertEqual(zt_backfill._em_suffix("688981"), "SH")
+        self.assertEqual(zt_backfill._em_suffix("000001"), "SZ")
+        self.assertEqual(zt_backfill._em_suffix("300750"), "SZ")
+        self.assertIsNone(zt_backfill._em_suffix("830001"))
+        self.assertIsNone(zt_backfill._em_suffix("430047"))
 
 
 class TestV5Config(unittest.TestCase):
