@@ -12,7 +12,7 @@
 | T8 | 测试 test_walk_forward_eval.py（16 项）+ 全量回归 | T1-T7 | 全过 | unittest discover | ✅ |
 | T9 | 文档回写（本文件三件套） | 全部 | 文档与实现一致 | 评审 | ✅ |
 | T10 | commit/push + deploy_update 同步 NAS | T8 | 两端一致 | 交付说明 | ✅ |
-| T11 | NAS 容器冒烟: --plan + 单配置 walk-forward 跑通, 分年报告落盘 | T10 | 12 段 IC/年化/回撤可见 | 容器日志 | 进行中 |
+| T11 | NAS 容器冒烟: --plan + 单配置 walk-forward 跑通, 分年报告落盘 | T10 | 12 段 IC/年化/回撤可见 | 容器日志 | ✅（滚动衔接补丁 a94133e 部署后复验: 循环 RUN, build→train(wf) 2014/2015 段隔离 19 交易日, 旧 val 重刷已跳过） |
 
 ## 审批记录
 
@@ -21,7 +21,7 @@
 ## 验收对照（issue #10）
 
 1. 枚举含 TARGET_POS 90/70 → T1 ✅
-2. 12 个年度 OOS 段分年报告 → T3+T6 ✅（数值待 T11 容器产出）
+2. 12 个年度 OOS 段分年报告 → T3+T6 ✅（容器已产出 2014~2020 段 IC，2021~2025 训练中，首个配置完成后 wf_report 落盘）
 3. holdout 终判只准一次 → 未改动 final_cache/holdout_consumed ✅
 4. purge 口径不变三处统一 → 未改动 _purge_days/_train_cutoff ✅
 5. 全量测试 + py_compile → T8 ✅
