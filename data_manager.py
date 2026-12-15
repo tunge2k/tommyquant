@@ -1296,17 +1296,64 @@ def backfill_fundamentals(start_q: str = "20120930", end_q: str = None,
             "quarters_failed": failed, "rows": total}
 
 
+def _fund_pro():
+    """Tushare pro api (无 token / 未装 tushare 返回 None)
+
+    .env 加载顺序同 zt_backfill.get_pro: 项目根 .env / 容器 /app/.env
+    """
+    import tushare as ts
+    from dotenv import load_dotenv
+    base = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.path.join(base, ".env"), "/app/.env"):
+        if os.path.exists(p):
+            load_dotenv(p, override=False)
+            break
+    tok = os.environ.get("TUSHARE_TOKEN", "").strip()
+    return ts.pro_api(tok) if tok else None
+
+
+def _fund_detail_tushare(pro, sym: str) -> dict:
+    """Tushare fina_indicator 按股拉全部报告期 (1 次请求, 无分页)
+
+    返回 {rd: (current_ratio, quick_ratio, roic, fcff, ocf_to_revenue, ann_date)}。
+    字段为官方口径 (roic=投入资本回报率, fcff=企业自由现金流), ocf_to_or 为
+    小数比例 ×100 对齐本表口径; 同一报告期多版本公告 (更正) 按 ann_date 取最新。
+    """
+    df = pro.fina_indicator(
+        ts_code=f"{sym[2:]}.{sym[:2].upper()}",
+        fields="ts_code,ann_date,end_date,current_ratio,quick_ratio,roic,fcff,ocf_to_or")
+    if df is None or df.empty:
+        return {}
+    df = df.sort_values("ann_date").drop_duplicates("end_date", keep="last")
+    out = {}
+    for _, r in df.iterrows():
+        rd = str(r.get("end_date") or "")
+        if len(rd) != 8:
+            continue
+        ocf = _to_float(r.get("ocf_to_or"))
+        ann = _norm_day(rd)
+        a = str(r.get("ann_date") or "")
+        if len(a) == 8:
+            ann = _norm_day(a)
+        out[rd] = (_to_float(r.get("current_ratio")), _to_float(r.get("quick_ratio")),
+                   _to_float(r.get("roic")), _to_float(r.get("fcff")),
+                   round(ocf * 100, 4) if ocf is not None else None, ann)
+    return out
+
+
 def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
                                 progress_cb=None) -> dict:
-    """个股维度回填资产负债表/现金流量表明细 → 流动比率/速动比率/FCFF/ROIC
+    """个股维度回填财务明细 → 流动比率/速动比率/FCFF/ROIC/经营现金流占营收
 
-    每股 2 次请求拿到全部报告期, 只更新 fundamental 表已有的 (symbol, report_date)
-    行 (覆盖范围与季度批回填一致); ann_date 取与已有公告日的最大值, 整行 PIT 保守。
-    派生: current_ratio=流动资产/流动负债; quick_ratio=(流动资产-存货)/流动负债;
-          fcff=经营现金流净额-购建固定资产等支付现金; roic=(利润总额+财务费用)/
-          (总资产-流动负债)×100 (投入资本口径, 分母 <=0 不算)。
+    主源 Tushare fina_indicator (每股 1 次请求全历史, 官方口径), 失败降级
+    akshare 个股资产负债表/现金流量表 (每股 2 次分页请求, 自算派生)。
+    只更新 fundamental 表已有的 (symbol, report_date) 行 (覆盖范围与季度批
+    回填一致); ann_date 取与已有公告日的最大值, 整行 PIT 保守。
+    akshare 兜底派生: current_ratio=流动资产/流动负债; quick_ratio=(流动资产-存货)
+    /流动负债; fcff=经营现金流净额-购建固定资产等支付现金; roic=(利润总额+财务费用)
+    /(总资产-流动负债)×100 (投入资本口径, 分母 <=0 不算)。
     断点续跑: 库内已有非空 current_ratio 的标的跳过。
-    单股两表全失败计入 failed 继续; 一只都没成功则抛 RuntimeError (禁止静默 0 行)。
+    单股双源全失败计入 failed 继续; 一只都没成功则抛 RuntimeError (禁止静默 0 行)。
     """
     import akshare as ak
     import time as _time
@@ -1320,8 +1367,58 @@ def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
         "WHERE current_ratio IS NOT NULL").fetchall()}
     conn.close()
     todo = [s for s in symbols if s not in set(done)]
-    ok_cnt, fail_cnt, rows_updated = 0, [], 0
+    try:
+        pro = _fund_pro()
+    except Exception:
+        pro = None
+    ok_cnt, fail_cnt, rows_updated, src_cnt = 0, [], 0, {"tushare": 0, "akshare": 0}
     for i, sym in enumerate(todo):
+        # ---- 主源: Tushare fina_indicator (每股 1 请求全历史) ----
+        if pro is not None:
+            try:
+                detail = _fund_detail_tushare(pro, sym)
+            except Exception as e:
+                detail = None
+                # 限频 (如"每分钟最多访问该接口X次"): 等待后重试一次, 仍失败走兜底
+                if "每分钟" in str(e) or "超过" in str(e) or "限" in str(e):
+                    _time.sleep(15)
+                    try:
+                        detail = _fund_detail_tushare(pro, sym)
+                    except Exception:
+                        detail = None
+            if detail is not None:
+                conn = data_store.get_conn()
+                existing = conn.execute(
+                    "SELECT report_date, ann_date FROM fundamental WHERE symbol=?",
+                    (sym,)).fetchall()
+                ups, ocf_ups = [], []
+                for rd, ann0 in existing:
+                    cur, quick, roic, fcff, ocf_rev, ann = detail.get(
+                        rd, (None, None, None, None, None, None))
+                    anns = [a for a in (ann0, ann) if a]
+                    ups.append((cur, quick, fcff, roic,
+                                max(anns) if anns else ann0, sym, rd))
+                    if ocf_rev is not None:
+                        ocf_ups.append((ocf_rev, sym, rd))
+                if ups:
+                    conn.executemany(
+                        "UPDATE fundamental SET current_ratio=?, quick_ratio=?, "
+                        "fcff=?, roic=?, ann_date=? WHERE symbol=? AND report_date=?",
+                        ups)
+                    if ocf_ups:
+                        conn.executemany(
+                            "UPDATE fundamental SET ocf_to_revenue=? "
+                            "WHERE symbol=? AND report_date=?", ocf_ups)
+                    conn.commit()
+                    rows_updated += len(ups)
+                conn.close()
+                ok_cnt += 1
+                src_cnt["tushare"] += 1
+                if progress_cb:
+                    progress_cb(i + 1, len(todo), sym, len(ups))
+                _time.sleep(sleep_s)
+                continue
+        # ---- 兜底: akshare 个股资产负债表/现金流量表 (每股 2 次分页请求) ----
         code, mkt = sym[2:], ("SH" if sym.startswith("sh") else "SZ")
         try:
             bal = ak.stock_balance_sheet_by_report_em(symbol=f"{mkt}{code}")
@@ -1378,6 +1475,7 @@ def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
             rows_updated += len(ups)
         conn.close()
         ok_cnt += 1
+        src_cnt["akshare"] += 1
         if progress_cb:
             progress_cb(i + 1, len(todo), sym, len(ups))
         _time.sleep(sleep_s)
@@ -1385,7 +1483,7 @@ def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
         raise RuntimeError(f"财报明细回填全源失败, 无任何标的成功: {fail_cnt[:3]}")
     return {"symbols_total": len(todo), "symbols_cached": len(done),
             "symbols_ok": ok_cnt, "symbols_failed": fail_cnt,
-            "rows_updated": rows_updated}
+            "source": src_cnt, "rows_updated": rows_updated}
 
 
 def _dividend_periods(years: int = 6) -> list[str]:

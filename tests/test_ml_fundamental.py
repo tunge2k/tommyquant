@@ -239,5 +239,46 @@ class TestBuildPitMerge(unittest.TestCase):
         self.assertTrue((df["fun_has"] == 0.0).all())
 
 
+class TestTushareDetail(unittest.TestCase):
+    """主源 Tushare fina_indicator 解析: ×100 口径对齐 / 公告日规范化 / 更正去重"""
+
+    def _mk_pro(self, df):
+        from types import SimpleNamespace
+        return SimpleNamespace(fina_indicator=lambda **kw: df)
+
+    def test_parse(self):
+        import pandas as pd
+        df = pd.DataFrame([
+            {"ts_code": "600519.SH", "ann_date": "20260815", "end_date": "20260630",
+             "current_ratio": 5.59, "quick_ratio": 4.28, "roic": 16.37,
+             "fcff": 2.94e10, "ocf_to_or": 0.7794},
+            # 更正公告: ann 更晚, 应覆盖同一 end_date 的旧版本
+            {"ts_code": "600519.SH", "ann_date": "20260901", "end_date": "20260630",
+             "current_ratio": 5.60, "quick_ratio": 4.30, "roic": 16.40,
+             "fcff": 2.95e10, "ocf_to_or": 0.78},
+            {"ts_code": "600519.SH", "ann_date": None, "end_date": "20260331",
+             "current_ratio": 6.0, "quick_ratio": 5.0, "roic": 18.0,
+             "fcff": None, "ocf_to_or": None}])
+        out = dm._fund_detail_tushare(self._mk_pro(df), "sh600519")
+        self.assertIn("20260630", out)
+        cur, quick, roic, fcff, ocf_rev, ann = out["20260630"]
+        self.assertAlmostEqual(cur, 5.60)          # 更正版胜出
+        self.assertAlmostEqual(ocf_rev, 78.0)      # 0.78 × 100
+        self.assertEqual(ann, "2026-09-01")
+        cur, quick, roic, fcff, ocf_rev, ann = out["20260331"]
+        self.assertIsNone(ocf_rev)                 # 无值不造数
+        self.assertEqual(ann, "2026-03-31")        # 无公告日回退报告期
+
+    def test_pro_requires_token(self):
+        import os
+        with mock.patch.dict(os.environ, {"TUSHARE_TOKEN": ""}):
+            self.assertIsNone(dm._fund_pro())
+
+    def test_empty_frame(self):
+        import pandas as pd
+        out = dm._fund_detail_tushare(self._mk_pro(pd.DataFrame()), "sh600519")
+        self.assertEqual(out, {})
+
+
 if __name__ == "__main__":
     unittest.main()
