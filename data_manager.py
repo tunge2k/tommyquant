@@ -1356,7 +1356,7 @@ def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
             "WHERE symbol=?", (sym,)).fetchall()
         ups = []
         for rd, ebt, fin_exp, ann0 in existing:
-            tca, tcl, inv, ta = bm.get(rd, (None, None, None, None))
+            tca, tcl, inv, ta, b_ann = bm.get(rd, (None, None, None, None, None))
             ocf, capex, cf_ann = cm.get(rd, (None, None, None))
             cur = (round(tca / tcl, 4) if tca is not None and tcl else None)
             quick = (round((tca - inv) / tcl, 4)
@@ -1367,8 +1367,7 @@ def backfill_fundamental_detail(symbols: list[str] = None, sleep_s: float = 0.3,
             roic = (round((ebt + fin_exp) / ic * 100, 4)
                     if ebt is not None and fin_exp is not None
                     and ic and ic > 0 else None)
-            anns = [a for a in (ann0, bm.get(rd, (None,) * 5)[4],
-                                cm.get(rd, (None, None, None))[2]) if a]
+            anns = [a for a in (ann0, b_ann, cf_ann) if a]
             ann = max(anns) if anns else ann0
             ups.append((cur, quick, fcff, roic, ann, sym, rd))
         if ups:
