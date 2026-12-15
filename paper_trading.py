@@ -22,6 +22,7 @@ import time
 from datetime import datetime
 
 import data_store
+import price_limits
 from backtest_engine import (
     CostModel, MarketCapStrategy, _filter_market_cap_universe,
     _etf_name_map, is_overseas_etf, market_cap_from_params,
@@ -458,9 +459,71 @@ def _effective_fill(cm: CostModel, code: str, side: str, qty: int,
     return fp, amount, fee
 
 
+def _prev_closes(conn, codes: list[str], trade_date: str) -> dict[str, float]:
+    """trade_date 之前最近一根日线的收盘价 {code: close} (涨跌停基准 = 昨收)
+
+    只认 trade_date 之前的 K 线: 盘中即使日线已补到当日, 也不用当日收盘价
+    当昨收, 否则涨跌停价会被算错。
+    """
+    codes = [c for c in dict.fromkeys(codes) if c]
+    if not codes:
+        return {}
+    ph = ",".join("?" * len(codes))
+    rows = conn.execute(
+        f"SELECT b.symbol, b.close FROM daily_bar b "
+        f"INNER JOIN (SELECT symbol, MAX(date) md FROM daily_bar "
+        f"WHERE symbol IN ({ph}) AND date < ? GROUP BY symbol) m "
+        f"ON b.symbol=m.symbol AND b.date=m.md",
+        (*codes, trade_date)).fetchall()
+    return {r[0]: float(r[1]) for r in rows if r[1]}
+
+
+def _is_st_code(code: str, trade_date: str) -> bool:
+    """按公告日取当日可见的 ST 标记 (与回测 engine.limit_rules 同源);
+    取不到按非 ST 处理, 即按默认板块涨跌幅, 不因缺字段跳过涨跌停判定。"""
+    try:
+        from engine.limit_rules import _is_st_symbol
+        return bool(_is_st_symbol(code, trade_date))
+    except Exception:
+        return False
+
+
+def _limit_block_reason(conn, code, price, side: str, trade_date: str) -> str | None:
+    """盘中实时价撮合的涨跌停拦截: 现价触及涨停拒买 / 触及跌停拒卖
+
+    - 基准价 = trade_date 之前最近一根日线收盘; 取不到时不拦截 (无法判定,
+      宁可放行也不误伤), 板块口径与回测一致 (主板10%/创业科创20%/北交所30%,
+      ETF 仍 10%)。
+    - 差值 > PRICE_TOL (半分钱) 必须放行, 只拦真正触板的价。
+    - 本函数即 issue #17 第二段的盘口钩子: 封单/五档等可成交性判定后续在
+      此扩展, 不引入新依赖/新表。
+    返回拦截原因字符串, 可成交返回 None。
+    """
+    try:
+        if not price or float(price) <= 0:
+            return None
+        prev = _prev_closes(conn, [code], trade_date).get(code)
+        if not prev or prev <= 0:
+            return None
+        pct = price_limits.price_limit_pct(
+            code, trade_date, _is_st_code(code, trade_date))
+        up, down = price_limits.limit_prices(prev, pct)
+        if side == "buy" and price_limits.at_price(price, up):
+            return f"涨停拦截 ({code} 现价 {price:.2f} 达涨停价 {up:.2f}, 拒绝买入)"
+        if side == "sell" and price_limits.at_price(price, down):
+            return f"跌停拦截 ({code} 现价 {price:.2f} 达跌停价 {down:.2f}, 拒绝卖出)"
+    except Exception:
+        return None      # 拦截判定自身异常不阻断正常交易
+    return None
+
+
 def _buy(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
          ts: str | None = None) -> float | None:
     """按 100 股整手下单; 含费超现金时逐手递减, 返回实际成交价"""
+    note = _limit_block_reason(conn, code, ref_price, "buy", (ts or _now())[:10])
+    if note:
+        _PRICE_STATE.note = note
+        return None
     qty = int(qty // LOT) * LOT
     cash = float(conn.execute(
         "SELECT cash FROM paper_account WHERE id=?", (aid,)).fetchone()[0])
@@ -496,6 +559,10 @@ def _buy(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
 def _sell(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
           ts: str | None = None) -> float | None:
     """卖出不超过持仓数量; 非清仓时按 100 股整手, 返回实际成交价"""
+    note = _limit_block_reason(conn, code, ref_price, "sell", (ts or _now())[:10])
+    if note:
+        _PRICE_STATE.note = note
+        return None
     pos = conn.execute(
         "SELECT qty,cost,last_dir FROM paper_position WHERE account_id=? AND code=?",
         (aid, code)).fetchone()
@@ -785,7 +852,9 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
 def _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, reason) -> None:
     """把策略产出的 SignalEvent (buys/sells/sell_reasons) 映射到平台既有撮合函数。
     与回测引擎口径一致: sells 整仓清出, buys 等权建仓到 weight_fraction。
-    策略只出信号; 成本/碎单/涨跌停/低买高卖全由 _buy/_sell/_rebalance_to_target 把关。"""
+    策略只出信号; 成本/碎单/低买高卖全由 _buy/_sell/_rebalance_to_target 把关。
+    涨跌停价格拦截已实现于 _buy/_sell 入口 (_limit_block_reason, 现价触板即拒);
+    封单/五档等盘口级可成交性拦截待盘口数据接入后在该函数扩展 (issue #17 第二段)。"""
     if sig is None:
         return
     p = acc["params"] or {}
