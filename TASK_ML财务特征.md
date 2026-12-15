@@ -53,14 +53,22 @@ GitHub issue #16《[执行] 涨停事件研究补 fundamental 数据需求》：
 |---|---|---|
 | 1 | requirements_for 含 fundamental 且无数据源字样 | ✅ TestStrategyRequirement 3 项 |
 | 2 | ensure_for_strategy 缺失触发 / 有则缓存 | ✅ TestEnsureForStrategy 2 项 |
-| 3 | 报告期覆盖扩宽 + 新增字段非空率 | 容器回填后统计（见 issue 回报） |
-| 4 | build 冒烟 PIT 抽样核对 | ✅ TestBuildPitMerge 2 项（单测）；容器抽样（见回报） |
-| 5 | 单因子 IC 存档 JSON | 容器跑 feat()（见回报） |
+| 3 | 报告期覆盖扩宽 + 新增字段非空率 | ✅ 2026-12-15 批回填：2 期/10452 行 → 57 期(2012Q3~2026Q3)/24.2 万行/5238 只，0 失败；非空率 ocf_to_revenue 95.5% / ebt 95.6% / fin_exp 93.1% / debt ~93%（明细字段待个股回填完成） |
+| 4 | build 冒烟 PIT 抽样核对 | 单测 ✅；容器 v6 数据集抽样 97.3% 精确匹配（mismatch 均为读库时点与明细回填并发写 ann_date 的时点差，非前视）→ **待明细回填完成后重新 build + 复核** |
+| 5 | 单因子 IC 存档 JSON | 待明细回填完成（明细字段 IC 需数据） |
 | 6 | 全链路无策略层指定数据源 | ✅ note 无源字样；build 只读生产库表，不涉源名 |
 
-测试：tests/test_ml_fundamental.py 14 项（2026-12-14 全过）；全量回归见交付说明。
+测试：tests/test_ml_fundamental.py 14 项（2026-12-14 全过）；全量 584 项 OK（2026-12-15）。
 
 ## 交付
 
-- commit：待填（提交后回写）
-- 部署：deploy_update.py 增量；NAS 回填/建集/IC 筛查在容器后台执行
+- commit：`4fbe295`（主改动）+ `6673efe`（明细回填 unpack 崩溃修正），均已推送 GitHub
+- 部署：deploy_update.py 增量（db/data_store/data_manager/config/build），容器 healthy
+- NAS 执行记录：
+  - 季度批回填 2012Q3~2026Q3：57 期完成，0 失败，约 25 分钟
+  - 存量 4 期（容器重建时 worker 先写、被断点跳过）已 refresh=True 补刷新
+  - build v6 冒烟：7.03M 行 × 87 列，2006-01-16~2026-11-27，479s；季度批字段非空率 ~77.8%（2006~2012 无财报属预期）
+  - 个股明细回填：进行中（~5238 只 × 2 请求，约 15h，断点续跑），完成后再 build+PIT+IC
+- 临时脚本（NAS /app/data/zt_research/_fund_*.py、_probe.py、_pit_check.py；本地 %TEMP% 同名）待收尾清理
+
+
