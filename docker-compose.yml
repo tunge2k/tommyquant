@@ -47,6 +47,8 @@ services:
       - FUNDAMENTAL_WEEKDAY=4          # 每周几刷新财务(4=周五)
       # ---- 同花顺金融数据 API (值取宿主 .env, 未配置时为空) ----
       - THS_API_KEY=${THS_API_KEY:-}
+      # ---- Tushare pro 财务明细回填 (值取宿主 .env, 未配置时走 akshare 兜底) ----
+      - TUSHARE_TOKEN=${TUSHARE_TOKEN:-}
       # ---- zzshare 交易日历兜底 (值取宿主 .env, 未配置时跳过) ----
       - ZZSHARE_TOKEN=${ZZSHARE_TOKEN:-}
       # ---- TickPlus 按日全市场日线快补 (值取宿主 .env, 未配置时跳过) ----

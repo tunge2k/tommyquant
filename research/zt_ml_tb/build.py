@@ -286,6 +286,11 @@ def _load_fundamentals():
     finally:
         fconn.close()
     t = t.dropna(subset=["symbol"]).drop_duplicates(["symbol", "report_date"])
+    # 同一 (symbol, ann_date) 可能有多期 (如年报更正公告与新一期财报同日公告):
+    # _ffill_spread 按该键合并, 重复键谁赢取决于行序 (rowid) → 不确定。
+    # 固定取 report_date 最新一期, 保证平局语义确定且可复核。
+    t = t.sort_values(["symbol", "ann_date", "report_date"]).drop_duplicates(
+        ["symbol", "ann_date"], keep="last")
     for col in _FUND_COLS[3:]:
         t[col] = pd.to_numeric(t[col], errors="coerce")
     t["fun_fcff_rev"] = (t["fcff"] / t["revenue"].replace(0, np.nan) * 100).astype("float32")

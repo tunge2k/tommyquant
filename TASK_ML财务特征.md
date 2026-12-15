@@ -14,6 +14,15 @@ GitHub issue #16《[执行] 涨停事件研究补 fundamental 数据需求》：
 - 季度批接口（每期 4 次请求）：`stock_yjbb_em`（业绩主表）、`stock_zcfz_em`（资产负债率/资产-总资产/公告日期）、`stock_lrb_em`（营业利润/利润总额/财务费用/公告日期）、`stock_xjll_em`（经营性现金流净额/公告日期）。
 - 批量资产负债表/现金流量表**没有**流动资产合计/流动负债合计/购建固定资产列 → 流动比率/速动比率/FCFF/ROIC 只能走个股维度全量报表接口：`stock_balance_sheet_by_report_em`（TOTAL_CURRENT_ASSETS/TOTAL_CURRENT_LIAB/INVENTORY/TOTAL_ASSETS/NOTICE_DATE，一次调用返回该股全部报告期）、`stock_cash_flow_sheet_by_report_em`（NETCASH_OPERATE/CONSTRUCT_LONG_ASSET）。
 
+### 换源决策（2026-12-15，用户确认「换 Tushare 源」）
+
+- akshare 个股明细接口 3 只/分钟（每股分页多次请求 + 限频），ETA 约 29h，不可接受。
+- Tushare `fina_indicator` 按个股 1 次请求返回全部报告期（无分页），实测茅台 100 期全返回；按期全市场版需 2000 积分（当前权限不够），按个股可用。
+- 字段映射：`current_ratio/quick_ratio/roic/fcff/ocf_to_or`（ocf_to_or 为小数比例 ×100）；`ann_date` 直接来自 Tushare；同一 end_date 多版本（更正公告）按 ann_date 取最新。
+- `backfill_fundamental_detail` 重构为双源：Tushare 为主（`_fund_pro()` 取 token），akshare 保留为兜底（全源失败 → RuntimeError）；断点续跑口径不变。
+- 交付：commit `1d4b678`；TUSHARE_TOKEN 经 docker-compose environment 注入容器（`docker-compose.yml` 新增 `TUSHARE_TOKEN=${TUSHARE_TOKEN:-}`，NAS 侧 .env 补 token，`_fund_pro()` 容器内验证 pro_ok=True）。
+- 速率对比：akshare 3 只/分钟（ETA 29h）→ Tushare 约 0.6 只/秒（ETA <1h）。
+
 ## 实现
 
 ### A 策略声明（data_manager.py）
@@ -53,22 +62,22 @@ GitHub issue #16《[执行] 涨停事件研究补 fundamental 数据需求》：
 |---|---|---|
 | 1 | requirements_for 含 fundamental 且无数据源字样 | ✅ TestStrategyRequirement 3 项 |
 | 2 | ensure_for_strategy 缺失触发 / 有则缓存 | ✅ TestEnsureForStrategy 2 项 |
-| 3 | 报告期覆盖扩宽 + 新增字段非空率 | ✅ 2026-12-15 批回填：2 期/10452 行 → 57 期(2012Q3~2026Q3)/24.2 万行/5238 只，0 失败；非空率 ocf_to_revenue 95.5% / ebt 95.6% / fin_exp 93.1% / debt ~93%（明细字段待个股回填完成） |
-| 4 | build 冒烟 PIT 抽样核对 | 单测 ✅；容器 v6 数据集抽样 97.3% 精确匹配（mismatch 均为读库时点与明细回填并发写 ann_date 的时点差，非前视）→ **待明细回填完成后重新 build + 复核** |
-| 5 | 单因子 IC 存档 JSON | 待明细回填完成（明细字段 IC 需数据） |
-| 6 | 全链路无策略层指定数据源 | ✅ note 无源字样；build 只读生产库表，不涉源名 |
+| 3 | 报告期覆盖扩宽 + 新增字段非空率 | ✅ 批回填 57 期(2012Q3~2026Q3)/24.2 万行/5238 只，0 失败；个股明细回填 5152 只全部 Tushare 源（86 只缓存跳过），23.7 万行更新，0 失败，耗时 30 分钟；build v6 非空率：fun_roe 77.8% / current_ratio 75.5% / quick_ratio 74.9% / roic 73.8% / fcff_rev 76.7% / fun_has 100% |
+| 4 | build 冒烟 PIT 抽样核对 | ✅ **PASS**：容器 _pit_check.py v3，8 标的 × T 日抽样 10820 行核对，0 mismatch。中途排掉两类假阳性：①同 ann_date 多期（年报更正与新一期同日）rowid 序不确定 → build.py 平局固定取 report_date 最新（含回归单测）；②核对脚本自身未按 ann_date 排序（sz000927 ST 延期年报案例），已修 |
+| 5 | 单因子 IC 存档 JSON | ✅ fundamental_ic.json（512s，新数据集）：11 个 v6 因子 |IC(ret)| 全部 <0.02（最高 fun_has +0.0116 / fun_ocf_rev +0.0093），无因子达标 issue #6 线（|IC|≥0.02 且十分位单调）→ 维持 v6 不进自动循环，待分析方定夺 |
+| 6 | 全链路无策略层指定数据源 | ✅ note 无源字样；build 只读生产库表，不涉源名；源选择全在 data_manager 内部 |
 
-测试：tests/test_ml_fundamental.py 14 项（2026-12-14 全过）；全量 584 项 OK（2026-12-15）。
+测试：tests/test_ml_fundamental.py 18 项全过（含 ann_date 平局回归测试）；全量见交付记录。
 
 ## 交付
 
-- commit：`4fbe295`（主改动）+ `6673efe`（明细回填 unpack 崩溃修正），均已推送 GitHub
-- 部署：deploy_update.py 增量（db/data_store/data_manager/config/build），容器 healthy
+- commit：`4fbe295`（主改动）+ `6673efe`（明细回填 unpack 修正）+ `1d4b678`（Tushare 换源）+ 平局修复与 docker-compose token 注入（见本次提交），均已推送 GitHub
+- 部署：deploy_update.py 增量（db/data_store/data_manager/config/build/docker-compose.yml），容器 healthy；NAS 侧 .env 补 TUSHARE_TOKEN（compose environment 注入，容器内 `_fund_pro()` pro_ok=True）
 - NAS 执行记录：
   - 季度批回填 2012Q3~2026Q3：57 期完成，0 失败，约 25 分钟
-  - 存量 4 期（容器重建时 worker 先写、被断点跳过）已 refresh=True 补刷新
-  - build v6 冒烟：7.03M 行 × 87 列，2006-01-16~2026-11-27，479s；季度批字段非空率 ~77.8%（2006~2012 无财报属预期）
-  - 个股明细回填：进行中（~5238 只 × 2 请求，约 15h，断点续跑），完成后再 build+PIT+IC
-- 临时脚本（NAS /app/data/zt_research/_fund_*.py、_probe.py、_pit_check.py；本地 %TEMP% 同名）待收尾清理
+  - 个股明细回填：5152 只全 Tushare 源（0 akshare 兜底），23.7 万行，30 分钟完成（akshare 方案 ETA 29h → 1h 内）
+  - build v6 终版：7.03M 行 × 87 列，2006-01-16~2026-11-27，486s
+  - PIT 终核 PASS（0 mismatch）；IC 筛查存档 fundamental_ic.json
+- 临时脚本已清理（NAS zt_research 保留 _pit_check.py 供复核；本地 %TEMP% 同步清空）
 
 

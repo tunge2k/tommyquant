@@ -238,6 +238,35 @@ class TestBuildPitMerge(unittest.TestCase):
         self.assertTrue(pd.isna(df["fun_roe"]).all())
         self.assertTrue((df["fun_has"] == 0.0).all())
 
+    def test_load_fund_tie_break_by_report_date(self):
+        """同 ann_date 多期 (年报更正与新一期同日): 必须取 report_date 最新,
+        不得依赖 rowid 插入序 (容器实测 sz001300 案例的回归测试)"""
+        import sqlite3, tempfile, os
+        from unittest import mock
+        cols = bld._FUND_COLS
+        # 故意让旧 report_date 行插在后面 (rowid 更大), 修复前会错误胜出
+        rows = [
+            ("sh001300", "2026-09-30", "2026-10-29", -3.25, 10.0, 20.0,
+             5.0, 6.0, 55.0, 1.0, 100.0, 3.2, 2.6, 21.0),
+            ("sh001300", "2025-12-31", "2026-10-29", -6.88, 10.0, 20.0,
+             5.0, 6.0, 55.0, 1.0, 100.0, 3.2, 2.6, 21.0),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            dbp = os.path.join(td, "stock.db")
+            conn = sqlite3.connect(dbp)
+            conn.execute(f"CREATE TABLE fundamental ({','.join(cols)})")
+            conn.executemany(
+                f"INSERT INTO fundamental VALUES ({','.join('?' * len(cols))})",
+                rows)
+            conn.commit()
+            conn.close()
+            with mock.patch.dict(os.environ, {"ZT_SYS_DB": dbp}):
+                t = bld._load_fundamentals()
+        got = t[t["symbol"] == "sh001300"]
+        self.assertEqual(len(got), 1, "同 ann_date 应去重为一期")
+        self.assertAlmostEqual(float(got["roe"].iloc[0]), -3.25,
+                               msg="平局取 report_date 最新 (2026Q3)")
+
 
 class TestTushareDetail(unittest.TestCase):
     """主源 Tushare fina_indicator 解析: ×100 口径对齐 / 公告日规范化 / 更正去重"""
