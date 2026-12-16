@@ -40,9 +40,15 @@ commit: 36de56b（GitHub main 已推送，NAS 容器已部署，Dockerfile 增�
   （当前默认 none，不影响生产）。**
 
 ## 验收核对（逐条）
-1. py_compile 全绿；本地全量 **634 OK**（596+38 新增：默认一致性/embargo/目标变体/
-   权重/PIT 不变性/排雷判据+sim 过滤/中性化/DSR-PBO）；容器侧全量 = 待本轮容器
-   测试输出回填。
+1. py_compile 全绿；本地全量 **635 OK**（596+39 新增：默认一致性/embargo/目标变体/
+   权重/PIT 不变性/排雷判据+sim 过滤/中性化/DSR-PBO/v7_dyn 新进程导入）；
+   容器侧全量 **628 项，622 过 / 5 失败均为与 #18 无关的既有环境问题**：
+   - test_probe_tools + test_prod_export×3（4 ERROR）：容器缺 `ptrade_probe.py`、
+     `zt_ml.py` 模块——deploy_update.py FILES 清单从未收录（deploy 缺口，非本次改动）；
+   - test_ml_cost_calib×1（FAIL）：`_real_single_side_cost()` 直接读容器生产库
+     `app_settings` 费率（实测 0.00216），测试断言硬编码默认值 0.001375（仅本地
+     库无费率键时回退默认才成立）——库内容差异，非代码问题。
+   #18 相关测试（39 项）容器内全部通过。
 2. JSON 报告字段：train/holdout/sim/feat 均补 cost_source/路径/样本数/年份范围；
    auto 侧 N_trials 实数化；ml_dsr_pbo.json 含路径/配置数/年份。
 3. 默认一致性：容器内实测 TARGET_MODE=demean、LABEL_WEIGHT=False、EMBARGO=5=WINDOW、
@@ -52,6 +58,13 @@ commit: 36de56b（GitHub main 已推送，NAS 容器已部署，Dockerfile 增�
    （DSR 用 math/statistics，rolling rank 用 numpy sliding_window_view）。
 5. 本三件套即结论文档；各实验项标注「有增量 / 无增量 / 有害 / 待实验」，
    A/B 跑完后在 issue 评论回填实测数值。
+
+## 过程修正（commit 3e46937）
+- config.py 的 FEATURES_V7_EXTRA 原定义在 FEATURES 组合式之后：三元分支惰性求值 +
+  importlib.reload 复用模块命名空间，本地默认进程与单测都不触发 NameError；
+  仅全新进程以 ZT_ML_FEATSET=v7_dyn 启动才炸——NAS 容器首次构建启动时暴露。
+  已把 V7 段移到组合式之前，并新增子进程回归测试（test_v7_dyn_fresh_process_import）
+  防同类顺序错误再漏测。
 
 ## 基建附带变更
 - Dockerfile 增加 `COPY tests ./tests`：容器侧此前没有测试目录，无法做
