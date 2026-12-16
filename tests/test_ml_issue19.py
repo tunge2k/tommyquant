@@ -259,11 +259,10 @@ class TestLabelVariants(unittest.TestCase):
     def test_ret5_net_close(self):
         df = self._df()
         with mock.patch.object(config, "LABEL_VARIANT", "ret5_net_close"), \
-             mock.patch.object(config, "COST", 0.001), \
              mock.patch.object(config, "LABEL_NET_RET", 0.05):
             t, _ = train._make_target(df)
-        # cl_ret - 2*cost >= 0.05: cl_ret=0.051 → 0.049+... 边界
-        expect = (df["cl_ret"] - 0.002 >= 0.05).astype("float64")
+        # issue #19 原文口径: cl_ret >= 0.05（不另减成本）
+        expect = (df["cl_ret"] >= 0.05).astype("float64")
         self.assertTrue((t == expect).all())
 
     def test_ret5_max_real(self):

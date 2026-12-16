@@ -348,7 +348,7 @@ _LABEL_VARIANTS = ("none", "t1_limit_up", "ret5_net_close", "ret5_max_real",
 LABEL_VARIANT = os.environ.get("ZT_ML_LABEL_VARIANT", "none").strip().lower()
 if LABEL_VARIANT not in _LABEL_VARIANTS:
     LABEL_VARIANT = "none"
-# ret5_net_close 的成本后达标线（净收益 = CL/entry-1-2*COST单边, 阈值可 env 覆盖）
+# ret5_net_close 达标线: CL/entry-1 >= LABEL_NET_RET（issue #19 原文口径, 不另减成本）
 LABEL_NET_RET = float(os.environ.get("ZT_ML_LABEL_NET_RET", "0.05"))
 # pos_bucket_rank 的 pos60 分桶数
 LABEL_POS_BUCKETS = int(os.environ.get("ZT_ML_LABEL_POS_BUCKETS", "5"))

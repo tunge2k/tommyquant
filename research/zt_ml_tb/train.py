@@ -36,8 +36,9 @@ MIN_TARGET_ROWS = 200000          # issue #18: 截面目标模式训练集有效
 def _make_variant_target(df, variant):
     """issue #19 阶段三: 标签变体训练目标（只改 target, 不动 sim 口径）。
       t1_limit_up    = T+2（首个可卖日）是否涨停, 二分类 0/1（需数据集 t1_limit_up 列）
-      ret5_net_close = 到期净收益 CL/entry-1-2*COST >= LABEL_NET_RET, 二分类 0/1
-                       （需数据集 cl_ret 列; COST 取 config 生效单边费率）
+      ret5_net_close = 到期涨幅 CL/entry-1 >= LABEL_NET_RET, 二分类 0/1
+                       （需数据集 cl_ret 列; issue #19 原文口径不另减成本,
+                       COST 敏感性交给 LABEL_NET_RET 阈值调）
       ret5_max_real  = ver=4 新口径 max_ret（T+2~T+W+1 最高价, 已剔买入日冲高, 连续）
       pos_bucket_rank= T 日 pos60 分位桶（LABEL_POS_BUCKETS 桶）内 label_ret
                        rank(pct)-0.5; 桶内样本 < 10 → NaN（训练侧剔除）
@@ -54,7 +55,7 @@ def _make_variant_target(df, variant):
             raise RuntimeError(
                 "LABEL_VARIANT=ret5_net_close 需要数据集含 cl_ret 列 "
                 "(重建: ZT_ML_LABEL_VARIANT=ret5_net_close)")
-        t = ((df["cl_ret"].astype("float64") - 2 * config.COST)
+        t = (df["cl_ret"].astype("float64")
              >= config.LABEL_NET_RET).astype("float64")
     elif variant == "ret5_max_real":
         t = df["max_ret"].astype("float64")
