@@ -531,5 +531,49 @@ class TestSimFinRiskReport(unittest.TestCase):
         self.assertIn("note", out["fin_risk"])
 
 
+class TestTargetValidRowsGuard(unittest.TestCase):
+    """回归: industry_rank 在行业覆盖不足的年份(训练集目标大面积 NaN)会
+    以 LightGBM 空数据崩溃——train() 年度循环须先跳过该年度。"""
+
+    def test_year_skipped_when_target_rows_insufficient(self):
+        import io
+        import json as _json
+        import tempfile
+        from contextlib import redirect_stdout
+        from research.zt_ml_tb import config as cfg
+        from research.zt_ml_tb import train as train_mod
+        from research.zt_ml_tb.config import FEATURES
+        rows = []
+        for i in range(6000):                        # te 年度样本充足
+            rows.append(dict(date="2014-01-02", symbol=f"0{i:06d}", year=2014,
+                             label_ret=0.01, fun_industry="银行",
+                             **{f: 0.1 for f in FEATURES}))
+        for i in range(6000):                        # tr: 行业缺失 → 目标 NaN
+            rows.append(dict(date="2013-01-02", symbol=f"1{i:06d}", year=2013,
+                             label_ret=0.01, fun_industry=None,
+                             target=float("nan"),
+                             **{f: 0.1 for f in FEATURES}))
+        tmp = tempfile.mkdtemp()
+        pq = os.path.join(tmp, "tiny.parquet")
+        pd.DataFrame(rows).to_parquet(pq)
+        buf = io.StringIO()
+        with mock.patch.object(train_mod.config, "TARGET_MODE", "industry_rank"), \
+             mock.patch.object(train_mod, "DATA_PARQ", pq), \
+             mock.patch.object(train_mod, "MIN_TEST_ROWS", 0), \
+             mock.patch.object(train_mod, "MIN_TRAIN_ROWS", 0), \
+             mock.patch.object(train_mod, "_lgb_train_valid",
+                              side_effect=AssertionError("不应训练")), \
+             mock.patch.object(train_mod, "_event_study", return_value=[]), \
+             mock.patch.object(train_mod, "_wf_test_years",
+                              return_value=([2014], {})), \
+             mock.patch.object(train_mod, "_status"), \
+             redirect_stdout(buf):
+            try:
+                train_mod.train()          # 小数据下其余守卫也会跳过年度
+            except ValueError:
+                pass                      # oos_parts 为空的 concat 副作用
+        self.assertIn("截面目标有效行不足", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

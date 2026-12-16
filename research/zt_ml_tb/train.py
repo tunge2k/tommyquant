@@ -27,6 +27,11 @@ FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",
               "volume_ratio", "turn_ratio", "pos120", "pos60",
               "first_surge", "amount_ratio5"]
 
+# walk-forward 年度段样本门槛（模块级常量便于测试注入; 值与改前一致）
+MIN_TEST_ROWS = 5000
+MIN_TRAIN_ROWS = 200000
+MIN_TARGET_ROWS = 200000          # issue #18: 截面目标模式训练集有效行门槛
+
 
 def _make_target(df):
     """issue #18 3.1: 训练目标变体（只改训练 target; label_ret/ret_tb/exit_price
@@ -325,8 +330,15 @@ def train():
         cutoff, gap = _train_cutoff(dates, ty)
         tr = df[df["date"] <= cutoff]
         te = df[df["year"] == ty]
-        if len(te) < 5000 or len(tr) < 200000:
+        if len(te) < MIN_TEST_ROWS or len(tr) < MIN_TRAIN_ROWS:
             print(f"{ty}: 样本不足 (train {len(tr)}, test {len(te)}), 跳过", flush=True)
+            continue
+        # issue #18 3.1: 截面目标模式(cs_rank/cs_sign/industry_rank)在行业覆盖
+        # 不足的年份训练集目标大面积 NaN（industry 数据 2014 年起才密集）——
+        # 有效行不足则跳过该年度, 避免 LightGBM 空数据崩溃; 其余年度正常训练。
+        if config.TARGET_MODE != "demean" and int(tr["target"].notna().sum()) < MIN_TARGET_ROWS:
+            print(f"{ty}: 截面目标有效行不足 "
+                  f"({int(tr['target'].notna().sum())}), 跳过", flush=True)
             continue
         # issue #18 3.2: embargo 隔离带报告 —— 排除日期 = (cutoff, 年度 OOS 段开始)
         prior = dates[dates < f"{ty}-01-01"]
