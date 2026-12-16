@@ -92,11 +92,12 @@ class TestTrainCutoffEmbargo(unittest.TestCase):
         with mock.patch.object(config, "WINDOW", 5), \
              mock.patch.object(config, "EMBARGO_DAYS", 5):
             cutoff, gap = build._train_cutoff(dates, 2014)
-        # 排除日期数 = WINDOW+EMBARGO-1（cutoff 行自身不排除, 其标签止于段前）
-        self.assertEqual(gap, 5 + 5 - 1)
+        # issue #19: horizon 扩到 WINDOW+1 → 排除日期数 = WINDOW+1+EMBARGO-1
+        # （cutoff 行自身不排除, 其标签止于段前）
+        self.assertEqual(gap, 5 + 1 + 5 - 1)
         idx = int(np.searchsorted(dates, cutoff))
-        # cutoff 行的标签覆盖其后 WINDOW 个交易日, 距年度 OOS 段开始留 EMBARGO 天
-        self.assertEqual(dates[idx + 5], dates[-5])
+        # cutoff 行的标签覆盖其后 WINDOW+1 个交易日, 距年度 OOS 段开始留 EMBARGO 天
+        self.assertEqual(dates[idx + 6], dates[-5])
 
     def test_embargo_zero_recovers_old_behavior(self):
         dates = self._dates()

@@ -33,6 +33,46 @@ MIN_TRAIN_ROWS = 200000
 MIN_TARGET_ROWS = 200000          # issue #18: 截面目标模式训练集有效行门槛
 
 
+def _make_variant_target(df, variant):
+    """issue #19 阶段三: 标签变体训练目标（只改 target, 不动 sim 口径）。
+      t1_limit_up    = T+2（首个可卖日）是否涨停, 二分类 0/1（需数据集 t1_limit_up 列）
+      ret5_net_close = 到期净收益 CL/entry-1-2*COST >= LABEL_NET_RET, 二分类 0/1
+                       （需数据集 cl_ret 列; COST 取 config 生效单边费率）
+      ret5_max_real  = ver=4 新口径 max_ret（T+2~T+W+1 最高价, 已剔买入日冲高, 连续）
+      pos_bucket_rank= T 日 pos60 分位桶（LABEL_POS_BUCKETS 桶）内 label_ret
+                       rank(pct)-0.5; 桶内样本 < 10 → NaN（训练侧剔除）
+    缺列 = 数据集未按对应变体构建 → RuntimeError, 不猜值。
+    """
+    if variant == "t1_limit_up":
+        if "t1_limit_up" not in df.columns:
+            raise RuntimeError(
+                "LABEL_VARIANT=t1_limit_up 需要数据集含 t1_limit_up 列 "
+                "(重建: ZT_ML_LABEL_VARIANT=t1_limit_up)")
+        t = df["t1_limit_up"].astype("float64")
+    elif variant == "ret5_net_close":
+        if "cl_ret" not in df.columns:
+            raise RuntimeError(
+                "LABEL_VARIANT=ret5_net_close 需要数据集含 cl_ret 列 "
+                "(重建: ZT_ML_LABEL_VARIANT=ret5_net_close)")
+        t = ((df["cl_ret"].astype("float64") - 2 * config.COST)
+             >= config.LABEL_NET_RET).astype("float64")
+    elif variant == "ret5_max_real":
+        t = df["max_ret"].astype("float64")
+    elif variant == "pos_bucket_rank":
+        nb = max(2, int(config.LABEL_POS_BUCKETS))
+        bucket = df.groupby("date")["pos60"].transform(
+            lambda s: pd.qcut(s, nb, labels=False, duplicates="drop"))
+        grp = df.assign(_bkt=bucket).groupby(["date", "_bkt"], dropna=True)["label_ret"]
+        n_b = grp.transform("size")
+        t = (grp.rank(pct=True) - 0.5).where(n_b >= 10)
+    else:                              # 非法值已在 config 校验兜底, 理论不可达
+        raise ValueError(f"未知 LABEL_VARIANT: {variant}")
+    n_nan = int(t.isna().sum())
+    print(f"label_variant={variant}: 目标 NaN {n_nan} 行 "
+          f"({n_nan / max(len(df), 1):.2%})", flush=True)
+    return t, {"label_variant": variant, "rows_nan_target": n_nan}
+
+
 def _make_target(df):
     """issue #18 3.1: 训练目标变体（只改训练 target; label_ret/ret_tb/exit_price
     与 sim 口径一律不动）。默认 demean 与改前逐字段一致。
@@ -42,8 +82,12 @@ def _make_target(df):
       industry_rank = fun_industry 组内 rank(pct) − 0.5; 组内样本 < 30 回退当日
                       cs_rank; 行业字段缺失不猜值 → NaN（走数据需求）
     返回 (target Series, 说明 dict)。
+    issue #19 阶段三: LABEL_VARIANT != none 时优先走标签变体目标（并列于
+    #18 截面目标, 见 _make_variant_target）。
     """
     mode = config.TARGET_MODE
+    if config.LABEL_VARIANT != "none":
+        return _make_variant_target(df, config.LABEL_VARIANT)
     if mode == "demean":
         t = df["label_ret"] - df.groupby("date")["label_ret"].transform("mean")
         return t, {"target_mode": mode, "rows_nan_target": 0}
@@ -337,14 +381,15 @@ def train():
         # issue #18 3.1: 截面目标模式(cs_rank/cs_sign/industry_rank)在行业覆盖
         # 不足的年份训练集目标大面积 NaN（industry 数据 2014 年起才密集）——
         # 有效行不足则跳过该年度, 避免 LightGBM 空数据崩溃; 其余年度正常训练。
-        if config.TARGET_MODE != "demean" and int(tr["target"].notna().sum()) < MIN_TARGET_ROWS:
+        if (config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none") \
+                and int(tr["target"].notna().sum()) < MIN_TARGET_ROWS:
             print(f"{ty}: 截面目标有效行不足 "
                   f"({int(tr['target'].notna().sum())}), 跳过", flush=True)
             continue
         # issue #18 3.2: embargo 隔离带报告 —— 排除日期 = (cutoff, 年度 OOS 段开始)
         prior = dates[dates < f"{ty}-01-01"]
         band = prior[prior > cutoff]
-        m_embargo = dict(purge_days=int(config.WINDOW),
+        m_embargo = dict(purge_days=int(config.WINDOW) + 1,
                          embargo_days=int(config.EMBARGO_DAYS),
                          gap_days=int(gap), cutoff=str(cutoff),
                          band_first=str(band[0]) if len(band) else None,
@@ -392,8 +437,9 @@ def train():
                first_test_year=FIRST_TEST_YEAR,
                featset=config.FEATSET,
                target_mode=config.TARGET_MODE, label_weight=bool(config.LABEL_WEIGHT),
+               label_variant=config.LABEL_VARIANT,
                neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
-               embargo=dict(purge_days=int(config.WINDOW),
+               embargo=dict(purge_days=int(config.WINDOW) + 1,
                             embargo_days=int(config.EMBARGO_DAYS)),
                target_info=target_info, neutral_ic=neutral_ic,
                data_path=DATA_PARQ, oos_path=OOS_PARQ,
@@ -464,7 +510,7 @@ def holdout():
     vcut = vd[int(len(vd) * 0.92)]
     fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
     # 目标变体在样本不足日产生 NaN 目标 → 训练侧剔除（回测评估不受影响）
-    if config.TARGET_MODE != "demean":
+    if config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none":
         fit = fit[fit["target"].notna()]
         val = val[val["target"].notna()]
     params = _lgb_params()
@@ -503,6 +549,7 @@ def holdout():
                        tag=TAG, window=WINDOW, label=LABEL_MODE,
                        up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS,
                        purge=purge_n, target_mode=config.TARGET_MODE,
+                       label_variant=config.LABEL_VARIANT,
                        neutral=config.NEUTRAL, data_path=DATA_PARQ), f,
                   ensure_ascii=False, indent=1)
 
@@ -513,6 +560,7 @@ def holdout():
                target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,
                featset=config.FEATSET,
                target_mode=config.TARGET_MODE, label_weight=bool(config.LABEL_WEIGHT),
+               label_variant=config.LABEL_VARIANT,
                neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
                target_info=target_info, neutral_ic=neutral_ic,
                data_path=DATA_PARQ, oos_path=OOS_PARQ,

@@ -91,7 +91,7 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=3,
+                json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=4,
                                label="triple", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb["featset"] = "v1"
@@ -102,7 +102,8 @@ class TestHelpers(unittest.TestCase):
                                label="triple", featset="v1"), f)
             self.assertFalse(auto._meta_ok(meta, lb))
             lb["featset"] = "v2"
-            # 首触修复前(logic_ver 缺失或 <2) / 止盈跳空修正前(<3) → 一律重建
+            # 首触修复前(logic_ver 缺失或 <2) / 止盈跳空修正前(<3) /
+            # T+1 口径修复前(<4, issue #19) → 一律重建
             with open(meta, "w", encoding="utf-8") as f:
                 json.dump(dict(window=10, up=0.08, dn=0.05, purge=12,
                                label="triple", featset="v2"), f)
@@ -110,7 +111,7 @@ class TestHelpers(unittest.TestCase):
             with open(meta, "w", encoding="utf-8") as f:
                 json.dump(dict(window=10, up=0.08, dn=0.05, purge=12, logic_ver=3,
                                label="triple", featset="v2"), f)
-            self.assertTrue(auto._meta_ok(meta, lb))
+            self.assertFalse(auto._meta_ok(meta, lb))
 
     def test_meta_ok_cont_ignores_updn(self):
         """cont 模式下 up/dn 不影响数据集内容, 6 组共用同一份"""
@@ -118,7 +119,8 @@ class TestHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta = os.path.join(d, "x.meta.json")
             with open(meta, "w", encoding="utf-8") as f:
-                json.dump(dict(window=20, up=0.10, dn=0.06, purge=20, logic_ver=3,
+                # issue #19: purge 口径 = max(12, window+1) = 21
+                json.dump(dict(window=20, up=0.10, dn=0.06, purge=21, logic_ver=4,
                                label="cont", featset="v2"), f)
             self.assertTrue(auto._meta_ok(meta, lb))
             lb2 = dict(lb, up=0.15, dn=0.08)
@@ -349,8 +351,11 @@ class TestSimExecSwitches(unittest.TestCase):
              "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11",
              "2024-01-12"]
 
-    def _mk(self, exit_idx, exit_price, px, with_rival=True, rival_score=0.9):
-        """主标的 day0 高分进场; with_rival 时 day1+ 有备选股排名压过主标的"""
+    def _mk(self, exit_idx, exit_price, px, with_rival=True, rival_score=0.9,
+            rival_entry=2):
+        """主标的 day0 高分进场; with_rival 时 day1+ 有备选股排名压过主标的。
+        issue #19: 离场日必须晚于进场日（T+1 可卖日语义, ver=4 数据集保证）,
+        备选股进场日默认 day2, 需要晚于主标的离场日时传 rival_entry。"""
         pd = self.pd
         dates = self.DATES
         rows, oos = [], []
@@ -367,7 +372,7 @@ class TestSimExecSwitches(unittest.TestCase):
             if with_rival and i >= 1:   # 备选股: 排名压过主标的, 但槽位被占不进场
                 rows.append(dict(date=d, symbol="sz000002",
                                  close=20.0, high=20.1, low=19.9, open=20.0,
-                                 entry_open=20.0, entry_date=dates[2],
+                                 entry_open=20.0, entry_date=dates[rival_entry],
                                  exit_date=dates[8], exit_price=20.0,
                                  ret_tb=0.0, max_ret=0.0, env_up_ratio=1.0))
                 oos.append(dict(date=d, symbol="sz000002", score=rival_score))
@@ -435,10 +440,10 @@ class TestSimExecSwitches(unittest.TestCase):
         self.assertLess(out[0]["total_return"], 0.1)
 
     def test_cooldown_blocks_reentry(self):
-        """COOLDOWN=1: 主标的 day1 止盈离场后, 备选股 day2 进场信号被冷静期丢弃;
-        COOLDOWN=0 时正常补位"""
+        """COOLDOWN=1: 主标的 day2 止盈离场(T+1 口径下首个可卖日)后,
+        备选股 day3 进场信号被冷静期丢弃; COOLDOWN=0 时正常补位"""
         px = [10.0, 11.0, 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7]
-        df, oos = self._mk(1, 11.0, px)
+        df, oos = self._mk(2, 11.0, px, rival_entry=3)
         on = self._run(df, oos, rotate=False, tp_pct=0.0, cooldown=0)
         cd = self._run(df, oos, rotate=False, tp_pct=0.0, cooldown=1)
         self.assertEqual(len(on[3]), 2)          # 主标的 + 补位的备选股
@@ -449,8 +454,9 @@ class TestSimExecSwitches(unittest.TestCase):
     def test_entry_rank_gate(self):
         """ENTRY_RANK 门槛: 信号日排名超限的候选不进场; 0=等于 TOP_N"""
         px = [10.0, 11.0, 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7]
-        # 备选股 score 低于主标的 → 信号日(day1)排名 2, 超过 TOP_N=1
-        df, oos = self._mk(1, 11.0, px, rival_score=0.05)
+        # 备选股 score 低于主标的 → 信号日排名 2, 超过 TOP_N=1
+        # (issue #19: 主标的 day2 离场, 备选股 day3 才有空槽进场)
+        df, oos = self._mk(2, 11.0, px, rival_score=0.05, rival_entry=3)
         strict = self._run(df, oos, rotate=False, tp_pct=0.0, entry_rank=0)
         loose = self._run(df, oos, rotate=False, tp_pct=0.0, entry_rank=2)
         self.assertEqual(len(strict[3]), 1)      # rank 2 被拦

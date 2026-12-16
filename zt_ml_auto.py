@@ -170,13 +170,15 @@ def _meta_ok(meta: str, lb: dict) -> bool:
                        up=float(m.get("up", -1)), dn=float(m.get("dn", -1)))
         if _data_tag(meta_lb) != _data_tag(lb):
             return False
-        if m.get("purge") is None or int(m["purge"]) != max(12, lb["window"]):
+        if m.get("purge") is None or int(m["purge"]) != max(12, lb["window"] + 1):
             return False
         # 2026-12-09 首触修复: UP/DN/OP 旧版按窗口内最后触碰记录, triple 的
         # ret_tb/exit_price 系统性乐观(实测每笔 +3.1pp)。logic_ver<2 的数据集一律重建。
         # 2026-12-12 止盈跳空高开修正: 旧版一律记障碍价, 跳空高开日成交价会低于当日
         # 最低价, 违反「成交价∈[最低价,最高价]」约束。logic_ver<3 的数据集一律重建。
-        if int(m.get("logic_ver", 1)) < 3:
+        # 2026-12-16 issue #19 T+1 可实现口径: 旧版买入日(T+1)参与障碍触碰/到期结算,
+        # 当日触发当日卖, 高估可实现收益。logic_ver<4 的数据集一律重建。
+        if int(m.get("logic_ver", 1)) < 4:
             return False
         return True
     except Exception:

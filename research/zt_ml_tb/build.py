@@ -21,29 +21,30 @@ from . import config
 from .config import (CV_PURGE, FEATSET, LABEL_LOGIC_VER, TARGET_POS,
                      VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5,
                      FEATURES_V6_EXTRA, FEATURES_V7_EXTRA, FIN_RISK,
-                     TARGET_MODE, NEUTRAL)
+                     TARGET_MODE, NEUTRAL, LABEL_VARIANT)
 from .features import (_add_v2_features, _add_v3_features,
                         _add_v4_features, _add_v5_features, _add_v7_features,
                         _board_limit, _is_main)
 
 def _purge_days() -> int:
-    """purge 交易日数：必须 >= 标签 horizon (config.WINDOW)，否则训练集末尾标签会伸进测试段"""
-    return max(CV_PURGE, config.WINDOW)
+    """purge 交易日数：必须 >= 标签 horizon（issue #19: ver=4 起为 config.WINDOW+1,
+    标签窗口 T 行伸到 T+W+1），否则训练集末尾标签会伸进测试段"""
+    return max(CV_PURGE, config.WINDOW + 1)
 
 
 def _train_cutoff(dates, ty):
     """逐年 walk-forward 的训练截止日: 取 ty-01-01 之前的交易日, 倒数第
-    config.WINDOW + config.EMBARGO_DAYS 个作为 cutoff —— cutoff 行的标签
-    (覆盖其后 config.WINDOW 个交易日)恰好在 ty 年开始前结束, 且距年度 OOS
-    段开始还留有 config.EMBARGO_DAYS 个交易日的隔离带（issue #18 3.2:
-    原版只有 WINDOW 隔离, 标签结束日可贴着测试段开始; embargo 外扩后,
-    训练标签与年度 OOS 段之间保持 embargo 缓冲）。
-    config.WINDOW+EMBARGO 大于可用历史时 max(0,...) 保护(早年样本不足由调用方跳过)。
+    config.WINDOW + 1 + config.EMBARGO_DAYS 个作为 cutoff —— cutoff 行的标签
+    (issue #19: 覆盖其后 config.WINDOW+1 个交易日, T+1~T+W+1)恰好在 ty 年
+    开始前结束, 且距年度 OOS 段开始还留有 config.EMBARGO_DAYS 个交易日的
+    隔离带（issue #18 3.2: 原版只有 WINDOW 隔离, 标签结束日可贴着测试段开始;
+    embargo 外扩后, 训练标签与年度 OOS 段之间保持 embargo 缓冲）。
+    config.WINDOW+1+EMBARGO 大于可用历史时 max(0,...) 保护(早年样本不足由调用方跳过)。
     返回 (cutoff 日期, 隔离交易日数)"""
     prior = dates[dates < f"{ty}-01-01"]
     if not len(prior):
         return None, 0
-    idx = max(0, len(prior) - config.WINDOW - config.EMBARGO_DAYS)
+    idx = max(0, len(prior) - config.WINDOW - 1 - config.EMBARGO_DAYS)
     return prior[idx], len(prior) - idx - 1
 
 
@@ -78,7 +79,7 @@ def _lgb_train_valid(params, tr):
     vcut = tdates[int(len(tdates) * 0.92)]
     fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
     w = _label_weights(tr)          # 与 tr 同长、同索引的权重 Series
-    if config.TARGET_MODE != "demean":
+    if config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none":
         fit = fit[fit["target"].notna()]
         val = val[val["target"].notna()]
     dtr = lgb.Dataset(fit[FEATURES], label=fit["target"],
@@ -138,6 +139,97 @@ def _label_prices(E, UP, DN, UPO, OP, CL, up_pct, dn_pct):
               np.where(dn_mask, -dn_pct, CL / E - 1))
     ret_tb = np.where(dn_mask & ~np.isnan(stop_px), stop_px / E - 1, ret_tb)
     return ret_tb, exit_price
+
+
+def _compute_labels(df):
+    """LABEL_LOGIC_VER=4 标签计算（issue #19 T+1 可实现口径修复）。
+
+    时间轴: T 日特征 / T+1 开盘买入(entry) / 标签窗口 T+1~T+W+1 (HORIZON=W+1) /
+    可卖日 T+2~T+W+1（恰 W 个）/ 到期价 CL = close.shift(-(W+1))。
+    - 买入日(k=1)不可卖: 当日触碰止盈/止损一律不结算, 只记顺延标志并入 k=2
+      首触, 按 T+2 开盘价走 _label_prices 的跳空口径结算（方向不利按开盘成交）。
+    - hi_max(max_ret 连续标签)只累计 k>=2 的最高价, 剔除买入日冲高。
+    - days_held 语义 = 可卖日天数: 触碰序号-1 ∈ [1,W], 到期 = W。
+    - fut_limit/bad_adj 观察窗口同步扩到 k=1..HORIZON。
+    - 阶段三标签变体列（issue #19）: t1_limit_up = T+2 是否涨停;
+      cl_ret = CL/entry-1（到期收盘原始收益, ret5_net_close 变体在 train 侧减成本二值化）。
+    返回 (列 dict, stats dict 含顺延样本数/占比)。
+    """
+    W = config.WINDOW
+    H = W + 1
+    g = df.groupby("symbol", sort=False)
+    entry = g["open"].shift(-1)
+    E = entry.to_numpy(dtype="float64")
+    up_px = entry.to_numpy(dtype="float64") * (1 + UP_PCT)
+    dn_px = entry.to_numpy(dtype="float64") * (1 - DN_PCT)
+    n = len(df)
+    UP = np.full(n, 9, dtype="int8")
+    DN = np.full(n, 9, dtype="int8")
+    OP = np.full(n, np.nan, dtype="float32")
+    UPO = np.full(n, np.nan, dtype="float32")   # 止盈触发日开盘价（跳空高开穿越用）
+    LIMF = np.zeros(n, dtype="int8")
+    BAD = (np.abs(df["pct"].to_numpy(dtype="float64")) > 11.5)
+    hi_max = np.full(n, np.nan, dtype="float64")   # 连续标签: 可卖日窗口内最高价
+    pend_up = np.zeros(n, dtype=bool)
+    pend_dn = np.zeros(n, dtype=bool)
+    defer_n, valid_n = 0, int((~np.isnan(E)).sum())
+    for k in range(1, H + 1):
+        hi = g["high"].shift(-k).to_numpy(dtype="float64")
+        lo = g["low"].shift(-k).to_numpy(dtype="float64")
+        op = g["open"].shift(-k).to_numpy(dtype="float64")
+        up_hit = (hi >= up_px) & ~np.isnan(E)
+        dn_hit = (lo <= dn_px) & ~np.isnan(E)
+        if k == 1:
+            # 买入日不可卖: 只记顺延, 不写 UP/DN/OP/UPO/hi_max
+            pend_up = up_hit
+            pend_dn = dn_hit
+            defer_n = int((up_hit | dn_hit).sum())
+        else:
+            up_hit = up_hit | pend_up
+            dn_hit = dn_hit | pend_dn
+            pend_up = np.zeros(n, dtype=bool)
+            pend_dn = np.zeros(n, dtype=bool)
+            # 首触才写入（LABEL_LOGIC_VER=2 修复）: 旧版按最后触碰记录会使
+            # UP<DN 竞赛与 exit_date 错位, ret_tb 系统性乐观。
+            up_first = up_hit & (UP == 9)
+            dn_first = dn_hit & (DN == 9)
+            UP[up_first] = k
+            DN[dn_first] = k
+            OP[dn_first] = op[dn_first]
+            UPO[up_first] = op[up_first]
+            hi_max = np.where(np.isnan(hi_max), hi, np.maximum(hi_max, hi))
+        LIMF |= g["limit_up"].shift(-k).fillna(0).to_numpy(dtype="int8")
+        # 主板单日涨跌不可能超过 11.5%, 超出即为拆股/复权异常, 丢弃该样本
+        BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
+    CL = g["close"].shift(-H).to_numpy(dtype="float64")   # 到期收盘（T+W+1）
+
+    # 三重障碍结算（止盈跳空高开按开盘价 / 止损跳空低开按开盘价）
+    ret_tb, exit_price = _label_prices(E, UP, DN, UPO, OP, CL, UP_PCT, DN_PCT)
+    max_ret = hi_max / E - 1
+    min_ud = np.minimum(UP, DN)
+    exit_date = g["date"].shift(-H).copy()
+    for k in range(2, H + 1):
+        m = min_ud == k
+        exit_date[m] = g["date"].shift(-k)[m]
+    lab = dict(
+        bad_adj=BAD.astype("int8"),
+        entry_open=E,
+        ret_tb=ret_tb,                # 可交易结果（模拟出场用）
+        max_ret=max_ret,              # 连续标签（训练排序用, ver=4 已剔买入日冲高）
+        label_ret=(max_ret if LABEL_MODE == "cont" else ret_tb),
+        days_held=np.where(min_ud < 9, min_ud - 1, W),   # 可卖日天数
+        fut_limit=LIMF,
+        exit_price=exit_price,
+        entry_date=g["date"].shift(-1),
+        exit_date=exit_date,
+        t1_one_price=g["is_one_price"].shift(-1).fillna(0),
+        t1_gap=entry / df["close"] - 1,   # T+1 开盘相对 T 日收盘涨幅（可执行性过滤）
+        t1_limit_up=g["limit_up"].shift(-2),   # 阶段三变体: T+2（首个可卖日）是否涨停
+        cl_ret=CL / E - 1,                     # 阶段三变体: 到期收盘原始收益
+    )
+    stats = dict(deferred=defer_n,
+                 deferred_ratio=(defer_n / valid_n if valid_n else 0.0))
+    return lab, stats
 
 
 def _norm8(s):
@@ -654,64 +746,12 @@ def build():
         df = _add_v7_features(df)
         g = df.groupby("symbol", sort=False)
 
-    print("计算标签（三重障碍 + 连续 max_ret）...", flush=True)
-    g = df.groupby("symbol", sort=False)
-    W = config.WINDOW
-    entry = g["open"].shift(-1)
-    E = entry.to_numpy(dtype="float64")
-    up = entry * (1 + UP_PCT)
-    dn = entry * (1 - DN_PCT)
-    n = len(df)
-    UP = np.full(n, 9, dtype="int8")
-    DN = np.full(n, 9, dtype="int8")
-    OP = np.full(n, np.nan, dtype="float32")
-    UPO = np.full(n, np.nan, dtype="float32")   # 止盈触发日开盘价（跳空高开穿越用）
-    LIMF = np.zeros(n, dtype="int8")
-    BAD = (np.abs(df["pct"].to_numpy(dtype="float64")) > 11.5)
-    hi_max = np.full(n, np.nan, dtype="float64")   # 连续标签: 窗口内最高价
-    for k in range(1, W + 1):
-        hi = g["high"].shift(-k).to_numpy(dtype="float64")
-        lo = g["low"].shift(-k).to_numpy(dtype="float64")
-        op = g["open"].shift(-k).to_numpy(dtype="float64")
-        up_hit = (hi >= up.to_numpy(dtype="float64")) & ~np.isnan(E)
-        dn_hit = (lo <= dn.to_numpy(dtype="float64")) & ~np.isnan(E)
-        # 首触才写入（LABEL_LOGIC_VER=2 修复）: 旧版 UP[up_hit]=k 会被窗口内
-        # 后续触碰覆盖成「最后触碰日」, 使 UP<DN 竞赛与 exit_date 错位,
-        # triple 标签 ret_tb 系统性乐观（实测每笔 +3.1pp, 胜率 +10pp）。
-        up_first = up_hit & (UP == 9)
-        dn_first = dn_hit & (DN == 9)
-        UP[up_first] = k
-        DN[dn_first] = k
-        OP[dn_first] = op[dn_first]
-        UPO[up_first] = op[up_first]
-        LIMF |= g["limit_up"].shift(-k).fillna(0).to_numpy(dtype="int8")
-        # 主板单日涨跌不可能超过 11.5%, 超出即为拆股/复权异常, 丢弃该样本
-        BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
-        hi_max = np.where(np.isnan(hi_max), hi, np.maximum(hi_max, hi))
-    df["bad_adj"] = BAD.astype("int8")
-    CL = g["close"].shift(-W).to_numpy(dtype="float64")   # 窗口末收盘（到期价）
-
-    # 三重障碍结算（止盈跳空高开按开盘价 / 止损跳空低开按开盘价）
-    ret_tb, exit_price = _label_prices(E, UP, DN, UPO, OP, CL, UP_PCT, DN_PCT)
-    max_ret = hi_max / E - 1
-
-    df["entry_open"] = E
-    df["ret_tb"] = ret_tb            # 可交易结果（模拟出场用）
-    df["max_ret"] = max_ret          # 连续标签（训练排序用）
-    df["label_ret"] = max_ret if LABEL_MODE == "cont" else ret_tb
-    df["days_held"] = np.where(np.minimum(UP, DN) < 9, np.minimum(UP, DN), W)
-    df["fut_limit"] = LIMF
-    df["exit_price"] = exit_price
-    df["entry_date"] = g["date"].shift(-1)
-    df["exit_date"] = g["date"].shift(-W)
-    # 到期/障碍的实际离场日
-    for k in range(1, W + 1):
-        m = (np.minimum(UP, DN) == k)
-        df.loc[m, "exit_date"] = g["date"].shift(-k)[m]
-    df["t1_one_price"] = g["is_one_price"].shift(-1).fillna(0)
-    df["t1_gap"] = entry / df["close"] - 1   # T+1 开盘相对 T 日收盘涨幅（可执行性过滤）
-
-    del g
+    print("计算标签（三重障碍 + 连续 max_ret, ver=4 T+1 口径）...", flush=True)
+    lab, lab_stats = _compute_labels(df)
+    for col, v in lab.items():
+        df[col] = v
+    print(f"  买入日触碰顺延样本 {lab_stats['deferred']} 行 "
+          f"({lab_stats['deferred_ratio']:.2%})", flush=True)
     if FIN_RISK:
         print("计算财务排雷标记（issue #18 改动二, 只标记不删行, 剔除在 sim 侧）...",
               flush=True)
@@ -743,6 +783,12 @@ def build():
         extra_keep.append("fun_industry")
     if FIN_RISK and "fin_risk_flag" in df.columns:
         extra_keep += ["fin_risk_flag", "fin_risk_reason"]
+    # issue #19 阶段三: 标签变体目标列只保留实际用到的, 不撑大数据集
+    # (ret5_max_real 复用 max_ret, pos_bucket_rank 复用特征列 pos60)
+    if LABEL_VARIANT == "t1_limit_up":
+        extra_keep.append("t1_limit_up")
+    elif LABEL_VARIANT == "ret5_net_close":
+        extra_keep.append("cl_ret")
     keep = (["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
              "days_held", "ret_tb", "max_ret", "label_ret", "fut_limit", "close",
              "amount_ma20", "limit_up", "env_up_ma5", "env_up_ratio", "t1_gap"]
@@ -783,6 +829,9 @@ def build():
                        up=UP_PCT, dn=DN_PCT, purge=_purge_days(),
                        embargo=config.EMBARGO_DAYS, target_mode=TARGET_MODE,
                        fin_risk=bool(FIN_RISK), logic_ver=LABEL_LOGIC_VER,
+                       label_variant=LABEL_VARIANT,
+                       label_deferred=lab_stats["deferred"],
+                       label_deferred_ratio=round(lab_stats["deferred_ratio"], 4),
                        rows=int(len(out)),
                        start=str(out["date"].min()), end=str(out["date"].max())),
                   f, ensure_ascii=False, indent=1)

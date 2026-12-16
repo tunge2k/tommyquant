@@ -161,6 +161,27 @@ def _load_ctx(data=None, oos=None, bars=None):
     # max_ret 随候选元组传递（键是打分日, 离场日查 map 会错位一天 → 不用 map）
     cand = {}
     fin_stats = None
+    # issue #19 阶段二: 高位票进场过滤（只剔除买入候选, 不碰训练/打分/离场）。
+    # POS_CAP>0 开启: T 日 ret_20 > POS_CAP_RET20 或 pos60 > POS_CAP_POS60 剔除。
+    pos_cap_stats = None
+    pos_cap_on = (config.POS_CAP > 0
+                  and {"ret_20", "pos60"} <= set(df.columns))
+    if pos_cap_on:
+        pos_cap_stats = dict(ret20=0, pos60=0, total=0,
+                             ret20_th=config.POS_CAP_RET20,
+                             pos60_th=config.POS_CAP_POS60)
+
+        def _cap_filter(g_):
+            hi20 = g_["ret_20"] > config.POS_CAP_RET20
+            hp60 = g_["pos60"] > config.POS_CAP_POS60
+            bad = hi20 | hp60
+            pos_cap_stats["ret20"] += int(hi20.sum())
+            pos_cap_stats["pos60"] += int(hp60.sum())
+            pos_cap_stats["total"] += int(bad.sum())
+            return g_[~bad]
+    else:
+        def _cap_filter(g_):
+            return g_
     # issue #18 改动二: 财务排雷（只作用于买入候选, 不碰训练/标签/OOS 打分）。
     # hard: 命中硬风险的候选直接剔除; soft: 非风险候选优先, 风险候选只作
     # 补位（池内非风险候选不足 pool_n 时才按分数补入）。默认 FIN_RISK=0 不做任何事。
@@ -169,6 +190,7 @@ def _load_ctx(data=None, oos=None, bars=None):
         fin_stats = dict(mode=config.FIN_RISK_MODE,
                          risky_scored_rows=int(risky.sum()))
         for d, g_ in df.groupby("date", sort=False):
+            g_ = _cap_filter(g_)
             safe = g_[g_["fin_risk_flag"] == 0].nlargest(pool_n, "score")
             if config.FIN_RISK_MODE == "soft":
                 short = pool_n - len(safe)
@@ -185,6 +207,7 @@ def _load_ctx(data=None, oos=None, bars=None):
                                safe["exit_price"], safe["rank"], safe["max_ret"]))
     else:
         for d, g_ in df.groupby("date", sort=False):
+            g_ = _cap_filter(g_)
             top = g_.nlargest(pool_n, "score")
             cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
                                top["entry_date"], top["exit_date"], top["exit_price"],
@@ -203,6 +226,7 @@ def _load_ctx(data=None, oos=None, bars=None):
     sym_idx = {s: i for i, s in enumerate(symbols)}
     return dict(df=df, dates=dates, date_idx=date_idx, close_wide=close_wide,
                 env=env, rank_map=rank_map, pending=pending, fin_risk=fin_stats,
+                pos_cap=pos_cap_stats,
                 symbols=symbols, sym_idx=sym_idx, bars=bars,
                 oos_path=oos_path, oos_rows=int(len(oosdf)),
                 oos_dmin=str(dates[0]), oos_dmax=str(dates[-1]))
@@ -260,7 +284,8 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
     pos, cash, trades = {}, 1e6, []
     flows = []               # issue #8: 买卖双向流水（旁路记录, 不参与任何决策）
     fill_stats = dict(close_fill=0, next_open_fill=0, seal_blocked=0,
-                      seal_defer_days=0)   # issue #7 诊断计数
+                      seal_defer_days=0,   # issue #7 诊断计数
+                      t1_same_day_defer=0)  # issue #19: 旧数据集当日离场顺延计数
     equity_dates, equity = [], []
     bought_notional = 0.0
 
@@ -370,6 +395,12 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 cash_out = shares * ep * (1 + cost)   # 实际扣款（唯一权威值）
                 cash -= cash_out
                 bought_notional += shares * ep
+                # issue #19: T+1 口径——ver=4 数据集保证 exit_date > entry_date;
+                # 旧数据集残留 xd<=d（买入日即离场, 当日不可卖）→ 顺延到进场后
+                # 第一个交易日, 离场价沿用预计算值（防御路径, 新数据不会触发）。
+                if xd <= d and d in date_idx and date_idx[d] + 1 < len(dates):
+                    xd = dates[date_idx[d] + 1]
+                    fill_stats["t1_same_day_defer"] += 1
                 hold = (max(1, date_idx[xd] - date_idx[d])
                         if (xd in date_idx and xd > d) else 1)
                 pos[sym] = dict(shares=shares, entry_px=ep, entry_date=d,
@@ -412,9 +443,11 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                     armed = False
                     stop = (p["peak"] * (1 - trail_pct) if p["activated"]
                             else E * (1 - init_stop))
-                hd = di - date_idx[p["entry_date"]]
+                hd = di - date_idx[p["entry_date"]]   # 可卖日计数: 买入日=0
                 low_d, open_d = float(bl[j]), float(bo[j])
-                if np.isfinite(low_d) and low_d <= stop:
+                # issue #19: T+1 不可卖——买入日(hd=0)不平仓, 止损/移动止盈
+                # 顺延到次一交易日; peak 当日收盘照常更新。
+                if hd >= 1 and np.isfinite(low_d) and low_d <= stop:
                     # 跳空低开按开盘价成交(更保守); open 缺失(停牌)则用 stop。
                     # 与 build 的止损口径一致(zt_ml_tb.py 标签段)。
                     fill = min(open_d, stop) if np.isfinite(open_d) else stop
@@ -427,7 +460,9 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 p["peak"] = max(p["peak"], float(bh[j]))
                 if not p["activated"] and p["peak"] >= E * (1 + trail_trig):
                     p["activated"] = True
-                # 4) 到期: held_days >= max_hold → 收盘离场
+                # 4) 到期: 可卖日数 hd >= max_hold → 收盘离场
+                #    (issue #19: max_hold 默认=WINDOW=5, hd=5 即 T+6 收盘,
+                #    与 ver=4 标签到期日 close.shift(-(W+1)) 天然对齐)
                 if hd >= max_hold:
                     cl = float(bc[j])
                     _close(sym, p, d, cl if np.isfinite(cl) else E, hd, "到期")
@@ -482,11 +517,12 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
             row = close_wide.loc[d] if d in close_wide.index else None
             for sym in list(pos):
                 p = pos[sym]
-                hd = max(1, di - date_idx[p["entry_date"]])
+                hd = di - date_idx[p["entry_date"]]   # 可卖日计数: 买入日=0
                 rk = rank_map.get((d, sym))
                 if rk is None:            # 当日无打分（如停牌/涨停被筛掉）→ 不动
                     continue
-                if hd >= min_hold and rk > top_n + rank_buffer:
+                # issue #19: T+1 不可卖——至少持有 1 个可卖日才允许排名换出
+                if hd >= max(1, min_hold) and rk > top_n + rank_buffer:
                     px = row[sym] if (row is not None and sym in row.index) else np.nan
                     if not np.isfinite(px):
                         px = p["entry_px"]
@@ -664,6 +700,9 @@ def sim(gate: bool = True):
     elif config.FIN_RISK:
         out["fin_risk"] = dict(mode=config.FIN_RISK_MODE,
                                note="fin_risk_flag 列缺失, 数据集未按 FIN_RISK=1 构建")
+    # issue #19 阶段二: 高位票过滤剔除计数进报告
+    if ctx.get("pos_cap"):
+        out["pos_cap"] = ctx["pos_cap"]
 
     print("\n=== 组合模拟（Top%d, %s, 窗口%d日, 止盈%.0f%%/止损%.0f%%, 仓位%.0f%%%s）==="
           % (config.TOP_N, LABEL_MODE, config.WINDOW, config.UP_PCT * 100, config.DN_PCT * 100, TARGET_POS * 100,

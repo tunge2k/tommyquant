@@ -82,11 +82,14 @@ COST_DIAG = os.environ.get("ZT_ML_COST_DIAG", "0") == "1"        # 打印实际�
 PHASE = os.environ.get("ZT_ML_PHASE", "holdout")         # holdout=75/25 终判 | val=训练段内验证
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))  # val 段占全样本比例（不碰 25% 留出）
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))  # 达标线: 日均净收益 1%
-# 标签生成逻辑版本: 3 = 止盈跳空高开按开盘价成交（2026-12-12, 旧版一律记障碍价,
+# 标签生成逻辑版本: 4 = T+1 可实现口径修复（issue #19）: 买入日(T+1)不可卖出——
+# 标签窗口 T+1~T+W+1 (HORIZON=WINDOW+1), 可卖日 T+2~T+W+1, 到期价 CL=close.shift(-(W+1));
+# 买入日触碰只记顺延标志、并入 T+2 首触按 T+2 开盘结算; hi_max 只累计 k>=2。
+# 3 = 止盈跳空高开按开盘价成交（2026-12-12, 旧版一律记障碍价,
 # 使跳空高开日的成交价低于当日最低价, 违反「成交价∈[最低价,最高价]」约束）。
 # 2 = UP/DN/OP 首触修复（2026-12-09, 旧版按最后触碰记录, triple 的 ret_tb/exit_price
 # 系统性乐观）。meta 低于此版本的数据集必须重建。
-LABEL_LOGIC_VER = 3
+LABEL_LOGIC_VER = 4
 
 _SFX = f"_{TAG}" if TAG else ""
 DATA_PARQ = (os.environ.get("ZT_ML_DATA")
@@ -325,3 +328,27 @@ FIN_OCF_MIN = 0.0              # ocf_to_revenue 下限(%)
 FIN_FCFF_MIN = -10.0           # fcff/revenue 下限(%)
 FIN_GM_CHG_MAX = 20.0          # |Δgross_margin| 超过该值(pp)标记背离
 FIN_PROFIT_YOY_HIGH = 30.0     # 利润同比高于该值(%)且 OCF 为负 → 背离标记
+
+# =====================================================================
+# issue #19（T+1 可实现口径修复）: 阶段二/三开关, 全部默认关闭/基线, 不改冠军。
+# =====================================================================
+# 阶段二: 高位票买入过滤（只作用于 sim 进场候选, 不碰训练/标签）。
+# POS_CAP>0 开启: T 日 ret_20 > POS_CAP_RET20 或 pos60 > POS_CAP_POS60 的候选剔除。
+POS_CAP = float(os.environ.get("ZT_ML_POS_CAP", "0"))
+POS_CAP_RET20 = float(os.environ.get("ZT_ML_POS_CAP_RET20", "0.40"))
+POS_CAP_POS60 = float(os.environ.get("ZT_ML_POS_CAP_POS60", "0.90"))
+# 阶段三: 标签变体（build 产出对应 target 列, train 的 _make_target 选用;
+# 与 #18 的截面目标并列, 默认 demean 基线不变）
+#   t1_limit_up    = T+2 是否涨停（可卖日首日的涨停延续, 二分类）
+#   ret5_net_close = 到期净收益 CL/entry-1 >= 0.05 二分类
+#   ret5_max_real  = 新口径 max_ret（T+2~T+W+1 最高价, 连续, 即 ver=4 的 max_ret）
+#   pos_bucket_rank= T 日 pos60 分位桶内组内 rank(pct)-0.5
+_LABEL_VARIANTS = ("none", "t1_limit_up", "ret5_net_close", "ret5_max_real",
+                   "pos_bucket_rank")
+LABEL_VARIANT = os.environ.get("ZT_ML_LABEL_VARIANT", "none").strip().lower()
+if LABEL_VARIANT not in _LABEL_VARIANTS:
+    LABEL_VARIANT = "none"
+# ret5_net_close 的成本后达标线（净收益 = CL/entry-1-2*COST单边, 阈值可 env 覆盖）
+LABEL_NET_RET = float(os.environ.get("ZT_ML_LABEL_NET_RET", "0.05"))
+# pos_bucket_rank 的 pos60 分桶数
+LABEL_POS_BUCKETS = int(os.environ.get("ZT_ML_LABEL_POS_BUCKETS", "5"))
