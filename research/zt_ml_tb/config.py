@@ -244,6 +244,28 @@ FEATURES_V6_EXTRA = [
     "fun_has",
 ]
 FEATURES_V6 = FEATURES_V1 + FEATURES_V6_EXTRA
+# ---- 改动一: v7_dyn 静态因子动态化（独立特征集, 默认不进自动循环）----
+# 注意: 必须定义在下方 FEATURES 组合式之前——三元分支虽惰性求值, 但全新进程
+# 以 ZT_ML_FEATSET=v7_dyn 启动时若定义在后会直接 NameError (reload 不触发,
+# 因为模块命名空间已含旧定义; 本地单测因此漏掉, 容器构建启动时才暴露)。
+FEATURES_V7_EXTRA = [
+    # 市值: 250 日滚动分位 / 60 日对数变化
+    "cap_pct250", "cap_chg60",
+    # 换手: 250 日滚动分位 / 60 日 z 分
+    "turn_pct250", "turn_z60",
+    # 成交额(20日均): 250 日滚动分位 / 20 日对数变化
+    "amt_pct250", "amt_chg20",
+    # 估值(zt_daily_basic 日频): 250 日滚动分位
+    "pe_pct250", "pb_pct250",
+    # 波动率(vol20): 250 日滚动分位（相对自身历史, 剥离市场水位）
+    "vol_pct250",
+    # 涨停频率差: 近20日频率 − 近60日频率（加速/减速）
+    "limit_rate20",
+    # 财报变化量（当前报告期 − 上一报告期, 按 ann_date PIT 生效）
+    "fun_roe_chg", "fun_debt_chg", "fun_fcff_rev_chg",
+]
+FEATURES_V7 = FEATURES_V1 + FEATURES_V7_EXTRA
+
 FEATURES = (FEATURES_V1
             + (FEATURES_V2 if FEATSET in _V2_SETS else [])
             + (FEATURES_V3 if FEATSET == "v3" else [])
@@ -303,22 +325,3 @@ FIN_OCF_MIN = 0.0              # ocf_to_revenue 下限(%)
 FIN_FCFF_MIN = -10.0           # fcff/revenue 下限(%)
 FIN_GM_CHG_MAX = 20.0          # |Δgross_margin| 超过该值(pp)标记背离
 FIN_PROFIT_YOY_HIGH = 30.0     # 利润同比高于该值(%)且 OCF 为负 → 背离标记
-
-# ---- 改动一: v7_dyn 静态因子动态化（独立特征集, 默认不进自动循环）----
-FEATURES_V7_EXTRA = [
-    # 市值: 250 日滚动分位 / 60 日对数变化
-    "cap_pct250", "cap_chg60",
-    # 换手: 250 日滚动分位 / 60 日 z 分
-    "turn_pct250", "turn_z60",
-    # 成交额(20日均): 250 日滚动分位 / 20 日对数变化
-    "amt_pct250", "amt_chg20",
-    # 估值(zt_daily_basic 日频): 250 日滚动分位
-    "pe_pct250", "pb_pct250",
-    # 波动率(vol20): 250 日滚动分位（相对自身历史, 剥离市场水位）
-    "vol_pct250",
-    # 涨停频率差: 近20日频率 − 近60日频率（加速/减速）
-    "limit_rate20",
-    # 财报变化量（当前报告期 − 上一报告期, 按 ann_date PIT 生效）
-    "fun_roe_chg", "fun_debt_chg", "fun_fcff_rev_chg",
-]
-FEATURES_V7 = FEATURES_V1 + FEATURES_V7_EXTRA

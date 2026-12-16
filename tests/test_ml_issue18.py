@@ -12,6 +12,7 @@
 - DSR/PBO 报告（N_trials 取实验行实际条数, PBO 不足 20 条 = insufficient_trials）
 """
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -65,6 +66,20 @@ class TestDefaults(unittest.TestCase):
             self.assertNotIn("mvr", cfg.FEATURES)      # 市现率黑名单
         import importlib
         importlib.reload(config)
+
+    def test_v7_dyn_fresh_process_import(self):
+        # 全新进程以 ZT_ML_FEATSET=v7_dyn 启动必须可导入（reload 会复用模块
+        # 命名空间而漏掉定义顺序错误, 容器构建启动时才暴露, 见 issue #18）
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("ZT_ML_")}
+        env["ZT_ML_FEATSET"] = "v7_dyn"
+        r = subprocess.run(
+            [sys.executable, "-c", "import research.zt_ml_tb.config as c; "
+             "print(len(c.FEATURES))"],
+            env=env, capture_output=True, text=True, timeout=120, cwd=ROOT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(int(r.stdout.strip()),
+                         len(config.FEATURES_V1) + len(config.FEATURES_V7_EXTRA))
 
 
 class TestTrainCutoffEmbargo(unittest.TestCase):
