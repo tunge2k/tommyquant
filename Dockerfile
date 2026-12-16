@@ -57,6 +57,8 @@ COPY prod_export.py .
 COPY ml_monitor.py .
 COPY research/zt_ml_tb ./research/zt_ml_tb
 COPY zt_ml_auto.py .
+# issue #18: 测试随镜像进容器, NAS 容器侧验收可直接 unittest discover
+COPY tests ./tests
 # issue #12: 事件补数脚本 (update_worker ann 分支 / 盘后步骤运行时 import)
 COPY zt_backfill.py .
 COPY models ./models
