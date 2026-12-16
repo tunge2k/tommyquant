@@ -107,7 +107,8 @@ def _neutralize_col(df, f):
         if "fun_industry" not in df.columns:
             raise RuntimeError(
                 "NEUTRAL=industry/both 需要数据集含 fun_industry 列（重建数据集）")
-        gm = df.groupby(["date", "fun_industry"], dropna=True)[y.name].transform("mean")
+        # both 路径下 y 已是 size 残差（Series name 可能为 None），直接对 y 分组去均值
+        gm = y.groupby([df["date"], df["fun_industry"]]).transform("mean")
         y = y - gm
     return y
 

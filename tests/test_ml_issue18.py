@@ -422,6 +422,15 @@ class TestNeutralize(unittest.TestCase):
             pd.testing.assert_series_equal(train._neutralize_col(df, "f"), df["f"],
                                            check_names=False)
 
+    def test_both_size_then_industry(self):
+        # 回归: both 路径 y 经 size 残差化后 Series name 会丢（None），
+        # 行业去均值必须直接对 y 分组（曾 KeyError: 'Column not found: None'）
+        df = self._df()
+        with mock.patch.object(config, "NEUTRAL", "both"):
+            resid = train._neutralize_col(df, "f")
+        for (d, ind), g in resid.groupby([df["date"], df["fun_industry"]]):
+            self.assertAlmostEqual(float(g.mean()), 0.0, places=8)
+
 
 class TestDsrPbo(unittest.TestCase):
     def test_dsr_monotonic_in_sr(self):
