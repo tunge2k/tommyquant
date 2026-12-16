@@ -844,7 +844,7 @@ def build():
           f"止损 {float((out['ret_tb'] <= -DN_PCT + 0.001).mean()):.2%}", flush=True)
     print(f"  连续标签 max_ret 均值 {float(out['max_ret'].mean()):+.2%}, "
           f"≥10% 占比 {float((out['max_ret'] >= 0.10).mean()):.2%}", flush=True)
-    print(f"  未来{W}日出现涨停 {float(out['fut_limit'].mean()):.2%}", flush=True)
+    print(f"  未来{config.WINDOW + 1}日出现涨停 {float(out['fut_limit'].mean()):.2%}", flush=True)
     print(f"完成, 用时 {time.time()-t0:.0f}s", flush=True)
     _status(running=False, stage="build_done", progress=100,
             message=f"数据集 {len(out)} 行 / {out['symbol'].nunique()} 标的",
