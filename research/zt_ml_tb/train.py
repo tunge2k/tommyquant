@@ -19,11 +19,114 @@ from .config import (OOS_PARQ, RESULT, ROLL_RESULT, CV_RESULT, EQUITY,
                      COST_SENS, WINDOW, DATA_PARQ, DN_PCT, LABEL_MODE, MIN_AMOUNT,
                      MONO, MONO_DOWN, OUT_DIR, RANK_BUFFER, TARGET_POS, TOP_N, UP_PCT,
                      MIN_HOLD)
-from .build import _status, _lgb_train_valid, _purge_days, _train_cutoff
+from . import config
+from .build import (_status, _lgb_train_valid, _purge_days, _train_cutoff,
+                    _label_weights)
 
 FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",
               "volume_ratio", "turn_ratio", "pos120", "pos60",
               "first_surge", "amount_ratio5"]
+
+
+def _make_target(df):
+    """issue #18 3.1: 训练目标变体（只改训练 target; label_ret/ret_tb/exit_price
+    与 sim 口径一律不动）。默认 demean 与改前逐字段一致。
+      demean        = label_ret − 当日截面均值（原基线, 全部交易日参与）
+      cs_rank       = 当日截面 rank(pct) − 0.5; 当日样本 < TARGET_CS_MIN(30) 不算 → NaN
+      cs_sign       = 当日截面 rank 前 30% → +1 / 后 30% → −1 / 中间 → 0; 样本不足 → NaN
+      industry_rank = fun_industry 组内 rank(pct) − 0.5; 组内样本 < 30 回退当日
+                      cs_rank; 行业字段缺失不猜值 → NaN（走数据需求）
+    返回 (target Series, 说明 dict)。
+    """
+    mode = config.TARGET_MODE
+    if mode == "demean":
+        t = df["label_ret"] - df.groupby("date")["label_ret"].transform("mean")
+        return t, {"target_mode": mode, "rows_nan_target": 0}
+    g = df.groupby("date")["label_ret"]
+    n_day = g.transform("size")
+    day_ok = n_day >= config.TARGET_CS_MIN
+    pct = g.rank(pct=True)
+    cs_rank = pct - 0.5
+    if mode == "cs_rank":
+        t = cs_rank.where(day_ok)
+    elif mode == "cs_sign":
+        t = pd.Series(np.nan, index=df.index, dtype="float64")
+        hi, lo = pct >= 0.7, pct <= 0.3
+        t[day_ok & hi] = 1.0
+        t[day_ok & lo] = -1.0
+        t[day_ok & ~hi & ~lo] = 0.0
+    elif mode == "industry_rank":
+        if "fun_industry" not in df.columns:
+            raise RuntimeError(
+                "TARGET_MODE=industry_rank 需要数据集含 fun_industry 列"
+                "（重建数据集: FEATSET=v7_dyn 或设置 ZT_ML_NEUTRAL=industry 触发财报合并）")
+        ind = df["fun_industry"]
+        grp = df.groupby(["date", "fun_industry"], dropna=True)["label_ret"]
+        n_ind = grp.transform("size")
+        ind_rank = grp.rank(pct=True) - 0.5
+        t = pd.Series(np.nan, index=df.index, dtype="float64")
+        ok = ind.notna() & (n_ind >= config.TARGET_CS_MIN)
+        t[ok] = ind_rank[ok]
+        # 组内样本不足 → 回退当日截面 rank; 行业缺失 → 保持 NaN（不猜值）
+        fb = ind.notna() & ~ok & day_ok
+        t[fb] = cs_rank[fb]
+    else:                                  # 非法值已在 config 校验兜底, 理论不可达
+        raise ValueError(f"未知 TARGET_MODE: {mode}")
+    n_nan = int(t.isna().sum())
+    print(f"target_mode={mode}: 截面目标 NaN {n_nan} 行 "
+          f"({n_nan / max(len(df), 1):.2%}, 样本不足日/行业缺失, 训练时剔除)", flush=True)
+    return t, {"target_mode": mode, "rows_nan_target": n_nan,
+               "cs_min": config.TARGET_CS_MIN}
+
+
+def _neutralize_col(df, f):
+    """单特征 T 日横截面中性化（issue #18 3.4, 只用当日截面, 无全样本拟合）:
+      size     = 对 log_cap 的当日 OLS 残差（斜率/截距仅取当日截面统计量）
+      industry = 减去当日 fun_industry 组内均值
+      both     = 先 size 残差化, 再行业组内去均值
+    log_cap 缺失或行业缺失的行 → NaN（LightGBM 原生处理缺失）。
+    """
+    mode = config.NEUTRAL
+    y = df[f]
+    if mode in ("size", "both"):
+        gd = df.groupby("date")
+        mx = gd["log_cap"].transform("mean")
+        my = gd[f].transform("mean")
+        dx = df["log_cap"] - mx
+        dy = y - my
+        varx = dx.pow(2).groupby(df["date"]).transform("mean")
+        cov = (dx * dy).groupby(df["date"]).transform("mean")
+        slope = cov / varx.replace(0, np.nan)
+        y = y - my - slope * dx          # 残差 = y − 截距 − slope·log_cap
+    if mode in ("industry", "both"):
+        if "fun_industry" not in df.columns:
+            raise RuntimeError(
+                "NEUTRAL=industry/both 需要数据集含 fun_industry 列（重建数据集）")
+        gm = df.groupby(["date", "fun_industry"], dropna=True)[y.name].transform("mean")
+        y = y - gm
+    return y
+
+
+def _neutral_ic_compare(df0, df1):
+    """中性化前后对照: 抽样交易日上逐因子的日度 Rank IC(对 target)均值/IR。
+    df0/df1 = 中性化前/后的同尺寸帧（同一批抽样日, target 不中性化）。"""
+    days = np.sort(df0["date"].unique())
+    if len(days) > 400:
+        days = days[np.linspace(0, len(days) - 1, 400).astype(int)]
+    keep = ["date", "target"]
+    sub0 = df0[np.isin(df0["date"].to_numpy(), days)][keep + FEATURES].copy()
+    sub1 = df1[np.isin(df1["date"].to_numpy(), days)][keep + FEATURES].copy()
+    out = {}
+    for f in FEATURES:
+        ics0, ics1 = [], []
+        r0 = sub0.groupby("date")[f].rank()
+        r1 = sub1.groupby("date")[f].rank()
+        rt = sub0.groupby("date")["target"].rank()
+        c0 = r0.groupby(sub0["date"]).corr(rt)
+        c1 = r1.groupby(sub1["date"]).corr(rt)
+        out[f] = dict(ic_before=round(float(c0.mean()), 4),
+                      ic_after=round(float(c1.mean()), 4))
+    return out
 
 def _lgb_params():
     p = dict(objective="regression", metric="rmse", learning_rate=0.03,
@@ -180,10 +283,25 @@ def _wf_test_years(df) -> tuple[list, dict]:
 def train():
     df = pd.read_parquet(DATA_PARQ)
     df["year"] = df["date"].str[:4].astype(int)
-    # 排序目标 = 当日截面超额收益（训练标签: 连续 max_ret 或三重障碍）。
-    # 截面常数（大盘情绪）被剔除, 模型专注选股而非择时。
-    df["target"] = df["label_ret"] - df.groupby("date")["label_ret"].transform("mean")
+    # 排序目标（issue #18 3.1）: 默认 demean = 当日截面超额收益（与改前一致）;
+    # TARGET_MODE 变体见 _make_target, 只影响训练 target。
+    df["target"], target_info = _make_target(df)
     print(f"数据集 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
+
+    # issue #18 3.4: 特征 T 日横截面中性化（默认 none 不做任何事）
+    neutral_ic = None
+    if config.NEUTRAL != "none":
+        print(f"特征中性化: {config.NEUTRAL}（T 日截面, 无全样本拟合）", flush=True)
+        days = np.sort(df["date"].unique())
+        if len(days) > 400:
+            days = days[np.linspace(0, len(days) - 1, 400).astype(int)]
+        _cols = ["date", "target"] + FEATURES
+        sub0 = df[np.isin(df["date"].to_numpy(), days)][_cols].copy()
+        for f in FEATURES:
+            df[f] = _neutralize_col(df, f)
+        sub1 = df[np.isin(df["date"].to_numpy(), days)][_cols].copy()
+        neutral_ic = _neutral_ic_compare(sub0, sub1)
+        print(f"  中性化前后逐因子 IC 对照: {len(neutral_ic)} 因子", flush=True)
 
     event = _event_study(df)
     print("\n=== 涨停前因子画像（OOS 无关, 全样本抽样; 按 |AUC-0.5| 排序）===")
@@ -210,11 +328,21 @@ def train():
         if len(te) < 5000 or len(tr) < 200000:
             print(f"{ty}: 样本不足 (train {len(tr)}, test {len(te)}), 跳过", flush=True)
             continue
+        # issue #18 3.2: embargo 隔离带报告 —— 排除日期 = (cutoff, 年度 OOS 段开始)
+        prior = dates[dates < f"{ty}-01-01"]
+        band = prior[prior > cutoff]
+        m_embargo = dict(purge_days=int(config.WINDOW),
+                         embargo_days=int(config.EMBARGO_DAYS),
+                         gap_days=int(gap), cutoff=str(cutoff),
+                         band_first=str(band[0]) if len(band) else None,
+                         band_last=str(band[-1]) if len(band) else None,
+                         band_days=int(len(band)))
         t1 = time.time()
         model = _lgb_train_valid(params, tr)
         p = model.predict(te[FEATURES], num_threads=8)
         m = _year_metrics(te, p)
         m["best_iter"] = int(model.best_iteration)
+        m["embargo"] = m_embargo
         years[ty] = m
         oos_parts.append(pd.DataFrame({"date": te["date"].to_numpy(),
                                        "symbol": te["symbol"].to_numpy(),
@@ -245,9 +373,17 @@ def train():
         print(f"  {x['name']:<18} {x['gain']:.3f}")
 
     res = dict(phase="wf", mode="walk_forward",   # issue #10: 主评估标识, _val_done 据此续跑
-               cost=COST, top_n=TOP_N, min_amount=MIN_AMOUNT,
+               cost=COST, cost_source=config.COST_SOURCE, top_n=TOP_N,
+               min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                first_test_year=FIRST_TEST_YEAR,
+               featset=config.FEATSET,
+               target_mode=config.TARGET_MODE, label_weight=bool(config.LABEL_WEIGHT),
+               neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
+               embargo=dict(purge_days=int(config.WINDOW),
+                            embargo_days=int(config.EMBARGO_DAYS)),
+               target_info=target_info, neutral_ic=neutral_ic,
+               data_path=DATA_PARQ, oos_path=OOS_PARQ,
                excluded_years=excluded_years,   # issue #14 改动二: 分年报告标注排除
                dataset=dict(rows=int(len(df)),
                             start=str(df["date"].min()), end=str(df["date"].max()),
@@ -274,6 +410,24 @@ def holdout():
     import lightgbm as lgb
     _status(running=True, stage="holdout", progress=5, message="加载数据集")
     df = pd.read_parquet(DATA_PARQ)
+    # 目标在切段前于全量 df 上计算（逐日截面, 与在 tr 上计算等值）; 样本不足日
+    # 的 NaN 目标行仅在训练侧剔除, 不影响回测评估
+    df["target"], target_info = _make_target(df)
+    # issue #18 3.4: 特征 T 日横截面中性化（默认 none 不做任何事, 行为不变）;
+    # holdout 只终判一次的机制不变, 中性化只作用于开关开启时的对照实验
+    neutral_ic = None
+    if config.NEUTRAL != "none":
+        print(f"特征中性化: {config.NEUTRAL}（T 日截面, 无全样本拟合）", flush=True)
+        days = np.sort(df["date"].unique())
+        if len(days) > 400:
+            days = days[np.linspace(0, len(days) - 1, 400).astype(int)]
+        _cols = ["date", "target"] + FEATURES
+        _m = np.isin(df["date"].to_numpy(), days)
+        sub0 = df[_m][_cols].copy()
+        for f in FEATURES:
+            df[f] = _neutralize_col(df, f)
+        sub1 = df[_m][_cols].copy()
+        neutral_ic = _neutral_ic_compare(sub0, sub1)
     dates = np.sort(df["date"].unique())
     i_out = int(len(dates) * TRAIN_RATIO)
     purge_n = _purge_days()          # purge 交易日数(≥WINDOW), 防标签重叠泄漏
@@ -285,7 +439,6 @@ def holdout():
         cut, purge = dates[i_out], dates[max(0, i_out - purge_n)]
         te = df[df["date"] >= cut].copy()
     tr = df[df["date"] <= purge].copy()
-    tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
     print(f"[{PHASE}] 训练 {len(tr)} 行 (≤{purge}), 回测 {len(te)} 行 (≥{cut}), "
           f"purge {purge_n} 日 (purge_end {purge})", flush=True)
     _status(stage="holdout", progress=15,
@@ -297,10 +450,16 @@ def holdout():
     vd = np.sort(tr["date"].unique())
     vcut = vd[int(len(vd) * 0.92)]
     fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
+    # 目标变体在样本不足日产生 NaN 目标 → 训练侧剔除（回测评估不受影响）
+    if config.TARGET_MODE != "demean":
+        fit = fit[fit["target"].notna()]
+        val = val[val["target"].notna()]
     params = _lgb_params()
     t1 = time.time()
     _status(stage="holdout_train", progress=25, message="LightGBM 训练中")
-    dtr = lgb.Dataset(fit[FEATURES], label=fit["target"])
+    w = _label_weights(tr)           # issue #18 3.2: 标签重叠加权（默认关闭）
+    dtr = lgb.Dataset(fit[FEATURES], label=fit["target"],
+                      weight=None if w is None else w.loc[fit.index].to_numpy())
     dva = lgb.Dataset(val[FEATURES], label=val["target"], reference=dtr)
     model = lgb.train(params, dtr, num_boost_round=800, valid_sets=[dva],
                       callbacks=[lgb.early_stopping(80, verbose=False),
@@ -330,13 +489,20 @@ def holdout():
                        train_rows=int(len(tr)), cost=COST, top_n=TOP_N,
                        tag=TAG, window=WINDOW, label=LABEL_MODE,
                        up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS,
-                       purge=purge_n), f,
+                       purge=purge_n, target_mode=config.TARGET_MODE,
+                       neutral=config.NEUTRAL, data_path=DATA_PARQ), f,
                   ensure_ascii=False, indent=1)
 
-    res = dict(mode="holdout_75_25", phase=PHASE, cost=COST, top_n=TOP_N,
+    res = dict(mode="holdout_75_25", phase=PHASE, cost=COST,
+               cost_source=config.COST_SOURCE, top_n=TOP_N,
                min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,
+               featset=config.FEATSET,
+               target_mode=config.TARGET_MODE, label_weight=bool(config.LABEL_WEIGHT),
+               neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
+               target_info=target_info, neutral_ic=neutral_ic,
+               data_path=DATA_PARQ, oos_path=OOS_PARQ,
                dataset=dict(rows=int(len(df)), start=str(df["date"].min()),
                             end=str(df["date"].max()),
                             pos_rate=round(float((df["ret_tb"] > 0).mean()), 4),
@@ -381,14 +547,21 @@ def feat():
         vc = df["vp_state"].value_counts().sort_index()
         print("vp_state 分布:", {str(k): int(v) for k, v in vc.items()}, flush=True)
     out = {}
-    # 共线检查（issue #6 筛选标准）: 与现有量能因子的横截面平均 spearman 相关
-    refs = [f for f in ("vr5", "volume_ratio") if f in df.columns]
+    # 共线检查（issue #6 筛选标准）: 与参照因子的横截面平均 spearman 相关;
+    # ZT_ML_FEAT_REFS 可覆盖（v7_dyn 用自身同源因子: 市值/换手/成交额/波动/涨停频率/估值）
+    ref_env = os.environ.get("ZT_ML_FEAT_REFS", "")
+    ref_names = ([x.strip() for x in ref_env.split(",") if x.strip()]
+                 if ref_env else ("vr5", "volume_ratio"))
+    refs = [f for f in ref_names if f in df.columns]
+    ic_thr = float(os.environ.get("ZT_ML_FEAT_IC_MIN", "0.02"))     # 入模门槛沿用 #6
+    corr_thr = float(os.environ.get("ZT_ML_FEAT_CORR_MAX", "0.9"))
     for f in check:
         if f not in df.columns:
             continue
         d = df[["date", f, "ret_tb", "max_ret"]].dropna()
         if len(d) < 1000:
             continue
+        nonnull = float(df[f].notna().mean())
         grp = d.groupby("date", sort=False)
         fr = grp[f].rank()
         tr = grp["ret_tb"].rank()
@@ -402,7 +575,7 @@ def feat():
         dv = np.array([dec_ret[i] for i in di])
         mono = (float(pd.Series(di).corr(pd.Series(dv), method="spearman"))
                 if len(di) > 2 else float("nan"))
-        # 与现有量能因子的日截面 spearman 相关均值（issue #6 共线剔除标准 >0.9）
+        # 与参照因子的日截面 spearman 相关均值（issue #6 共线剔除标准 >0.9）
         corr_ref = {}
         for r in refs:
             if r not in d.columns:
@@ -416,8 +589,20 @@ def feat():
                   .apply(lambda x: x["_f"].corr(x["_r"], method="spearman"),
                          include_groups=False))
             corr_ref[r] = round(float(cr.mean()), 3)
+        ic_ret = round(float(ic_r.mean()), 4)
+        # 入模门槛（issue #6, 单因子诊断标注, 不自动改 FEATURES）:
+        # |IC|>=0.02 且 十分位单调方向与 IC 一致 且 与参照因子相关 <= 0.9
+        mono_ok = (np.isfinite(mono) and ic_ret != 0
+                   and np.sign(mono) == np.sign(ic_ret))
+        corr_max = max((abs(v) for v in corr_ref.values()), default=0.0)
+        enabled = bool(abs(ic_ret) >= ic_thr and mono_ok and corr_max <= corr_thr)
+        note = "" if enabled else (
+            f"|IC|<{ic_thr}" if abs(ic_ret) < ic_thr else
+            "十分位方向不一致" if not mono_ok else
+            f"与参照因子相关>{corr_thr}")
         out[f] = dict(
-            ic_ret=round(float(ic_r.mean()), 4),
+            nonnull_rate=round(nonnull, 4),
+            ic_ret=ic_ret,
             icret_ir=(round(float(ic_r.mean() / ic_r.std()), 3)
                       if ic_r.std() > 0 else None),
             ic_ret_pos=round(float((ic_r > 0).mean()), 3),
@@ -425,13 +610,18 @@ def feat():
             decile_ret={str(k): round(v, 4) for k, v in dec_ret.items()},
             decile_mono=round(mono, 3) if np.isfinite(mono) else None,
             corr_ref=corr_ref,
+            enabled=enabled, note=note,
         )
         print(f"  {f:<14} IC(ret) {out[f]['ic_ret']:+.4f}  ICIR {out[f]['icret_ir']}  "
               f"正占比 {out[f]['ic_ret_pos']:.0%}  IC(max) {out[f]['ic_max']:+.4f}  "
-              f"分层单调 {out[f]['decile_mono']}  共线 {corr_ref}", flush=True)
+              f"分层单调 {out[f]['decile_mono']}  共线 {corr_ref}  "
+              f"启用 {enabled}{' ' + note if note else ''}", flush=True)
     path = os.environ.get("ZT_ML_FEAT_OUT") or f"{OUT_DIR}/ml_feature_ic{_SFX}.json"
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(dict(rows=int(len(df)), tag=TAG, factors=out), fh,
+        json.dump(dict(rows=int(len(df)), tag=TAG,
+                       date_start=str(df["date"].min()), date_end=str(df["date"].max()),
+                       ic_threshold=ic_thr, corr_threshold=corr_thr,
+                       refs=refs, factors=out), fh,
                   ensure_ascii=False, indent=1)
     print(f"结果写入 {path}, 用时 {time.time()-t0:.0f}s", flush=True)
 

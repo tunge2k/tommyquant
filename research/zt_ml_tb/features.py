@@ -157,3 +157,77 @@ def _add_v5_features(df: pd.DataFrame) -> pd.DataFrame:
                             & (df["ex_days"] <= 20)).astype("float32")
     return df
 
+
+def _rolling_rank_np(x: np.ndarray, w: int) -> np.ndarray:
+    """窗口内滚动分位（issue #18 改动一, 严格 PIT）:
+    值 = (窗口内严格小于当前值的个数 + 0.5 × 并列个数) / (w − 1)，∈ [0, 1]。
+    只用 [t−w+1, t] 窗口（含当前行），不足 w 个有效值返回 NaN；
+    禁止全样本 rank(pct=True)（全样本拟合 = 前视）。
+    sliding_window_view 向量化, 避免逐窗口 Python apply 的性能瓶颈。
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+    n = len(x)
+    out = np.full(n, np.nan)
+    if w < 2 or n < w:
+        return out
+    x = np.asarray(x, dtype="float64")
+    sw = sliding_window_view(x, w)          # (n−w+1, w), 每行末元素为当前值
+    cur = sw[:, -1]
+    prev = sw[:, :-1]
+    n_valid = np.isfinite(prev).sum(axis=1) + np.isfinite(cur)
+    with np.errstate(invalid="ignore"):
+        less = (prev < cur[:, None]).sum(axis=1)
+        eq = (prev == cur[:, None]).sum(axis=1)
+    r = (less + 0.5 * eq) / (w - 1)
+    r[n_valid < w] = np.nan
+    out[w - 1:] = r
+    return out
+
+
+def _add_v7_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v7_dyn（issue #18 改动一）: 静态因子动态化。
+
+    市值/换手/成交额/估值/波动率等静态量改为「相对自身历史」的滚动分位或
+    变化量, 全部只用当日及之前数据（rolling 窗口 [t−w+1, t]）, 不做全样本
+    rank/标准化拟合。财报变化量列 (fun_roe_chg 等) 已由 build._load_fundamentals
+    按 ann_date PIT 合并, 此处直接透传。
+    """
+    from .config import FEATURES_V7_EXTRA
+    g = df.groupby("symbol", sort=False)
+
+    # 市值: log_cap 的 250 日滚动分位 / 60 日对数变化
+    df["cap_pct250"] = g["log_cap"].transform(
+        lambda s: pd.Series(_rolling_rank_np(s.to_numpy("float64"), 250),
+                            index=s.index))
+    df["cap_chg60"] = g["log_cap"].transform(lambda s: s.diff(60))
+    # 换手: 250 日滚动分位 / 60 日 z 分（均值/标准差仅取 [t−59, t]）
+    df["turn_pct250"] = g["turn"].transform(
+        lambda s: pd.Series(_rolling_rank_np(s.to_numpy("float64"), 250),
+                            index=s.index))
+    _m60 = g["turn"].transform(lambda s: s.rolling(60, min_periods=60).mean())
+    _s60 = g["turn"].transform(lambda s: s.rolling(60, min_periods=60).std())
+    df["turn_z60"] = (df["turn"] - _m60) / _s60.replace(0, np.nan)
+    # 成交额(20日均额, 取对数后滚动分位与 log 差分): log 变换不改变秩
+    df["amt_pct250"] = g["log_amount20"].transform(
+        lambda s: pd.Series(_rolling_rank_np(s.to_numpy("float64"), 250),
+                            index=s.index))
+    df["amt_chg20"] = g["log_amount20"].transform(lambda s: s.diff(20))
+    # 估值（zt_daily_basic 日频 pe_ttm/pb）: 250 日滚动分位
+    df["pe_pct250"] = g["pe_ttm"].transform(
+        lambda s: pd.Series(_rolling_rank_np(s.to_numpy("float64"), 250),
+                            index=s.index))
+    df["pb_pct250"] = g["pb"].transform(
+        lambda s: pd.Series(_rolling_rank_np(s.to_numpy("float64"), 250),
+                            index=s.index))
+    # 波动率(vol20): 250 日滚动分位（相对自身历史, 剥离市场波动水位）
+    df["vol_pct250"] = g["vol20"].transform(
+        lambda s: pd.Series(_rolling_rank_np(s.to_numpy("float64"), 250),
+                            index=s.index))
+    # 涨停频率差: 近 20 日频率 − 近 60 日频率（动量加速/减速）
+    df["limit_rate20"] = df["limit20"] / 20.0 - df["limit60"] / 60.0
+
+    for col in FEATURES_V7_EXTRA:
+        if col in df.columns:        # fun_*_chg 由财报合并提供, 单测帧可缺
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
+    return df
+

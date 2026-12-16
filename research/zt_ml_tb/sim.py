@@ -160,11 +160,35 @@ def _load_ctx(data=None, oos=None, bars=None):
     pool_n = max(config.TOP_N + config.RANK_BUFFER + 5, 14)
     # max_ret 随候选元组传递（键是打分日, 离场日查 map 会错位一天 → 不用 map）
     cand = {}
-    for d, g_ in df.groupby("date", sort=False):
-        top = g_.nlargest(pool_n, "score")
-        cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
-                           top["entry_date"], top["exit_date"], top["exit_price"],
-                           top["rank"], top["max_ret"]))
+    fin_stats = None
+    # issue #18 改动二: 财务排雷（只作用于买入候选, 不碰训练/标签/OOS 打分）。
+    # hard: 命中硬风险的候选直接剔除; soft: 非风险候选优先, 风险候选只作
+    # 补位（池内非风险候选不足 pool_n 时才按分数补入）。默认 FIN_RISK=0 不做任何事。
+    if config.FIN_RISK and "fin_risk_flag" in df.columns:
+        risky = df["fin_risk_flag"] == 1
+        fin_stats = dict(mode=config.FIN_RISK_MODE,
+                         risky_scored_rows=int(risky.sum()))
+        for d, g_ in df.groupby("date", sort=False):
+            safe = g_[g_["fin_risk_flag"] == 0].nlargest(pool_n, "score")
+            if config.FIN_RISK_MODE == "soft":
+                short = pool_n - len(safe)
+                if short > 0:
+                    fill = g_[g_["fin_risk_flag"] == 1].nlargest(short, "score")
+                    safe = pd.concat([safe, fill])
+                    fin_stats["soft_backfill_rows"] = \
+                        fin_stats.get("soft_backfill_rows", 0) + len(fill)
+            else:
+                fin_stats["hard_excluded_rows"] = \
+                    fin_stats.get("hard_excluded_rows", 0) + int((g_["fin_risk_flag"] == 1).sum())
+            cand[d] = list(zip(safe["symbol"], safe["score"], safe["entry_open"],
+                               safe["entry_date"], safe["exit_date"],
+                               safe["exit_price"], safe["rank"], safe["max_ret"]))
+    else:
+        for d, g_ in df.groupby("date", sort=False):
+            top = g_.nlargest(pool_n, "score")
+            cand[d] = list(zip(top["symbol"], top["score"], top["entry_open"],
+                               top["entry_date"], top["exit_date"], top["exit_price"],
+                               top["rank"], top["max_ret"]))
 
     pending = {}     # entry_date -> [(score, sym, entry_px, exit_date, exit_px, rank, max_ret)]
     for d, rows in cand.items():
@@ -178,7 +202,7 @@ def _load_ctx(data=None, oos=None, bars=None):
     symbols = sorted(set(df["symbol"]))
     sym_idx = {s: i for i, s in enumerate(symbols)}
     return dict(df=df, dates=dates, date_idx=date_idx, close_wide=close_wide,
-                env=env, rank_map=rank_map, pending=pending,
+                env=env, rank_map=rank_map, pending=pending, fin_risk=fin_stats,
                 symbols=symbols, sym_idx=sym_idx, bars=bars,
                 oos_path=oos_path, oos_rows=int(len(oosdf)),
                 oos_dmin=str(dates[0]), oos_dmax=str(dates[-1]))
@@ -629,6 +653,16 @@ def sim(gate: bool = True):
     out["cooldown"] = config.COOLDOWN
     out["entry_rank"] = config.ENTRY_RANK or config.TOP_N
     out["tag"] = TAG
+    # issue #18: 报告口径补全（成本来源/目标变体/中性化/排雷）
+    out["cost_source"] = config.COST_SOURCE
+    out["target_mode"] = config.TARGET_MODE
+    out["neutral"] = config.NEUTRAL
+    if ctx.get("fin_risk"):
+        out["fin_risk"] = ctx["fin_risk"]
+        out["fin_risk_mode"] = config.FIN_RISK_MODE
+    elif config.FIN_RISK:
+        out["fin_risk"] = dict(mode=config.FIN_RISK_MODE,
+                               note="fin_risk_flag 列缺失, 数据集未按 FIN_RISK=1 构建")
 
     print("\n=== 组合模拟（Top%d, %s, 窗口%d日, 止盈%.0f%%/止损%.0f%%, 仓位%.0f%%%s）==="
           % (config.TOP_N, LABEL_MODE, config.WINDOW, config.UP_PCT * 100, config.DN_PCT * 100, TARGET_POS * 100,

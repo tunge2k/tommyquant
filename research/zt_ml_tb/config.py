@@ -249,10 +249,76 @@ FEATURES = (FEATURES_V1
             + (FEATURES_V3 if FEATSET == "v3" else [])
             + (FEATURES_V4 if FEATSET == "v4" else [])
             + (FEATURES_V5_EXTRA if FEATSET == "v5" else [])
-            + (FEATURES_V6_EXTRA if FEATSET == "v6" else []))
+            + (FEATURES_V6_EXTRA if FEATSET == "v6" else [])
+            + (FEATURES_V7_EXTRA if FEATSET == "v7_dyn" else []))
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [
     "pos60", "pos120", "high60_dist", "low60_dist", "new_high20_dist",
     "ma60_dev", "ma120_dev", "ret_60", "ret_120", "ret_250",
 ]
+
+# =====================================================================
+# issue #18（ML 信号侧研究态改造）: 以下开关全部默认关闭/基线, 不改冠军。
+# 注意: ZT_ML_TARGET_MODE 与 zt_ml_auto.py 的达标模式共用 env 名, 两边取值集
+# 不相交（达标: benchmark_excess/daily/ic; 标签: demean/cs_rank/cs_sign/
+# industry_rank）; 非标签值在此回退 demean 基线, 互不干扰。
+# =====================================================================
+# 3.1 训练目标变体（只改训练 target, 不改 label_ret/ret_tb/exit_price 与 sim 口径）
+_TARGET_MODES = ("demean", "cs_rank", "cs_sign", "industry_rank")
+TARGET_MODE = os.environ.get("ZT_ML_TARGET_MODE", "demean").strip().lower()
+if TARGET_MODE not in _TARGET_MODES:
+    TARGET_MODE = "demean"     # 达标模式值(如 benchmark_excess)或非法值 → 回退基线
+# 每日样本数下限: 低于该值的交易日不计算截面目标(cs_rank/cs_sign/industry_rank)
+TARGET_CS_MIN = int(os.environ.get("ZT_ML_TARGET_CS_MIN", "30"))
+# 3.2 标签重叠加权: 按某日被多少个标签窗口覆盖的倒数给 lgb.Dataset(weight),
+# 权重自然落在 [1/W, 1]; 默认关闭做 A/B
+LABEL_WEIGHT = os.environ.get("ZT_ML_LABEL_WEIGHT", "0") == "1"
+# 3.2 embargo: 每个年度 OOS 段的隔离带再外扩的交易日数（默认 = WINDOW,
+# 可 env 覆盖; _train_cutoff 的隔离从 WINDOW 扩到 WINDOW+EMBARGO_DAYS,
+# 训练标签窗口结束日距年度 OOS 段开始至少 EMBARGO_DAYS 个交易日）
+EMBARGO_DAYS = int(os.environ.get("ZT_ML_EMBARGO_DAYS", str(WINDOW)))
+# 3.4 特征中性化: 对特征做 T 日横截面残差化（size 用 log_cap, industry 用
+# fun_industry）; 只用当日截面, 不做全样本标准化拟合
+_NEUTRAL_MODES = ("none", "size", "industry", "both")
+NEUTRAL = os.environ.get("ZT_ML_NEUTRAL", "none").strip().lower()
+if NEUTRAL not in _NEUTRAL_MODES:
+    NEUTRAL = "none"
+
+# ---- 改动二: 财务排雷过滤器（风险过滤, 不是选牛股信号; 默认关）----
+FIN_RISK = os.environ.get("ZT_ML_FIN_RISK", "0") == "1"
+FIN_RISK_MODE = os.environ.get("ZT_ML_FIN_RISK_MODE", "hard").strip().lower()
+if FIN_RISK_MODE not in ("hard", "soft"):
+    FIN_RISK_MODE = "hard"
+# 判据阈值（v6 字段口径: roe/gross_margin/debt_ratio 等均为百分数; issue #18 2.1）
+FIN_DEBT_MAX = float(os.environ.get("ZT_ML_FIN_DEBT_MAX", "70"))          # 非金融负债率上限(%)
+FIN_DEBT_IND_MAX = float(os.environ.get("ZT_ML_FIN_DEBT_IND_MAX", "90"))  # 高负债行业上限(%)
+# 负债率天然高的行业按 fundamental.industry 分层放宽（银行/地产等）
+FIN_DEBT_RELAX_INDUSTRIES = ("银行", "保险", "证券", "非银金融", "房地产",
+                             "多元金融", "信托", "租赁")
+FIN_PROFIT_YOY_MIN = float(os.environ.get("ZT_ML_FIN_PROFIT_YOY", "-50"))  # 净利同比下限(%)
+FIN_CR_MIN = 1.0               # current_ratio 下限
+FIN_QR_MIN = 0.8               # quick_ratio 下限
+FIN_OCF_MIN = 0.0              # ocf_to_revenue 下限(%)
+FIN_FCFF_MIN = -10.0           # fcff/revenue 下限(%)
+FIN_GM_CHG_MAX = 20.0          # |Δgross_margin| 超过该值(pp)标记背离
+FIN_PROFIT_YOY_HIGH = 30.0     # 利润同比高于该值(%)且 OCF 为负 → 背离标记
+
+# ---- 改动一: v7_dyn 静态因子动态化（独立特征集, 默认不进自动循环）----
+FEATURES_V7_EXTRA = [
+    # 市值: 250 日滚动分位 / 60 日对数变化
+    "cap_pct250", "cap_chg60",
+    # 换手: 250 日滚动分位 / 60 日 z 分
+    "turn_pct250", "turn_z60",
+    # 成交额(20日均): 250 日滚动分位 / 20 日对数变化
+    "amt_pct250", "amt_chg20",
+    # 估值(zt_daily_basic 日频): 250 日滚动分位
+    "pe_pct250", "pb_pct250",
+    # 波动率(vol20): 250 日滚动分位（相对自身历史, 剥离市场水位）
+    "vol_pct250",
+    # 涨停频率差: 近20日频率 − 近60日频率（加速/减速）
+    "limit_rate20",
+    # 财报变化量（当前报告期 − 上一报告期, 按 ann_date PIT 生效）
+    "fun_roe_chg", "fun_debt_chg", "fun_fcff_rev_chg",
+]
+FEATURES_V7 = FEATURES_V1 + FEATURES_V7_EXTRA

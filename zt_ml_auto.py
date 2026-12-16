@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
@@ -356,6 +359,171 @@ def _metrics(res: dict) -> dict:
         exit_mode=sim.get("exit_mode"), rotate=sim.get("rotate"),
         tp_pct=sim.get("tp_pct"),
         wf_report=wf_report)                      # 12 个年度 OOS 段分年报告
+
+
+# =====================================================================
+# issue #18 3.3: DSR / PBO 多重检验报告（只落 JSON 与实验表, 不加晋升硬门槛）
+# 动机: 自动循环已积累上百个实验配置, 「挑最好的那个」天然存在选择偏差 ——
+# 即使全是噪声, N 个配置里也总能挑出一个看起来很好的。DSR 把试验次数 N
+# 计入 Sharpe 的显著性检验, PBO 用组合对称交叉验证估计「IS 最优在 OOS
+# 落入后半」的概率。N_trials 从实验行实际条数取, 不手填。
+# =====================================================================
+DSR_PBO_PATH = os.path.join(OUT_DIR, "ml_dsr_pbo.json")
+_EULER_GAMMA = 0.5772156649015329
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    from statistics import NormalDist
+    return NormalDist().inv_cdf(p)
+
+
+def _ann_sharpe(annual_rets):
+    """年度收益序列 → (Sharpe=mean/std, 偏度, 四阶矩γ4(含3), 有效年数)"""
+    a = np.asarray([x for x in annual_rets if x is not None], dtype="float64")
+    if len(a) < 2:
+        return None, None, None, None
+    mu, sd = float(a.mean()), float(a.std(ddof=1))
+    if sd <= 0:
+        return None, None, None, None
+    z = (a - mu) / sd
+    return mu / sd, float((z ** 3).mean()), float((z ** 4).mean()), len(a)
+
+
+def _expected_max_sharpe(sr_list):
+    """Bailey & de Prado: N 次试验下的期望最大 Sharpe
+    SR0 = std(SR) × ((1−γ)·Φ⁻¹(1−1/N) + γ·Φ⁻¹(1−1/(N·e)))"""
+    a = np.asarray([s for s in sr_list if s is not None], dtype="float64")
+    if len(a) < 2:
+        return 0.0
+    g = _EULER_GAMMA
+    return float(a.std(ddof=1)
+                 * ((1 - g) * _norm_ppf(1 - 1.0 / len(a))
+                    + g * _norm_ppf(1 - 1.0 / (len(a) * math.e))))
+
+
+def _dsr(sr, skew, kurt, n, sr0):
+    """Deflated Sharpe Ratio: DSR = Φ( (SR−SR0)·√(n−1) /
+    √(1 − γ3·SR + ((γ4−1)/4)·SR²) ), γ4 为四阶矩（含 3）"""
+    denom2 = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr * sr
+    if denom2 <= 0 or n is None or n < 2 or sr is None:
+        return None
+    return _norm_cdf((sr - sr0) * math.sqrt(n - 1) / math.sqrt(denom2))
+
+
+def _min_backtest_years(sr, skew, kurt, sr0, target=0.95):
+    """使 DSR >= target 所需的最短回测年数（解析解向上取整, 不可达返回 None）"""
+    denom2 = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr * sr
+    if sr is None or sr <= sr0 or denom2 <= 0:
+        return None
+    n = 1.0 + (_norm_ppf(target) * math.sqrt(denom2) / (sr - sr0)) ** 2
+    return max(2, int(math.ceil(n)))
+
+
+def _pbo_cscv(year_matrix):
+    """组合对称交叉验证 PBO（Bailey et al. 2017）。
+    year_matrix: {配置键: {年份: 年度收益}} —— 只保留年份覆盖完全一致的配置。
+    年份均分 S 块（偶数, ≤12）, 枚举 C(S, S/2) 组合: 一半年份上选 IS Sharpe
+    最优配置, 在另一半年份上评价其 OOS 排名, 相对排名 < 0.5（落入后半）
+    记为过拟合事件。返回 (pbo, 组合数, 配置数, 年份数) 或 None。"""
+    labels = sorted(year_matrix)
+    if len(labels) < 2:
+        return None
+    years = sorted(set.intersection(*(set(year_matrix[l]) for l in labels)))
+    if len(years) < 4:
+        return None
+    M = np.array([[year_matrix[l][y] for y in years] for l in labels], dtype="float64")
+    if not np.isfinite(M).all():
+        return None
+    S = min(12, len(years) - len(years) % 2)
+    if S < 4:
+        return None
+    blocks = np.array_split(np.arange(len(years)), S)
+    from itertools import combinations
+    K = len(labels)
+    n_over = n_tot = 0
+    for combo in combinations(range(S), S // 2):
+        is_idx = np.concatenate([blocks[i] for i in combo])
+        oos_idx = np.concatenate([blocks[i] for i in range(S) if i not in combo])
+        is_sh = [r.mean() / r.std(ddof=1) if r.std(ddof=1) > 0 else -1e9
+                 for r in M[:, is_idx]]
+        i_best = int(np.argmax(is_sh))
+        oos_sh = np.array([r.mean() / r.std(ddof=1) if r.std(ddof=1) > 0 else -1e9
+                           for r in M[:, oos_idx]])
+        order = np.argsort(oos_sh)[::-1]           # OOS 从优到劣的配置下标
+        rank_of = np.empty(K, dtype=int)
+        rank_of[order] = np.arange(1, K + 1)       # 1=最好
+        rel = 1.0 - rank_of[i_best] / K
+        n_tot += 1
+        if rel < 0.5:
+            n_over += 1
+    return (n_over / n_tot if n_tot else None), n_tot, K, len(years)
+
+
+def _dsr_pbo_report(log: dict) -> dict:
+    """对当前全部实验行生成 DSR/PBO 报告: 落 ml_dsr_pbo.json（与
+    fundamental_ic.json 同级）并写 log["dsr_pbo"] 摘要。
+    PBO 仅当 N_trials>=20 且有足够配置的完整年度 OOS 序列时计算,
+    否则记 insufficient_trials（issue #18 3.3 口径）。"""
+    exps = log.get("experiments") or []
+    n_trials = len(exps)
+    sr_list, per_cfg = [], {}
+    for e in exps:
+        wf = e.get("wf_report") or {}
+        series = {y: (v or {}).get("annual_return") for y, v in wf.items()}
+        if sum(1 for v in series.values() if v is not None) < 2:
+            continue
+        sr, skew, kurt, n = _ann_sharpe(list(series.values()))
+        if sr is None:
+            continue
+        sr_list.append(sr)
+        key = f"{e.get('label')}#r{e.get('round')}"
+        per_cfg[key] = dict(sr=round(sr, 4), skew=round(skew, 4),
+                            kurt=round(kurt, 4), n_years=n,
+                            alpha_score=e.get("alpha_score"),
+                            excess_annual=e.get("excess_annual"),
+                            max_drawdown=e.get("max_drawdown"),
+                            series={y: v for y, v in sorted(series.items())})
+    sr0 = _expected_max_sharpe(sr_list)
+    ranked = sorted(per_cfg.items(),
+                    key=lambda kv: (kv[1]["alpha_score"]
+                                    if kv[1]["alpha_score"] is not None else -9e9),
+                    reverse=True)
+    top = []
+    for label, info in ranked[:10]:
+        d = _dsr(info["sr"], info["skew"], info["kurt"], info["n_years"], sr0)
+        top.append(dict(label=label,
+                        **{k: info[k] for k in ("sr", "skew", "kurt", "n_years",
+                                                "alpha_score", "excess_annual",
+                                                "max_drawdown")},
+                        dsr=round(d, 4) if d is not None else None,
+                        min_backtest_years=_min_backtest_years(
+                            info["sr"], info["skew"], info["kurt"], sr0)))
+    pbo = "insufficient_trials"
+    if n_trials >= 20 and len(per_cfg) >= 20:
+        try:
+            r = _pbo_cscv({k: v["series"] for k, v in per_cfg.items()})
+            pbo = (dict(pbo=r[0], combos=r[1], configs=r[2], years=r[3])
+                   if r else "insufficient_trials")
+        except Exception as e_:                      # 报告失败不阻塞主循环
+            pbo = f"error: {e_}"
+    rep = dict(generated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+               n_trials=n_trials, n_configs_with_oos=len(per_cfg),
+               expected_max_sharpe=round(sr0, 4), dsr_target=0.95,
+               top=top, pbo=pbo)
+    try:
+        with open(DSR_PBO_PATH, "w", encoding="utf-8") as f:
+            json.dump(rep, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+    log["dsr_pbo"] = dict(n_trials=n_trials, configs=len(per_cfg),
+                          expected_max_sharpe=round(sr0, 4),
+                          top1_dsr=(top[0]["dsr"] if top else None),
+                          pbo=(pbo if isinstance(pbo, str) else pbo.get("pbo")))
+    return rep
 
 
 def _judge(m: dict) -> tuple:
@@ -929,6 +1097,7 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                               f"回撤 {dd_s}", flush=True)
                     log["experiments"].append(row)
                     tried.add(key)
+                    _dsr_pbo_report(log)          # issue #18 3.3: 每个实验后刷新 DSR/PBO 报告
                     _save(log)
 
                 done_cfgs += 1
