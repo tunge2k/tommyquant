@@ -483,5 +483,53 @@ class TestDsrPbo(unittest.TestCase):
         self.assertLessEqual(rep["pbo"]["pbo"], 1.0)
 
 
+class TestSimFinRiskReport(unittest.TestCase):
+    """回归: sim() 报告块此前引用未定义的 ctx（NameError）—— FIN_RISK=1 时
+    sim 第 3 次容器实跑才炸。sim() 须自载 ctx 并把 fin_risk 统计写进结果。"""
+
+    def _fake_net(self):
+        return dict(annual_return=0.10, excess_annual=0.05, max_drawdown=-0.10,
+                    sharpe=1.0, daily_mean_ret=0.0004, total_return=1.20,
+                    per_trade_avg=0.01, win_rate=0.55, payoff=1.10, trades=100,
+                    benchmark_annual=0.05, per_year={}, turnover_annual=3.2)
+
+    def _run_sim(self, ctx):
+        import json
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        result = os.path.join(tmp, "result.json")
+        with open(result, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        dates = ["2020-01-02", "2020-12-31"]
+        eq = pd.Series([1.0, 1.1], index=dates)
+        with mock.patch.object(config, "FIN_RISK", True), \
+             mock.patch.object(sim, "_load_ctx", return_value=ctx), \
+             mock.patch.object(sim, "_sim_ctx",
+                               return_value=(self._fake_net(), eq, dates,
+                                             pd.DataFrame())), \
+             mock.patch.object(sim, "_sim_once",
+                               return_value=(self._fake_net(), eq, dates,
+                                             pd.DataFrame())), \
+             mock.patch.object(sim, "_benchmark_etf", return_value=0.05), \
+             mock.patch.object(sim, "_status"), \
+             mock.patch.object(sim, "RESULT", result), \
+             mock.patch.object(sim, "EQUITY", os.path.join(tmp, "eq.csv")), \
+             mock.patch.object(sim, "TRADES", os.path.join(tmp, "tr.csv")):
+            sim.sim(True)
+        with open(result, encoding="utf-8") as f:
+            res = json.load(f)
+        return res["sim_gated"]
+
+    def test_sim_reports_fin_risk(self):
+        out = self._run_sim({"fin_risk": {"mode": "hard",
+                                          "hard_excluded_rows": 7}})
+        self.assertEqual(out["fin_risk"]["hard_excluded_rows"], 7)
+        self.assertEqual(out["fin_risk_mode"], config.FIN_RISK_MODE)
+
+    def test_sim_without_fin_risk_col_notes(self):
+        out = self._run_sim({"fin_risk": None})
+        self.assertIn("note", out["fin_risk"])
+
+
 if __name__ == "__main__":
     unittest.main()

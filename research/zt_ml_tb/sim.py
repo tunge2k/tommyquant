@@ -613,8 +613,9 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
 
 def sim(gate: bool = True):
     _status(running=True, stage="sim", progress=5, message="加载样本外打分")
-    net, eq, equity_dates, tr = _sim_once(gate, COST)
-    gross, _, _, _ = _sim_once(gate, 0.0)          # 零成本(gross)只跑这一次, 敏感性档复用
+    ctx = _load_ctx()                               # issue #18: sim() 自身要用 ctx 报告排雷统计
+    net, eq, equity_dates, tr = _sim_ctx(ctx, gate, COST)
+    gross, _, _, _ = _sim_ctx(ctx, gate, 0.0)       # 零成本(gross)只跑这一次, 敏感性档复用
     out = dict(net)
     out["benchmark_annual_etf"] = _benchmark_etf(min(equity_dates), max(equity_dates))
     # 成本敏感性: 每档各跑一遍 _sim_once; 主成本档与零成本档复用已有结果, 不重复跑
