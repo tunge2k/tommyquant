@@ -266,13 +266,30 @@ def render(lang: str = "zh"):
         with cB:
             bm = (auto or {}).get("best") or {}
             st.markdown(T("**💰 收益最优模型（扣费口径）**", "**💰 Best net-return model**"))
-            st.caption(T(
-                f"{bm.get('label') or '-'} · 年化 {_pct(bm.get('annual_return'))} · "
-                f"回撤 {_pct(bm.get('max_drawdown'))} · "
-                f"日均 {_pct(bm.get('daily_mean_ret'), 3)}/日",
-                f"{bm.get('label') or '-'} · annual {_pct(bm.get('annual_return'))} · "
-                f"DD {_pct(bm.get('max_drawdown'))} · "
-                f"daily {_pct(bm.get('daily_mean_ret'), 3)}/day"))
+            # 口径守卫(2026-12-16): best 行来自旧成本/成交口径时 (cost/fill_mode
+            # 与当前冠军结果不一致) 展示只会误导 —— 跨口径的 41% 不是当前模型
+            # 可达的水平。口径一致才展示数字; 否则隐藏, 新口径实验产生新纪录后
+            # 自动恢复, 无需人工清档。
+            comparable = bool(
+                bm and res
+                and (str(bm.get("cost")) if bm.get("cost") is not None else "-")
+                == (str(res.get("cost")) if res.get("cost") is not None else "-")
+                and (bm.get("fill_mode") or "-") == (sim.get("fill_mode") or "-"))
+            if comparable:
+                st.caption(T(
+                    f"{bm.get('label') or '-'} · 年化 {_pct(bm.get('annual_return'))} · "
+                    f"回撤 {_pct(bm.get('max_drawdown'))} · "
+                    f"日均 {_pct(bm.get('daily_mean_ret'), 3)}/日",
+                    f"{bm.get('label') or '-'} · annual {_pct(bm.get('annual_return'))} · "
+                    f"DD {_pct(bm.get('max_drawdown'))} · "
+                    f"daily {_pct(bm.get('daily_mean_ret'), 3)}/day"))
+            else:
+                st.caption(T(
+                    "历史收益最优记录因成本/成交口径变更已隐藏（跨口径不可比），"
+                    "待新口径实验产生新纪录后自动恢复",
+                    "Historical best-return record hidden after cost/fill-mode "
+                    "change (not comparable); returns automatically once a new "
+                    "record is produced under the current regime"))
         if latest and latest != res_name:
             lres = _load(latest) or {}
             lsim = lres.get("sim_gated") or lres.get("sim") or {}
