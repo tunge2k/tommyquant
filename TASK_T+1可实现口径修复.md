@@ -133,6 +133,14 @@ w20_u10_d6_cont_v3（acc_holdout_result.json，cost=0.002）：
   数字留档于本表
 - 旧 wf result JSON 同样被清理，对照以 acc 记录 + 归档 CSV 为准
 
+## 分析方验收（12-17 12:29 评论）：阶段一认可，一项不通过 → 已修复
+
+- 不通过项: config.POS_CAP_RET20 被赋值两次（L340 旧行 0.40 覆盖 L338 的 40.0），
+  2939989 修单位时漏删；mock 注入测试盲区所致
+- 修复 commit `fb0fb44`: 删重复行 + 新增不 mock 回归测试
+  `test_pos_cap_ret20_default_no_mock`（断言 ==40.0 且 >1.0），23 项 OK
+- 容器实测生效值 40.0；评论回报 `3c98531`；ml_tb_paused 保持在位（默认冠军未动）
+
 ## 纪律自查
 
 - 未改默认冠军、未碰 #10~#17 已完成口径、未改 COST 费率口径；
