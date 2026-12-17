@@ -14,7 +14,7 @@
 - 成交明细 CSV（ml_tb trades, 列: date/sym/... 与数据集 date/symbol 对齐）
 输出（stdout JSON 风格摘要）:
 - 全样本与成交样本的 pos60 / ret_20 / 距60日高点(drawdown_from_hi60) 分位数
-- 成交样本中 pos60>0.90 / ret_20>0.40 的占比（= POS_CAP 默认阈值的理论剔除面）
+- 成交样本中 pos60>0.90 / ret_20>40（百分数口径）的占比（= POS_CAP 默认阈值的理论剔除面）
 """
 import json
 import os
@@ -64,11 +64,16 @@ def main(trades_path=None):
     if not key_l:
         raise SystemExit("trades CSV 无 sym/symbol 列")
     tr = tr.rename(columns={key_l[0]: "symbol"})
+    # trades 的日期列是进场日 entry（sim 输出格式）, 兼容 date 命名
+    date_l = [c for c in ("entry", "date") if c in tr.columns]
+    if not date_l:
+        raise SystemExit("trades CSV 无 entry/date 列")
+    tr = tr.rename(columns={date_l[0]: "date"})
+    tr["entry_date"] = tr["date"]
     hit = tr.merge(data[["date", "symbol", "pos60", "ret_20", "dd_hi60"]],
                    on=["date", "symbol"], how="left")
-    # 成交行的特征取进场日（entry_date）更贴切: 先试 entry_date 再回退信号日
-    ed = data.rename(columns={"date": "entry_date"})[
-        ["entry_date", "symbol", "pos60", "ret_20", "dd_hi60"]]
+    # 成交行的特征取进场日（entry_date）更贴切: 数据集自带 entry_date 列, 直接用
+    ed = data[["entry_date", "symbol", "pos60", "ret_20", "dd_hi60"]]
     hit2 = tr.merge(ed, on=["entry_date", "symbol"], how="left",
                     suffixes=("", "_e"))
     for c in ("pos60", "ret_20", "dd_hi60"):
@@ -82,8 +87,9 @@ def main(trades_path=None):
     r20 = pd.to_numeric(hit2["ret_20"], errors="coerce")
     out["pos_cap_theory"] = dict(
         pos60_gt_090=round(float((p60 > 0.90).mean()), 4) if p60.notna().any() else None,
-        ret20_gt_040=round(float((r20 > 0.40).mean()), 4) if r20.notna().any() else None,
-        either=round(float(((p60 > 0.90) | (r20 > 0.40)).mean()), 4)
+        # ret_20 为百分数(40 = 涨 40%), pos60 为 0~1 分位
+        ret20_gt_40pct=round(float((r20 > 40.0).mean()), 4) if r20.notna().any() else None,
+        either=round(float(((p60 > 0.90) | (r20 > 40.0)).mean()), 4)
         if p60.notna().any() else None)
     print(json.dumps(out, ensure_ascii=False, indent=1))
 

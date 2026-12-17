@@ -193,12 +193,12 @@ class TestSimT1(unittest.TestCase):
                         entry_open=10.0, exit_price=11.0, max_ret=0.2,
                         entry_date="2020-01-02", exit_date="2020-01-07",
                         ret_20=r20, pos60=p60)
-        rows = [_row("s0", 0.1, 0.5), _row("s1", 0.5, 0.5), _row("s2", 0.1, 0.95)]
+        rows = [_row("s0", 10.0, 0.5), _row("s1", 50.0, 0.5), _row("s2", 10.0, 0.95)]
         df = pd.DataFrame(rows)
         oos = df[["date", "symbol"]].copy()
         oos["score"] = [3.0, 2.0, 1.0]
         with mock.patch.object(config, "POS_CAP", 1.0), \
-             mock.patch.object(config, "POS_CAP_RET20", 0.40), \
+             mock.patch.object(config, "POS_CAP_RET20", 40.0), \
              mock.patch.object(config, "POS_CAP_POS60", 0.90):
             ctx = sim._load_ctx(data=df, oos=oos, bars={})
         self.assertEqual(ctx["pos_cap"]["total"], 2)

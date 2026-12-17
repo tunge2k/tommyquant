@@ -334,6 +334,8 @@ FIN_PROFIT_YOY_HIGH = 30.0     # 利润同比高于该值(%)且 OCF 为负 → �
 # =====================================================================
 # 阶段二: 高位票买入过滤（只作用于 sim 进场候选, 不碰训练/标签）。
 # POS_CAP>0 开启: T 日 ret_20 > POS_CAP_RET20 或 pos60 > POS_CAP_POS60 的候选剔除。
+# 注意: 数据集 ret_20 单位为百分数(40 = 涨 40%), pos60 为 0~1 分位。
+POS_CAP_RET20 = float(os.environ.get("ZT_ML_POS_CAP_RET20", "40.0"))
 POS_CAP = float(os.environ.get("ZT_ML_POS_CAP", "0"))
 POS_CAP_RET20 = float(os.environ.get("ZT_ML_POS_CAP_RET20", "0.40"))
 POS_CAP_POS60 = float(os.environ.get("ZT_ML_POS_CAP_POS60", "0.90"))
