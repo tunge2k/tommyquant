@@ -300,6 +300,13 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(config.POS_CAP, 0.0)
         self.assertEqual(config.LABEL_VARIANT, "none")
 
+    def test_pos_cap_ret20_default_no_mock(self):
+        # 验收评论 2026-12-17: 不用 mock 注入, 直接断言模块真实默认值。
+        # 此前 config 里 POS_CAP_RET20 被赋值两次(40.0 后被 0.40 覆盖),
+        # mock 测试全绿也测不出——数据集 ret_20 是百分数, 阈值必须 >1.0。
+        self.assertEqual(config.POS_CAP_RET20, 40.0)
+        self.assertGreater(config.POS_CAP_RET20, 1.0)
+
     def test_meta_written_ver(self):
         # build 的 meta 写入必须带 label_variant 与顺延统计字段（源码级契约）
         import inspect

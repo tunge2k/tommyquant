@@ -337,7 +337,6 @@ FIN_PROFIT_YOY_HIGH = 30.0     # 利润同比高于该值(%)且 OCF 为负 → �
 # 注意: 数据集 ret_20 单位为百分数(40 = 涨 40%), pos60 为 0~1 分位。
 POS_CAP_RET20 = float(os.environ.get("ZT_ML_POS_CAP_RET20", "40.0"))
 POS_CAP = float(os.environ.get("ZT_ML_POS_CAP", "0"))
-POS_CAP_RET20 = float(os.environ.get("ZT_ML_POS_CAP_RET20", "0.40"))
 POS_CAP_POS60 = float(os.environ.get("ZT_ML_POS_CAP_POS60", "0.90"))
 # 阶段三: 标签变体（build 产出对应 target 列, train 的 _make_target 选用;
 # 与 #18 的截面目标并列, 默认 demean 基线不变）
