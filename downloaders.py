@@ -125,6 +125,17 @@ def _tickplus_token() -> str:
     return tok
 
 
+def _tp_err_reason(resp) -> str:
+    """TickPlus 非列表响应的可读原因 (issue #23 P2.4: 不掩盖异常, 且脱敏 token)"""
+    import re as _re
+    if isinstance(resp, dict):
+        txt = f"code={resp.get('code')} " \
+              f"{resp.get('message') or resp.get('msg') or ''}".strip()
+    else:
+        txt = f"返回类型 {type(resp).__name__}"
+    return _re.sub(r"token\s*[=：:]\s*[0-9A-Za-z_\-]+", "token=***", txt, flags=_re.I)[:200]
+
+
 def tickplus_update_daily(trade_date: str, kind: str = "etf",
                           only: set | None = None) -> int:
     """TickPlus 按日全市场日线一次拉取 (盘后增量接口), 返回写入行数
@@ -144,6 +155,11 @@ def tickplus_update_daily(trade_date: str, kind: str = "etf",
         _note_dl_error(f"tickplus-{kind}", e)
         return 0
     if not rows:
+        return 0
+    # 接口被拒时 SDK 不抛异常, 而是原样返回 {'code': -1, 'message': ..., 'data': None};
+    # 直接迭代会取到 dict 的键 (str) → 'str' object has no attribute 'get'
+    if not isinstance(rows, list):
+        _note_dl_error(f"tickplus-{kind}", RuntimeError(_tp_err_reason(rows)))
         return 0
     buckets: dict[str, list] = {}
     for r in rows:

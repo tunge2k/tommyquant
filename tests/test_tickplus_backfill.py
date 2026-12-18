@@ -2,7 +2,7 @@
 
 覆盖:
   1. tickplus_update_daily: 量纲换算 (手→股)、代码→symbol 映射、only 过滤、坏行跳过
-  2. 无 token / 接口异常 → 返回 0, 不写库
+  2. 无 token / 接口异常 / 接口返回错误 dict → 返回 0, 不写库
   3. _tickplus_fill_small_gaps: 小缺口按日期调用、大缺口跳过、无缺口返回 0
   4. ensure_bars: bulk 补齐后重新规划, 不再走逐只路径; bulk 为 0 时走原路径
 
@@ -100,6 +100,39 @@ class TestTickplusUpdateDaily(unittest.TestCase):
                 mock.patch.object(ds, "upsert_bars_batch") as m_up:
             self.assertEqual(ds.tickplus_update_daily("2026-12-01", "etf"), 0)
             m_up.assert_not_called()
+
+    def test_error_dict_response_returns_zero(self):
+        """issue #23: 接口被拒时 SDK 返回错误 dict 而非抛异常。
+
+        旧代码直接 `for r in rows` 会迭代到 dict 的键 (str), 崩在
+        `'str' object has no attribute 'get'`, 整个 daily_bar 任务失败。
+        """
+        resp = {"code": -1, "message": "token=abcdef123456,无该接口请求权限。",
+                "data": None}
+        with mock.patch.dict(os.environ, {"TICKPLUS_TOKEN": "t"}), \
+                mock.patch("tickplus.scripts.api.BasicApi.getUpdateDayKline",
+                           return_value=resp), \
+                mock.patch.object(ds, "upsert_bars_batch") as m_up:
+            self.assertEqual(ds.tickplus_update_daily("2026-12-01", "etf"), 0)
+            m_up.assert_not_called()
+
+    def test_str_response_returns_zero(self):
+        """返回字符串同样降级为 0, 不崩"""
+        with mock.patch.dict(os.environ, {"TICKPLUS_TOKEN": "t"}), \
+                mock.patch("tickplus.scripts.api.BasicApi.getUpdateDayKline",
+                           return_value="internal error"), \
+                mock.patch.object(ds, "upsert_bars_batch") as m_up:
+            self.assertEqual(ds.tickplus_update_daily("2026-12-01", "etf"), 0)
+            m_up.assert_not_called()
+
+    def test_err_reason_redacts_token(self):
+        """可读原因保留 code/message, 但 token 必须脱敏 (issue #23 验收 7)"""
+        r = downloaders._tp_err_reason(
+            {"code": -1, "message": "token=a2d5ee87f608,无该接口请求权限。"})
+        self.assertIn("code=-1", r)
+        self.assertIn("无该接口请求权限", r)
+        self.assertIn("token=***", r)
+        self.assertNotIn("a2d5ee87f608", r)
 
 
 class TestTickplusFillSmallGaps(unittest.TestCase):

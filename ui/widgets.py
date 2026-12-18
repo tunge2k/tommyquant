@@ -128,7 +128,7 @@ def _render_top_nav(cur_page: str, subtitle: str = None, cfg_toggle=None):
             st.caption(subtitle)
     if cfg_toggle:
         with cols[1]:
-            if st.button("⚙️ 设置", key="top_cfg", use_container_width=False):
+            if st.button("⚙️ 设置", key="top_cfg"):
                 cfg_toggle()
     st.markdown("---")
 
