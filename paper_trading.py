@@ -119,7 +119,8 @@ def get_current_fee() -> dict:
     """当前「参数设置 · 交易成本」快照 (与回测共用同一套键)"""
     get = data_store.get_setting
     return {
-        "commission_rate": float(get("cost_commission_rate", 0.0001154)),
+        # issue #23 P2.1: 兜底默认对齐 app_settings 真实值(万9), 不再用旧万1.154
+        "commission_rate": float(get("cost_commission_rate", 0.0009)),
         "commission_min": float(get("cost_commission_min", 1.0)),
         "etf_commission_rate": float(get("cost_etf_commission_rate", 0.0001)),
         "etf_commission_min": float(get("cost_etf_commission_min", 0.2)),

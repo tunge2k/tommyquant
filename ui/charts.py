@@ -183,7 +183,7 @@ def _chart_equity(m):
         yaxis=dict(showgrid=True, gridcolor="rgba(0,229,255,0.08)", showline=False, zeroline=False,
                    tickfont=dict(size=10, color="#c0cbe8")),
     )
-    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+    st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
 
 
 def _chart_drawdown(m):
@@ -210,7 +210,7 @@ def _chart_drawdown(m):
         yaxis=dict(showgrid=True, gridcolor="rgba(0,229,255,0.08)", showline=False, zeroline=False,
                    tickfont=dict(size=10, color="#c0cbe8"), tickformat=".1f"),
     )
-    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+    st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
 
 
 def _chart_daily(m):
@@ -239,7 +239,7 @@ def _chart_daily(m):
                    zerolinecolor="#e8ecf1", zerolinewidth=1,
                    tickfont=dict(size=10, color="#94a3b8"), tickformat=".1f"),
     )
-    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+    st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
 
 
 # ==================== 参数稳健性 / 滚动样本外 ====================

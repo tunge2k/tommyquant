@@ -134,6 +134,102 @@ def _pct(v, nd=2):
         return "-"
 
 
+# =====================================================================
+# issue #23: 展示层纯函数（主KPI同源选择 / 口径徽标 / best 回填 / 产物派生）
+# 与 streamlit 解耦, 便于单测; 全部只读, 不改任何研究产物。
+# =====================================================================
+
+def _tag_of(res_name: str) -> str:
+    """从结果文件名派生 tag 后缀(含前导下划线):
+    ml_tb_result_w10_u20_d10_triple_v2.json -> _w10_u20_d10_triple_v2;
+    ml_tb_result.json -> ''。与 zt_ml_tb.config._SFX 同构。"""
+    if res_name.startswith("ml_tb_result") and res_name.endswith(".json"):
+        return res_name[len("ml_tb_result"):-len(".json")]
+    return ""
+
+
+def _artifact_name(res_name: str, base: str, extra: str = "", ext: str = ".json") -> str:
+    """issue #23 P0-4: 按当前结果文件的 tag 派生同名同 tag 的实验产物文件名
+    (净值/CV/roll)。结果带 tag 时绝不回退无后缀旧文件——跨实验串数根因。"""
+    return f"{base}{_tag_of(res_name)}{extra}{ext}"
+
+
+def _pick_main_result(cands: list) -> str:
+    """issue #23 P0-1: 主 KPI 来源选择。cands=[(name, res)] 按 mtime 新→旧。
+    优先最新 mode=walk_forward（与 zt_ml_auto 当前评估口径一致）;
+    无 wf 时取最近一个有完整组合回测的; 全都没有则退回最新一个文件。"""
+    wf = [n for n, r in cands if (r or {}).get("mode") == "walk_forward"]
+    if wf:
+        return wf[0]
+    done = [n for n, r in cands if _has_sim(r)]
+    if done:
+        return done[0]
+    return cands[0][0] if cands else ""
+
+
+def _is_archived(res: dict) -> bool:
+    """75/25 旧口径结果: 不得无标注冒充「当前模型」, 展示时须打历史归档标"""
+    return (res or {}).get("mode") == "holdout_75_25"
+
+
+def _caliber_badge(res: dict, res_name: str, sim: dict) -> dict:
+    """issue #23 P0-1: 口径徽标字段, 全部取自同一结果 JSON;
+    旧结果缺 label_logic_ver/fill_mode 时回退 research.zt_ml_tb.config 现值。"""
+    llv = res.get("label_logic_ver")
+    fm = res.get("fill_mode") or sim.get("fill_mode")
+    if llv is None or fm is None:
+        try:
+            from research.zt_ml_tb import config as _cfg
+            llv = llv if llv is not None else _cfg.LABEL_LOGIC_VER
+            fm = fm if fm is not None else _cfg.FILL_MODE
+        except Exception:
+            pass
+    return dict(mode=res.get("mode") or "-", phase=res.get("phase") or "-",
+                cost=res.get("cost"), cost_source=res.get("cost_source"),
+                fill_mode=fm, label_logic_ver=llv, file=res_name)
+
+
+def _same_val(a, b) -> bool:
+    """口径字段等值比较: 数值按浮点容差, 其余按字符串"""
+    try:
+        return abs(float(a) - float(b)) < 1e-12
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _backfill_best(bm: dict, r_json: dict) -> dict:
+    """issue #23 P0-3: 旧 ml_tb_auto.json.best 缺 cost/cost_source/fill_mode 时,
+    从其指向的结果 JSON 回填（r_json 为 None/空 时原样返回）。返回新 dict, 不改入参。"""
+    out = dict(bm or {})
+    src = r_json or {}
+    sim = src.get("sim") or src.get("sim_gated") or {}
+    for k in ("cost", "cost_source"):
+        if out.get(k) is None and src.get(k) is not None:
+            out[k] = src.get(k)
+    if out.get("fill_mode") is None:
+        fm = sim.get("fill_mode") or src.get("fill_mode")
+        if fm is not None:
+            out["fill_mode"] = fm
+    return out
+
+
+def _caliber_diff(bm: dict, res: dict, sim: dict) -> list:
+    """issue #23 P0-3: 回填后 best 与当前结果的口径差异清单（空=一致可比）。
+    两侧都为 None 的字段不比较; 不一致时返回具体差异值供界面展示, 不再静默隐藏。"""
+    diffs = []
+    pairs = (("cost", bm.get("cost"), res.get("cost")),
+             ("cost_source", bm.get("cost_source"), res.get("cost_source")),
+             ("fill_mode", bm.get("fill_mode"),
+              sim.get("fill_mode") or res.get("fill_mode")))
+    for k, a, b in pairs:
+        if a is None and b is None:
+            continue
+        if not _same_val(a, b):
+            diffs.append(f"{k}: best={a if a is not None else '-'} vs "
+                         f"当前={b if b is not None else '-'}")
+    return diffs
+
+
 def render(lang: str = "zh"):
     zh = lang == "zh"
 
@@ -154,8 +250,41 @@ def render(lang: str = "zh"):
         return df.rename(columns=HDR_CN) if zh else df
 
     st.title(T("🧪 ML 训练监控", "🧪 ML Training Monitor"))
-    st.caption(T("前 75% 时间训练 · 后 25% 回测 · 三重障碍 +5%/−3%/5 日 · 主板非 ST",
-                 "75% train / 25% OOS · triple barrier +5%/−3%/5d · main-board non-ST"))
+
+    # issue #23 P0-1: 先确定主 KPI 来源再渲染说明文案/徽标, 保证口径文字与下方数值同源。
+    # 主来源优先最新 walk_forward 结果(与 zt_ml_auto 当前评估口径一致), 不再无条件
+    # 优先 ml_tb_champion.json 的旧 holdout 归档。
+    auto = _load("ml_tb_auto.json") or {}
+    champ = _load("ml_tb_champion.json") or {}
+    champ_file = champ.get("file") if champ else ""
+    names = _result_names()
+    cands = []
+    for n in names[:12]:            # 只探测最近 12 个结果, 避免整目录全量读盘
+        r = _load(n)
+        if r:
+            cands.append((n, r))
+    res_name = _pick_main_result(cands) or "ml_tb_result.json"
+    res = next((r for n, r in cands if n == res_name), None) or _load(res_name) or {}
+    sim = res.get("sim_gated") or res.get("sim") or {}
+
+    # issue #23 P1: 页首口径说明改为 walk-forward 实况, 数值从当前结果/config 动态取
+    _w = res.get("window")
+    _bdg = _caliber_badge(res, res_name, sim)
+    try:
+        from research.zt_ml_tb import config as _zcfg
+        _fy = res.get("first_test_year") or _zcfg.FIRST_TEST_YEAR
+    except Exception:
+        _fy = res.get("first_test_year") or "-"
+    _sell_to = f"T+{int(_w) + 1}" if isinstance(_w, (int, float)) else "T+W+1"
+    st.caption(T(
+        f"walk-forward 年度样本外（{_fy} 起, 排除不完整年） · 标签口径 "
+        f"LABEL_LOGIC_VER={_bdg['label_logic_ver']} · "
+        f"UP {_pct(res.get('up'), 0)} / DN {_pct(res.get('dn'), 0)} / "
+        f"W={_w if _w is not None else '-'}（可卖日 T+2~{_sell_to}） · 主板非 ST",
+        f"Walk-forward yearly OOS (since {_fy}, incomplete years excluded) · "
+        f"LABEL_LOGIC_VER={_bdg['label_logic_ver']} · "
+        f"UP {_pct(res.get('up'), 0)} / DN {_pct(res.get('dn'), 0)} / "
+        f"W={_w if _w is not None else '-'} · main-board non-ST"))
     # 用户反馈: metric 数值字体偏大占空间 → 缩小本页指标卡字号（仅作用于 stMetric）
     st.markdown(
         "<style>.stMetric [data-testid='stMetricValue']{font-size:1.15rem;}"
@@ -244,115 +373,145 @@ def render(lang: str = "zh"):
                              f"Last error: {auto['last_error']} (auto retry)"))
 
     _live_progress()
-    auto = _load("ml_tb_auto.json") or {}
 
-    champ = _load("ml_tb_champion.json") or {}
-    champ_file = champ.get("file") if champ else ""
-    names = _result_names()
     latest = names[0] if names else ""
+    if names and not _has_sim(res):
+        st.info(T("最新训练已完成，正在跑组合模拟，结果出来后本页自动更新。",
+                  "Training finished, simulation running. This page updates when done."))
 
-    if champ_file:
-        # 冠军模式: 页面主指标永远展示“已保留模型”, 差的新实验只作为对比信息
-        res_name = champ_file
-        res = _load(res_name) or {}
-        if not res:
-            res_name = latest or res_name
-            res = _load(res_name) or {}
-        sim = res.get("sim_gated") or res.get("sim") or {}
-        # 2026-12-09 修正: 不再用冠军的 daily_mean_ret 覆盖当前 sim ——
-        # 旧实现导致「日均收益(扣费)」取冠军(旧数据)而「零成本」取当前运行,
-        # 出现扣费 > 零成本的假象。扣费/零成本/目标/距目标四项均改为同源当前 sim。
-        # issue #7 任务4: 口径分离 —— alpha 冠军(选股口径)与收益最优(扣费口径)分两张卡,
-        # 不再用「收益更高且回撤更低才替换」的错误文案（冠军实际按 alpha_score 排序）
-        cA, cB = st.columns(2)
-        with cA:
-            st.markdown(T("**🏆 alpha 冠军（选股口径）**", "**🏆 Alpha champion (selection)**"))
+    # ---- issue #23 P0-2: 选股口径卡与组合口径卡分离 ----
+    # alpha 冠军只展示选股指标(alpha_score/Top5超额/IC_IR), 组合卡只展示回测指标,
+    # 各自标注口径与来源, 消除「-0.6076 与 +26.63% 并列无解释」的误读
+    cA, cB = st.columns(2)
+    with cA:
+        st.markdown(T("**🏆 alpha 冠军（选股口径 · 验证区间）**",
+                      "**🏆 Alpha champion (selection · validation)**"))
+        if champ:
             st.caption(T(
-                f"{champ.get('label') or '-'} · {res_name} · "
-                f"{champ.get('saved_at') or _mtime(res_name)} · "
+                f"{champ.get('label') or '-'} · 来源 {champ_file or '-'} · "
+                f"{champ.get('saved_at') or (_mtime(champ_file) if champ_file else '-')} · "
                 f"alpha_score {champ.get('alpha_score', '-')} · "
                 f"Top5超额 {_pct(champ.get('top5_excess_mean'), 3)} · "
-                f"IC_IR {champ.get('alpha_ic_ir', '-')}\n"
-                f"按 alpha_score 排序，与扣费后收益无关",
-                f"{champ.get('label') or '-'} · {res_name} · "
-                f"{champ.get('saved_at') or _mtime(res_name)} · "
+                f"IC_IR {champ.get('alpha_ic_ir', '-')}",
+                f"{champ.get('label') or '-'} · source {champ_file or '-'} · "
+                f"{champ.get('saved_at') or '-'} · "
                 f"alpha_score {champ.get('alpha_score', '-')} · "
                 f"Top5 excess {_pct(champ.get('top5_excess_mean'), 3)} · "
-                f"IC_IR {champ.get('alpha_ic_ir', '-')}\n"
-                f"Ranked by alpha_score, not net return"))
-        with cB:
-            bm = (auto or {}).get("best") or {}
-            st.markdown(T("**💰 收益最优模型（扣费口径）**", "**💰 Best net-return model**"))
-            # 口径守卫(2026-12-16): best 行来自旧成本/成交口径时 (cost/fill_mode
-            # 与当前冠军结果不一致) 展示只会误导 —— 跨口径的 41% 不是当前模型
-            # 可达的水平。口径一致才展示数字; 否则隐藏, 新口径实验产生新纪录后
-            # 自动恢复, 无需人工清档。
-            comparable = bool(
-                bm and res
-                and (str(bm.get("cost")) if bm.get("cost") is not None else "-")
-                == (str(res.get("cost")) if res.get("cost") is not None else "-")
-                and (bm.get("fill_mode") or "-") == (sim.get("fill_mode") or "-"))
-            if comparable:
+                f"IC_IR {champ.get('alpha_ic_ir', '-')}"))
+            st.caption(T("按 alpha_score 排序的选股口径，与扣费后收益无关；"
+                         "本卡数值不可与下方组合回测指标直接对比",
+                         "Selection-ranked; not comparable with portfolio metrics below"))
+            if champ_file and champ_file != res_name:
+                st.caption(T(f"⚠️ 冠军来源 {champ_file} ≠ 主 KPI 来源 {res_name}（不同结果文件）",
+                             f"Champion source differs from main KPI source ({res_name})"))
+        else:
+            st.caption(T("暂无冠军记录（ml_tb_champion.json 不存在）", "No champion yet"))
+    with cB:
+        st.markdown(T("**💰 收益最优模型（组合口径 · 回测区间 · 扣费后）**",
+                      "**💰 Best net-return model (portfolio · net)**"))
+        bm = (auto or {}).get("best") or {}
+        if bm:
+            # issue #23 P0-3: 旧 best 行缺 cost/cost_source/fill_mode 时先从其指向的
+            # 结果 JSON 回填; 回填后仍不一致才隐藏, 且必须显示具体差异值
+            # (旧实现守卫恒 False → 卡片永久静默隐藏)。
+            _bm_file = bm.get("file") or (
+                f"ml_tb_result_{bm['label']}.json" if bm.get("label") else "")
+            bm = _backfill_best(bm, _load(_bm_file) if _bm_file else None)
+            _diffs = _caliber_diff(bm, res, sim)
+            if not _diffs:
                 st.caption(T(
                     f"{bm.get('label') or '-'} · 年化 {_pct(bm.get('annual_return'))} · "
+                    f"基准 {_pct(bm.get('benchmark_annual'))} · "
+                    f"超额 {_pct(bm.get('excess_annual'))} · "
                     f"回撤 {_pct(bm.get('max_drawdown'))} · "
                     f"日均 {_pct(bm.get('daily_mean_ret'), 3)}/日",
                     f"{bm.get('label') or '-'} · annual {_pct(bm.get('annual_return'))} · "
+                    f"bench {_pct(bm.get('benchmark_annual'))} · "
+                    f"excess {_pct(bm.get('excess_annual'))} · "
                     f"DD {_pct(bm.get('max_drawdown'))} · "
                     f"daily {_pct(bm.get('daily_mean_ret'), 3)}/day"))
+                st.caption(T(
+                    f"口径: cost {bm.get('cost') if bm.get('cost') is not None else '-'}"
+                    f"（{bm.get('cost_source') or '-'}） · "
+                    f"fill_mode {bm.get('fill_mode') or '-'} · 来源 {_bm_file or 'ml_tb_auto.json.best'}",
+                    f"Caliber: cost {bm.get('cost')} ({bm.get('cost_source') or '-'}) · "
+                    f"fill {bm.get('fill_mode') or '-'} · source {_bm_file or 'auto.best'}"))
             else:
                 st.caption(T(
-                    "历史收益最优记录因成本/成交口径变更已隐藏（跨口径不可比），"
-                    "待新口径实验产生新纪录后自动恢复",
-                    "Historical best-return record hidden after cost/fill-mode "
-                    "change (not comparable); returns automatically once a new "
-                    "record is produced under the current regime"))
-        if latest and latest != res_name:
-            lres = _load(latest) or {}
-            lsim = lres.get("sim_gated") or lres.get("sim") or {}
-            if lsim:
-                st.caption(T(
-                    f"本轮最新实验: {latest} · {_mtime(latest)} · "
-                    f"日均 {_pct(lsim.get('daily_mean_ret'), 3)} · "
-                    f"回撤 {_pct(lsim.get('max_drawdown'))}（未超越冠军即丢弃）",
-                    f"Latest experiment: {latest} · {_mtime(latest)} · "
-                    f"daily {_pct(lsim.get('daily_mean_ret'), 3)} · "
-                    f"DD {_pct(lsim.get('max_drawdown'))} (discarded if not better)"))
-    else:
-        res_name = latest or "ml_tb_result.json"
-        res = _load(res_name) or {}
-        if names and not _has_sim(res):
-            # 最新训练已完成但 sim 还没跑完: 回退到最近一次完整回测, 避免整屏 "-" 像卡死
-            done = [n for n in names if _has_sim(_load(n) or {})]
-            if done:
-                st.info(T(
-                    f"最新训练 {res_name}（{_mtime(res_name)}）已完成，组合模拟尚未结束；"
-                    f"下方先显示最近一次完整回测 {done[0]}（{_mtime(done[0])}）。",
-                    f"Latest run {res_name} ({_mtime(res_name)}) finished training, "
-                    f"simulation still pending; showing the last completed result "
-                    f"{done[0]} ({_mtime(done[0])})."))
-                res_name = done[0]
-                res = _load(res_name) or {}
-            else:
-                st.info(T("最新训练已完成，正在跑组合模拟，结果出来后本页自动更新。",
-                          "Training finished, simulation running. This page updates when done."))
-        sim = res.get("sim_gated") or res.get("sim") or {}
-        if res:
-            st.caption(T(f"结果文件: {res_name} · {_mtime(res_name)}",
-                         f"Result file: {res_name} · {_mtime(res_name)}"))
+                    "历史收益最优记录与当前口径不可比，已隐藏。差异: " + "；".join(_diffs)
+                    + "。待新口径实验产生新纪录后自动恢复",
+                    "Historical best hidden, caliber mismatch: " + " / ".join(_diffs)))
+        else:
+            st.caption(T("暂无收益最优记录", "No best-return record yet"))
+    # issue #23 P2.2: DSR/PBO 多重检验结论 —— 最高 DSR 不达标时明确「无达标模型」,
+    # 防止 best 卡的年化数字被当成可交付收益
+    dsr = _load("ml_dsr_pbo.json") or {}
+    if dsr:
+        _top0 = (dsr.get("top") or [{}])[0]
+        _d0 = _top0.get("dsr")
+        _tgt = dsr.get("dsr_target", 0.95)
+        try:
+            _pass = _d0 is not None and float(_d0) >= float(_tgt)
+        except (TypeError, ValueError):
+            _pass = False
+        if _pass:
+            st.success(T(f"DSR/PBO: {dsr.get('n_trials', '-')} 次试验最高 DSR {_d0} ≥ {_tgt}",
+                         f"Max DSR {_d0} >= {_tgt}"))
+        else:
+            st.warning(T(
+                f"DSR/PBO: {dsr.get('n_trials', '-')} 次试验后最高 DSR "
+                f"{_d0 if _d0 is not None else '-'} < 目标 {_tgt} → "
+                f"当前无达标模型，上方年化数字不构成可交付收益",
+                f"Max DSR {_d0} < {_tgt} → no production-ready model"))
+    if latest and latest != res_name:
+        lres = dict(cands).get(latest) or _load(latest) or {}
+        lsim = lres.get("sim_gated") or lres.get("sim") or {}
+        if lsim:
+            st.caption(T(
+                f"本轮最新实验: {latest} · {_mtime(latest)} · "
+                f"日均 {_pct(lsim.get('daily_mean_ret'), 3)} · "
+                f"回撤 {_pct(lsim.get('max_drawdown'))}（未超越冠军即丢弃）",
+                f"Latest experiment: {latest} · {_mtime(latest)} · "
+                f"daily {_pct(lsim.get('daily_mean_ret'), 3)} · "
+                f"DD {_pct(lsim.get('max_drawdown'))} (discarded if not better)"))
+
+    # ---- issue #23 P0-1: 单行口径徽标, mode/phase/cost/fill_mode/label_logic_ver/
+    # 文件名/时间全部取自同一结果 JSON(_caliber_badge), 与下方 13 项 KPI 同源 ----
+    if _is_archived(res):
+        st.error(T("⛔ 历史归档 · 非现状: 下方主 KPI 来自 75/25 旧口径结果"
+                   "（mode=holdout_75_25），产生新的 walk-forward 结果后自动替换",
+                   "Archived 75/25 result — not the current model"))
+    st.caption(T(
+        f"🏷 口径徽标（与下方 KPI 同源）: mode={_bdg['mode']} · phase={_bdg['phase']} · "
+        f"cost={_bdg['cost'] if _bdg['cost'] is not None else '-'}"
+        f"（{_bdg['cost_source'] or '-'}） · fill_mode={_bdg['fill_mode'] or '-'} · "
+        f"label_logic_ver={_bdg['label_logic_ver'] if _bdg['label_logic_ver'] is not None else '-'} · "
+        f"{res_name} · {res.get('saved_at') or _mtime(res_name)}",
+        f"Caliber badge (same source as KPIs): mode={_bdg['mode']} · phase={_bdg['phase']} · "
+        f"cost={_bdg['cost']} ({_bdg['cost_source'] or '-'}) · fill={_bdg['fill_mode']} · "
+        f"label_logic_ver={_bdg['label_logic_ver']} · {res_name} · "
+        f"{res.get('saved_at') or _mtime(res_name)}"))
     split = res.get("split", {})
     if split:
         _ph = split.get("phase") or "holdout"
         st.caption(T(f"[{_ph}] 训练截止 {split.get('train_end')} / 回测起点 {split.get('test_start')}",
                      f"[{_ph}] train end {split.get('train_end')} / OOS start {split.get('test_start')}"))
-    # 成交口径提示: barrier=理想障碍价成交(乐观), close=触发日收盘成交(保守, 当前生产默认)
-    _fm = sim.get("fill_mode")
+    # issue #23 P1: 成交口径提示从 config.FILL_MODE 动态生成——barrier 为生产默认,
+    # close/next_open 已废弃; 不再把 close 写死成「当前生产默认」
+    _fm = sim.get("fill_mode") or res.get("fill_mode")
+    try:
+        from research.zt_ml_tb import config as _zcfg2
+        _fm = _fm or _zcfg2.FILL_MODE
+        _prod_fm = _zcfg2.FILL_MODE
+    except Exception:
+        _prod_fm = "barrier"
     if _fm:
-        _fm_txt = {"barrier": "障碍价成交（理想化口径，收益偏乐观）",
-                   "close": "触发日收盘成交（保守口径，当前生产默认）",
-                   "next_open": "次日开盘成交（最保守口径）"}.get(_fm, _fm)
-        st.caption(T(f"成交口径: {_fm_txt}",
-                     f"Fill assumption: {_fm}"))
+        _fm_txt = {"barrier": "障碍价成交（触发价即成交）",
+                   "close": "触发日收盘成交",
+                   "next_open": "次日开盘成交"}.get(_fm, _fm)
+        _fm_tag = "当前生产默认" if _fm == _prod_fm else "已废弃口径，非生产默认"
+        st.caption(T(f"成交口径: {_fm_txt}（{_fm_tag}）",
+                     f"Fill assumption: {_fm} ({_fm_tag})"))
 
     if not res:
         st.warning(T("暂无训练结果。请先在容器内运行：",
@@ -403,7 +562,10 @@ def render(lang: str = "zh"):
     ])
 
     with tab1:
-        eq_name = sim.get("equity_file") or "ml_tb_equity_gated.csv"
+        # issue #23 P0-4: 净值文件按当前结果 tag 派生 (ml_tb_equity{_SFX}_gated.csv),
+        # 缺失只提示「当前实验无此产物」, 绝不回退无后缀旧文件
+        eq_name = sim.get("equity_file") or _artifact_name(
+            res_name, "ml_tb_equity", "_gated", ".csv")
         eq = _load(eq_name)
         if eq is not None and {"date", "equity"}.issubset(eq.columns):
             import plotly.graph_objects as go
@@ -415,9 +577,10 @@ def render(lang: str = "zh"):
             fig.update_layout(height=340, margin=dict(l=10, r=10, t=20, b=10),
                               yaxis_title=T("净值", "Equity"), xaxis_title="",
                               yaxis_type="log" if logsc else "linear")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
         else:
-            st.info(T("尚未生成净值曲线（先运行 sim）。", "Equity not generated yet."))
+            st.info(T(f"当前实验无净值产物（{eq_name} 不存在），先运行 sim 后刷新。",
+                      f"No equity artifact for this experiment ({eq_name})."))
 
     with tab2:
         per_year = sim.get("per_year") or {}
@@ -426,10 +589,11 @@ def render(lang: str = "zh"):
                      "收益" if zh else "Return": v.get("ret"),
                      "最大回撤" if zh else "MaxDD": v.get("mdd")}
                     for y, v in per_year.items()]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
         years = res.get("years") or {}
         if not years:
-            roll = _load("ml_tb_roll.json") or {}
+            # issue #23 P0-4: roll 产物同 tag 派生, 不回退旧 ml_tb_roll.json
+            roll = _load(_artifact_name(res_name, "ml_tb_roll")) or {}
             years = {b.get("block"): b for b in roll.get("blocks", [])}
         if years:
             rows = [{"期" if zh else "Period": k,
@@ -438,7 +602,7 @@ def render(lang: str = "zh"):
                      "Top5涨停率" if zh else "Top5 limit": v.get("top5_limit"),
                      "全市场涨停率" if zh else "Univ limit": v.get("univ_limit")}
                     for k, v in years.items()]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
     with tab3:
         tname = _trades_for(res_name, sim)
@@ -480,7 +644,7 @@ def render(lang: str = "zh"):
                                 "shares", "notional", "pnl", "ret", "hold",
                                 "reason", "score") if c in v.columns]
             st.dataframe(_cn(v[cols].sort_values(["entry", "exit"])),
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
             if "reason" in v.columns and len(v):
                 st.caption(T("按离场原因汇总", "Summary by exit reason"))
                 grp = v.groupby("reason").agg(
@@ -488,7 +652,7 @@ def render(lang: str = "zh"):
                     总盈亏=("pnl", "sum")).reset_index()
                 grp["平均收益"] = grp["平均收益"].map(lambda x: f"{x * 100:+.2f}%")
                 grp["总盈亏"] = grp["总盈亏"].map(lambda x: f"{x:,.0f}")
-                st.dataframe(_cn(grp), use_container_width=True, hide_index=True)
+                st.dataframe(_cn(grp), width="stretch", hide_index=True)
 
     with tab7:
         # issue #8: 买卖双向流水（每行带 side）, 数据来自结果 JSON 的 sim.flows
@@ -516,7 +680,7 @@ def render(lang: str = "zh"):
             v = v.sort_values(["date", "sym", "side"])[cols]
             if zh:  # 方向取值也一并中文化, 表头由 _cn 统一映射
                 v = v.assign(side=v["side"].map({"buy": "买入", "sell": "卖出"}))
-            st.dataframe(_cn(v), use_container_width=True, hide_index=True)
+            st.dataframe(_cn(v), width="stretch", hide_index=True)
 
     with tab4:
         overall = res.get("overall") or {}
@@ -524,24 +688,31 @@ def render(lang: str = "zh"):
             st.json(overall)
         imp = res.get("importance") or []
         if not imp:
-            imp = (_load("ml_tb_roll.json") or {}).get("importance") or []
+            imp = (_load(_artifact_name(res_name, "ml_tb_roll")) or {}).get("importance") or []
         if imp:
             d = pd.DataFrame(imp)
             st.bar_chart(d.set_index("name")["gain"], height=320)
         ev = res.get("event_study") or []
         if ev:
-            st.caption(T("单因子区分「未来 5 日出现涨停」的能力（全样本抽样）",
-                         "Single-factor AUC for a limit-up within next 5 days"))
-            st.dataframe(pd.DataFrame(ev), use_container_width=True, hide_index=True)
+            # issue #23 P1: VER=4 标签窗口为 T+1~T+W+1, 天数按当前结果 WINDOW 动态生成
+            _ev_days = (int(_w) + 1) if isinstance(_w, (int, float)) else "W+1"
+            st.caption(T(f"单因子区分「未来 {_ev_days} 日出现涨停」的能力（全样本抽样）",
+                         f"Single-factor AUC for a limit-up within next {_ev_days} days"))
+            st.dataframe(pd.DataFrame(ev), width="stretch", hide_index=True)
 
     with tab5:
-        cvres = _load("ml_cv_result.json") or {}
+        # issue #23 P0-4: CV 产物按当前结果 tag 派生 (ml_cv_result{_SFX}.json),
+        # 禁止回退无后缀旧文件（旧口径数据跨实验串数）
+        _cv_name = _artifact_name(res_name, "ml_cv_result")
+        cvres = _load(_cv_name) or {}
         folds = cvres.get("folds") or []
         summ = cvres.get("summary") or {}
-        st.caption(T("训练集内部 Purged 滚动 K 折（时序版交叉验证, 不偷看后 25%）",
-                     "Purged walk-forward CV inside train split (no peeking at OOS 25%)"))
+        # issue #23 P1: 明确「训练段内部」, 不再提 75/25 的 25%
+        st.caption(T("训练段内部 Purged 滚动 K 折（时序版交叉验证, 不触碰留出段）",
+                     "Purged walk-forward CV inside the train window (holdout untouched)"))
         if not folds:
-            st.info(T("尚未生成。运行下方命令后刷新：", "Not generated yet. Run:"))
+            st.info(T(f"当前实验无交叉验证产物（{_cv_name} 不存在）。运行下方命令后刷新：",
+                      f"No CV artifact for this experiment ({_cv_name}). Run:"))
             st.code("docker exec -it tommyquant python -m research.zt_ml_tb cv", language="bash")
         else:
             ic = summ.get("ic") or {}
@@ -561,7 +732,7 @@ def render(lang: str = "zh"):
                      "Top5涨停率" if zh else "Top5 limit": f.get("top5_limit"),
                      "全市场涨停率" if zh else "Univ limit": f.get("univ_limit")}
                     for f in folds]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
     with tab6:
         st.markdown(T("**自动研究循环（未达标就持续调参/重训, 达标才放行生产）**",
@@ -594,8 +765,9 @@ def render(lang: str = "zh"):
                 "> /app/data/zt_research/ml_auto_run.log 2>&1'", language="bash")
         st.caption(T("只看实验计划: python zt_ml_auto.py --plan",
                      "Plan only: python zt_ml_auto.py --plan"))
-        st.markdown(T("**一键重跑（构建→75/25训练→组合模拟）**",
-                      "**Full rerun (build → 75/25 train → sim)**"))
+        # issue #23 P1: 主评估已是 walk-forward 年度 OOS, 不再写 75/25
+        st.markdown(T("**一键重跑（构建→walk-forward 年度 OOS 训练→组合模拟）**",
+                      "**Full rerun (build → walk-forward OOS train → sim)**"))
         st.code("docker exec -it tommyquant python -m research.zt_ml_tb all", language="bash")
         st.markdown(T("**Purged 滚动 K 折（训练集内部调参/稳健性）**",
                       "**Purged walk-forward CV (inside train split)**"))

@@ -93,14 +93,17 @@ class FillEvent(_Event):
 class CostModel:
     """A 股真实交易成本模型
 
-    佣金: 股票万1.154 (最低1元), 场内ETF/LOF 万1 (最低0.2元), 双向
+    佣金: 股票万9 (最低1元), 场内ETF/LOF 万1 (最低0.2元), 双向
     印花税: 0.05%, 仅卖出
     过户费: 0.001%, 双向
     滑点: 0.1% (单边)
     冲击成本: 订单金额/当日成交额 > 5% 时触发
+
+    issue #23 P2.1: 类常量是「兜底默认」, 与 stock.db app_settings 真实费率对齐
+    (万9/0.0009); 回测链路实际费率一律由调用方从 get_cost_params() 传入覆盖。
     """
 
-    COMMISSION_RATE = 0.0001154     # 股票 万1.154
+    COMMISSION_RATE = 0.0009        # 股票 万9 (issue #23: 对齐 app_settings 真实值)
     COMMISSION_MIN = 1.0
     ETF_COMMISSION_RATE = 0.0001    # ETF/LOF 万1
     ETF_COMMISSION_MIN = 0.2

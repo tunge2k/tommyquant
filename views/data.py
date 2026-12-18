@@ -85,7 +85,7 @@ def render():
                                "类型": _alert_cn.get(a["kind"], a["kind"]),
                                "明细": a["detail"], "更新时间": a["updated_at"]}
                               for a in _alerts]),
-                use_container_width=True, hide_index=True)
+                width="stretch", hide_index=True)
             st.caption("口径：启发式 = 单日涨跌幅超 ±25% 判为份额折算（_adjust_fund_splits）；"
                        "权威 = 掘金 share_ratio。漏检只统计事件日已有行情的大幅折算；"
                        "本表仅做校验告警，不改回测推断逻辑。")
@@ -188,7 +188,7 @@ def render():
                     st.caption(f"⏳ {label} · 排队等待中 · {detail}")
     q1, q2 = st.columns([3, 1])
     with q2:
-        if st.button("⚡ 立即补全缺失数据", use_container_width=True, type="primary"):
+        if st.button("⚡ 立即补全缺失数据", width="stretch", type="primary"):
             n = 0
             try:
                 # 去重: pending 与 running 都算「已有任务在做」, 避免重复入队
@@ -248,7 +248,7 @@ def render():
         if tasks:
             df_task = pd.DataFrame(tasks)[["id", "dataset", "status", "progress", "message", "created_at"]]
             df_task.columns = ["ID", "数据集", "状态", "进度", "说明", "创建时间"]
-            st.dataframe(df_task.head(15), use_container_width=True, hide_index=True,
+            st.dataframe(df_task.head(15), width="stretch", hide_index=True,
                          height=_auto_height(min(len(df_task), 15), max_h=380))
         else:
             st.caption("暂无任务。Worker 会在交易日盘后自动补全，策略运行时也会自动提交缺口任务。")
@@ -261,9 +261,9 @@ def render():
             n_map = {"样本200": 200, "样本500": 500, "样本1000": 1000, "全部A股(~5400)": None}
             dl_start = st.text_input("开始日期", "20200101")
             dl_end = st.text_input("结束日期", datetime.now().strftime("%Y%m%d"))
-            dl_btn = st.button("🚀 下载A股", type="primary", use_container_width=True)
-            etf_btn = st.button("🧧 下载全部ETF", use_container_width=True)
-            csv_btn = st.button("📥 导入本地CSV缓存", use_container_width=True)
+            dl_btn = st.button("🚀 下载A股", type="primary", width="stretch")
+            etf_btn = st.button("🧧 下载全部ETF", width="stretch")
+            csv_btn = st.button("📥 导入本地CSV缓存", width="stretch")
 
         with dl_col2:
             if dl_btn:
@@ -316,7 +316,7 @@ def render():
             "FROM download_log ORDER BY updated_at DESC LIMIT 20", conn)
         conn.close()
         if not df_log.empty:
-            st.dataframe(df_log, use_container_width=True, hide_index=True)
+            st.dataframe(df_log, width="stretch", hide_index=True)
         else:
             st.caption("暂无下载记录")
     except Exception as e:
@@ -327,8 +327,8 @@ def render():
 
     news_col1, news_col2 = st.columns([1, 4])
     with news_col1:
-        news_btn = st.button("🔄 立即抓取新闻", type="primary", use_container_width=True)
-        kline_btn = st.button("📈 增量更新K线", use_container_width=True)
+        news_btn = st.button("🔄 立即抓取新闻", type="primary", width="stretch")
+        kline_btn = st.button("📈 增量更新K线", width="stretch")
 
     with news_col2:
         if news_btn:
@@ -354,7 +354,7 @@ def render():
         df_news = pd.DataFrame(news)
         df_news = df_news[["date", "source", "symbol", "title"]]
         df_news.columns = ["日期", "来源", "个股", "标题"]
-        st.dataframe(df_news, use_container_width=True, hide_index=True,
+        st.dataframe(df_news, width="stretch", hide_index=True,
                      height=_auto_height(len(df_news), max_h=400))
     else:
         st.caption("暂无新闻，点击「立即抓取新闻」")
@@ -372,7 +372,7 @@ def render():
                 "成交额": v.get("amount"),
             })
         st.caption(f"共 {len(rt):,} 只标的 · 最新采集 {rt_latest} · 交易时段每 60 秒采样一次")
-        st.dataframe(pd.DataFrame(rt_rows), use_container_width=True, hide_index=True,
+        st.dataframe(pd.DataFrame(rt_rows), width="stretch", hide_index=True,
                      height=_auto_height(len(rt_rows), max_h=360))
     else:
         st.caption("尚无实时快照。交易时段 (9:15-15:05) Worker 会自动采集，无需手动操作。")

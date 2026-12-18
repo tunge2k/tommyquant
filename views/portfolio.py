@@ -80,7 +80,7 @@ def render():
             st.caption("⏱️ 交易时段按实时价成交；选品信号取最近一个已完成日线（盘中即昨日收盘），"
                        "不会用当日尚未产生的收盘价决策。")
 
-        if st.button("🚀 创建模拟账户", type="primary", use_container_width=True):
+        if st.button("🚀 创建模拟账户", type="primary", width="stretch"):
             if _p_strategy.startswith("custom:"):
                 _params.setdefault("weight_fraction", 0.75)
             else:
@@ -138,7 +138,7 @@ def render():
             with _hc2:
                 with st.popover("🗑️", help="删除该模拟账户"):
                     st.caption("删除后不可恢复：持仓与成交记录一并清空")
-                    if st.button("确认删除", key=f"paper_del_{_aid}", use_container_width=True):
+                    if st.button("确认删除", key=f"paper_del_{_aid}", width="stretch"):
                         pt.delete_account(_aid)
                         st.rerun()
             _m1, _m2, _m3, _m4 = st.columns(4)
@@ -182,10 +182,10 @@ def render():
                 # 价格: ETF 3 位小数, 股票 2 位 (行业惯例)
                 _tdf["价格"] = [_fmt_px(_v, _c) for _v, _c in
                                 zip(_tdf["价格"], _tdf["代码"])]
-                st.dataframe(_tdf, use_container_width=True, hide_index=True,
+                st.dataframe(_tdf, width="stretch", hide_index=True,
                              height=_auto_height(len(_tdf), max_h=420))
             else:
                 st.caption("暂无成交记录")
 
 
-# --- 🧪 ML 训练监控 (75/25 训练 · 三重障碍 · 进度可观察) ---
+# --- 🧪 ML 训练监控 (walk-forward 年度 OOS · 进度可观察) ---  issue #23 P1

@@ -157,14 +157,14 @@ class TestFastEngineParity(unittest.TestCase):
 
 
 class TestCostModel(unittest.TestCase):
-    """费率口径: 股票万1.154/1元起, ETF 万1/0.2元起, 印花税仅股票卖出"""
+    """费率口径: 股票万9/1元起(issue #23 P2.1 对齐真实值), ETF 万1/0.2元起, 印花税仅股票卖出"""
 
     def setUp(self):
         self.cm = be.CostModel()
 
     def test_stock_commission(self):
-        # 10 万元买入: 100000 × 0.0001154 = 11.54
-        self.assertAlmostEqual(self.cm.commission_of("sh600000", 100000.0), 11.54)
+        # 10 万元买入: 100000 × 0.0009 = 90 (issue #23: 裸默认对齐 app_settings 万9)
+        self.assertAlmostEqual(self.cm.commission_of("sh600000", 100000.0), 90.0)
         # 小额按最低 1 元收
         self.assertAlmostEqual(self.cm.commission_of("sh600000", 1000.0), 1.0)
 

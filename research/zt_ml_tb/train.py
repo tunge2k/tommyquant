@@ -446,6 +446,7 @@ def train():
                cost=COST, cost_source=config.COST_SOURCE, top_n=TOP_N,
                # issue #23 P0-1: 口径徽标所需字段, 随结果落盘供界面同源读取
                label_logic_ver=config.LABEL_LOGIC_VER, fill_mode=config.FILL_MODE,
+               saved_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                first_test_year=FIRST_TEST_YEAR,
@@ -571,6 +572,7 @@ def holdout():
                cost_source=config.COST_SOURCE, top_n=TOP_N,
                # issue #23 P0-1: 口径徽标字段(同 wf 分支)
                label_logic_ver=config.LABEL_LOGIC_VER, fill_mode=config.FILL_MODE,
+               saved_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,

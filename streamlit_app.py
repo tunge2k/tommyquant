@@ -58,7 +58,7 @@ inject_css()
 with st.sidebar:
     # 品牌区
     brand_text = "托米量化" if lang() == "zh" else "TommyQuant"
-    if st.button(brand_text, key="brand_home", use_container_width=True):
+    if st.button(brand_text, key="brand_home", width="stretch"):
         st.session_state["page"] = "home"
         st.rerun()
     st.caption(t("brand_sub"))

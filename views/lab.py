@@ -29,7 +29,7 @@ def render():
         st.markdown("**🆕 新建策略**")
         _new_opts = ["✍️ 空白骨架"] + _tpl_labels
         _sel = st.selectbox("起始内容", _new_opts, key="lab_newtpl")
-        if st.button("📥 载入并编辑", use_container_width=True, key="lab_loadnew"):
+        if st.button("📥 载入并编辑", width="stretch", key="lab_loadnew"):
             if _sel == "✍️ 空白骨架":
                 _code = custom_strategy.TEMPLATE_BLANK
             else:
@@ -45,21 +45,21 @@ def render():
             _can = _pick != "—"
             _b_edit, _b_copy, _b_del = st.columns(3)
             with _b_edit:
-                if st.button("✏️ 编辑", use_container_width=True, disabled=not _can,
+                if st.button("✏️ 编辑", width="stretch", disabled=not _can,
                              key="lab_load"):
                     _row = custom_strategy.get_strategy(_pick)
                     st.session_state["lab_code"] = _row["code"]
                     st.session_state["lab_name"] = _pick
                     st.rerun()
             with _b_copy:
-                if st.button("📄 复制", use_container_width=True, disabled=not _can,
+                if st.button("📄 复制", width="stretch", disabled=not _can,
                              key="lab_copy"):
                     _row = custom_strategy.get_strategy(_pick)
                     st.session_state["lab_code"] = _row["code"]
                     st.session_state["lab_name"] = _pick + " 副本"
                     st.rerun()
             with _b_del:
-                if st.button("🗑️ 删除", use_container_width=True, disabled=not _can,
+                if st.button("🗑️ 删除", width="stretch", disabled=not _can,
                              key="lab_delete"):
                     _r = custom_strategy.delete_strategy(_pick)
                     if _r["ok"]:
@@ -91,10 +91,10 @@ def render():
 
         b1, b2, b3 = st.columns(3)
         with b1:
-            save_it = st.button("💾 保存", type="primary", use_container_width=True,
+            save_it = st.button("💾 保存", type="primary", width="stretch",
                                 key="lab_save")
         with b2:
-            bt_it = st.button("▶️ 验证并回测", use_container_width=True, key="lab_bt")
+            bt_it = st.button("▶️ 验证并回测", width="stretch", key="lab_bt")
         with b3:
             st.caption("保存=校验+入库+推送NAS；回测用编辑器当前代码")
 

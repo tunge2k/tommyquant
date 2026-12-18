@@ -46,7 +46,7 @@ def render():
                     st.markdown(content)
                     link = (n.get("link") or "").strip()
                     if link:
-                        st.link_button("🔗 查看原文", link, use_container_width=True)
+                        st.link_button("🔗 查看原文", link, width="stretch")
                 with c2:
                     st.markdown(f"🗂️ **来源**: {src}")
                     st.markdown(f"🕐 **时间**: {tm}")

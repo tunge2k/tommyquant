@@ -97,10 +97,10 @@ def render():
             dd = p.get("max_drawdown", 0) if p else 0
             _label = f"{name} · {ret:+.1f}%  回撤{dd:.1f}%"
             if name == strategy_choice:
-                st.button(_label, use_container_width=True,
+                st.button(_label, width="stretch",
                           key=f"pill_{i}_{name}", disabled=True)
             else:
-                if st.button(_label, use_container_width=True,
+                if st.button(_label, width="stretch",
                              key=f"pill_{i}_{name}"):
                     st.session_state["bt_strategy_choice"] = name
                     st.rerun()
@@ -163,13 +163,13 @@ def render():
             unsafe_allow_html=True)
 
     with _pill_cols[len(_all_names) + 1]:
-        if st.button("⚙️ 设置", use_container_width=True, key="bt_open_dlg"):
+        if st.button("⚙️ 设置", width="stretch", key="bt_open_dlg"):
             st.session_state["bt_open_settings"] = True
             st.rerun()
 
     with _pill_cols[len(_all_names) + 2]:
         run_btn = st.button("🚀 开始回测", type="primary",
-                            use_container_width=True, key="bt_run")
+                            width="stretch", key="bt_run")
     # 弹窗点「确定」后自动重跑一次, 否则用户改了参数看不到结果变化(误以为设置没生效)
     if st.session_state.pop("bt_auto_run", False):
         run_btn = True
@@ -539,11 +539,11 @@ def render():
         # 底部按钮行
         dlg_c1, dlg_c2, dlg_c3 = st.columns([1, 1, 1])
         with dlg_c2:
-            if st.button("取消", use_container_width=True, key="bt_dlg_cancel"):
+            if st.button("取消", width="stretch", key="bt_dlg_cancel"):
                 st.session_state["bt_open_settings"] = False
                 st.rerun()
         with dlg_c3:
-            if st.button("✅ 确定", type="primary", use_container_width=True,
+            if st.button("✅ 确定", type="primary", width="stretch",
                          key="bt_dlg_ok"):
                 st.session_state["initial_capital"] = initial_capital
                 if (strategy_choice not in CLASS_STRATEGIES
@@ -684,10 +684,10 @@ def render():
             st.warning("注意：行情数据指纹与最优结果生成时不同，指标可能有差异。")
         st.markdown("**逐项参数核对**")
         st.dataframe(pd.DataFrame(_rst_rep["rows"]),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
         st.markdown("**指标复现验证**")
         st.dataframe(pd.DataFrame(_rst_rep["metrics"]),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
         st.download_button("⬇️ 下载参数恢复确认记录",
                            data=json.dumps(_rst_rep, ensure_ascii=False, indent=2),
                            file_name=f"restore_{strategy_choice}.json",
@@ -873,7 +873,7 @@ def render():
                         if _tcol.str.startswith("00:00").all():
                             fills_show = fills_show.drop(columns=["时间"])
                     fills_show = fills_show.sort_values("日期").reset_index(drop=True)
-                    st.dataframe(fills_show, use_container_width=True,
+                    st.dataframe(fills_show, width="stretch",
                                  hide_index=True,
                                  height=_auto_height(len(fills_show), max_h=440))
                     st.caption(f"共 {len(fills_show)} 笔成交 · 按时间顺序排列")
@@ -919,7 +919,7 @@ def render():
                         if _pc in holds_df.columns:
                             holds_df[_pc] = [_fmt_px(_v, _c) for _v, _c in
                                             zip(holds_df[_pc], holds_df["代码"])]
-                    st.dataframe(holds_df, use_container_width=True,
+                    st.dataframe(holds_df, width="stretch",
                                  hide_index=True,
                                  height=_auto_height(len(holds_df), max_h=500))
                     st.caption(f"共 {len(holds_df)} 条持仓快照 · 按日期倒序排列")

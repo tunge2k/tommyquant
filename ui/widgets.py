@@ -62,7 +62,7 @@ def _render_etf_rebalance_validation(result: dict, params: dict):
                     if "执行后仓位" in _show.columns:
                         _show["执行后仓位"] = _show["执行后仓位"].apply(
                             lambda v: f"{float(v):.0%}")
-                    st.dataframe(_show, use_container_width=True, hide_index=True)
+                    st.dataframe(_show, width="stretch", hide_index=True)
     try:
         checks = _erc.validate_result(result, params)
     except Exception as _e:
@@ -74,7 +74,7 @@ def _render_etf_rebalance_validation(result: dict, params: dict):
         rows = [{"校验项": c.get("name", ""),
                  "结果": "✅ 通过" if c.get("passed") else "❌ 未通过",
                  "详情": c.get("detail", "")} for c in checks]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 def _render_etf_grid_validation(result: dict, params: dict):
@@ -106,7 +106,7 @@ def _render_etf_grid_validation(result: dict, params: dict):
         rows = [{"校验项": c.get("name", ""),
                  "结果": "✅ 通过" if c.get("passed") else "❌ 未通过",
                  "详情": c.get("detail", "")} for c in checks]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 def _render_top_nav(cur_page: str, subtitle: str = None, cfg_toggle=None):
@@ -1537,7 +1537,7 @@ def _render_robust_panel(strategy_choice, feat_data, sp, ss, initial, hold, top,
             return
         runs = len(combos) * len(windows)
         st.caption(f"扫描取值 {values} · {len(combos)} 组 × {len(windows)} 段 = {runs} 次分段回测")
-        if st.button("▶ 运行 K 段稳健评估", key="rb_run_k", use_container_width=True):
+        if st.button("▶ 运行 K 段稳健评估", key="rb_run_k", width="stretch"):
             prog = st.progress(0.0)
             ph = st.empty()
 
@@ -1580,7 +1580,7 @@ def _render_robust_panel(strategy_choice, feat_data, sp, ss, initial, hold, top,
                         row[f"段{i + 1}"] = (None if seg["value"] is None
                                              else round(seg["value"], 3))
                     show.append(row)
-                st.dataframe(pd.DataFrame(show), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(show), width="stretch", hide_index=True)
                 st.caption(f"验证段: {', '.join(w['start'] + '~' + w['end'] for w in out['windows'])}")
 
     with tab_wf:
@@ -1597,8 +1597,8 @@ def _render_robust_panel(strategy_choice, feat_data, sp, ss, initial, hold, top,
                 "折": i + 1,
                 "训练窗": f"{f['train'][0].date()} ~ {f['train'][1].date()}",
                 "测试窗": f"{f['test'][0].date()} ~ {f['test'][1].date()}",
-            } for i, f in enumerate(folds)]), use_container_width=True, hide_index=True)
-        if st.button("▶ 运行滚动样本外", key="rb_run_wf", use_container_width=True,
+            } for i, f in enumerate(folds)]), width="stretch", hide_index=True)
+        if st.button("▶ 运行滚动样本外", key="rb_run_wf", width="stretch",
                      disabled=not folds):
             prog = st.progress(0.0)
             ph = st.empty()
@@ -1643,7 +1643,7 @@ def _render_robust_panel(strategy_choice, feat_data, sp, ss, initial, hold, top,
                     "样本外收益%": None if r["oos_return"] is None else round(r["oos_return"], 2),
                     "说明": r["reason"] or ("样本外" if not r["skipped"] else "跳过"),
                 })
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
             st.caption("退化率 > 50% 通常说明参数过拟合训练窗；胜折占比低于 50% 说明策略不稳定。")
 
 

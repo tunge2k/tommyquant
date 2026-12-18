@@ -366,7 +366,7 @@ def render():
                           font=dict(color="#f5f8ff"), legend=dict(font=dict(color="#c0cbe8")))
         fig.update_xaxes(showgrid=False, tickfont=dict(color="#c0cbe8"))
         fig.update_yaxes(showgrid=True, gridcolor="rgba(0,229,255,0.08)", tickfont=dict(color="#c0cbe8"))
-        st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+        st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
 
 
 # --- 📰 资讯详情页 (独立页面) ---

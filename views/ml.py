@@ -3,7 +3,8 @@ from ui import *   # noqa
 
 
 def render():
-    _render_top_nav("ml", subtitle="75/25 时间切分 · 三重障碍标签 · 滚动重训 · 实时进度")
+    # issue #23 P1: 主评估已是 walk-forward 年度 OOS, 75/25 文案过时
+    _render_top_nav("ml", subtitle="walk-forward 年度样本外 · 连续标签 VER=4 · 滚动重训 · 实时进度")
     import ml_monitor
     ml_monitor.render(lang=lang())
 

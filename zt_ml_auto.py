@@ -41,6 +41,10 @@ AUTO_LOG = os.path.join(OUT_DIR, "ml_tb_auto.json")
 CHAMPION = os.path.join(OUT_DIR, "ml_tb_champion.json")   # 当前保留的冠军模型
 TARGET_FLAG = os.path.join(OUT_DIR, "ml_tb_target_reached.json")
 AUTO_STDOUT = os.path.join(OUT_DIR, "ml_auto.log")
+# issue #23 P2.3: ml_auto.log 曾涨到 ~686MB, 编排层按大小轮转(批次边界执行,
+# 此刻无子进程持句柄), 保留最近 LOG_KEEP 份; 阈值集中在此, 不散落魔法数字。
+LOG_MAX_BYTES = int(os.environ.get("ZT_ML_LOG_MAX_MB", "64")) * 1024 * 1024
+LOG_KEEP = int(os.environ.get("ZT_ML_LOG_KEEP", "3"))
 LOCK = os.path.join(OUT_DIR, "ml_tb_auto.pid")
 # 暂停标志（2026-12-12 用户口径: 界面加临时开关用于调试, 循环仍以"是否达标"为依据）。
 # 文件落在 NAS 持久卷, 容器重建不丢; 存在即暂停, 删除即恢复。
@@ -387,7 +391,10 @@ def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
                # issue #14: 成本口径切换(0.002→系统真实费率)后实验表
                # 新旧行不可直接横向比较, 每行显式记录 cost
                cost=(r_json or {}).get("cost"),
+               cost_source=(r_json or {}).get("cost_source"),
                fill_mode=FILL_MODE, target_mode=TARGET_MODE,
+               # issue #23 P0-3: 记录来源结果文件, 供界面缺字段时回填口径
+               file=f"ml_tb_result_{tag}.json",
                daily_mean_ret=m.get("daily_mean_ret"),
                excess_annual=m.get("excess_annual"),
                excess_annual_ungated=m.get("excess_annual_ungated"),
@@ -618,6 +625,11 @@ def _metrics(res: dict) -> dict:
         turnover_annual=sim.get("turnover_annual"),
         exit_mode=sim.get("exit_mode"), rotate=sim.get("rotate"),
         tp_pct=sim.get("tp_pct"),
+        # issue #23 P0-3: 口径字段随实验行一次写全(值来自结果 JSON, 即 train/sim 当时
+        # 生效的 config 口径)。旧实现不写 → 界面守卫 cost/fill_mode 恒 None 不相等,
+        # 「收益最优模型」卡永久隐藏。
+        cost=res.get("cost"), cost_source=res.get("cost_source"),
+        fill_mode=sim.get("fill_mode") or res.get("fill_mode") or FILL_MODE,
         wf_report=wf_report)                      # 12 个年度 OOS 段分年报告
 
 
@@ -866,6 +878,9 @@ def _champ_from(m: dict, file: str, label: str = "", selected_on: str = "holdout
                turnover_annual=m.get("turnover_annual"),
                exit_mode=m.get("exit_mode"), rotate=m.get("rotate"),
                tp_pct=m.get("tp_pct"),
+               # issue #23 P0-3: 冠军记录同样带口径字段, 界面可同源校验
+               cost=m.get("cost"), cost_source=m.get("cost_source"),
+               fill_mode=m.get("fill_mode"),
                equity_file=m.get("equity_file"), trades_file=m.get("trades_file"),
                saved_at=time.strftime("%Y-%m-%d %H:%M:%S"))
     return rec
@@ -1073,6 +1088,33 @@ def _paused() -> bool:
     return os.path.exists(PAUSE_FLAG)
 
 
+def _rotate_log(path: str = None, max_bytes: int = None, keep: int = None) -> int:
+    """issue #23 P2.3: 按大小轮转日志 ml_auto.log → .1 → … → .keep(最旧删除)。
+    仅在批次边界调用(无子进程持有句柄); 返回是否执行了轮转(1/0)。"""
+    path = path or AUTO_STDOUT
+    max_bytes = LOG_MAX_BYTES if max_bytes is None else max_bytes
+    keep = LOG_KEEP if keep is None else keep
+    try:
+        if os.path.getsize(path) < max_bytes:
+            return 0
+    except OSError:
+        return 0
+    try:
+        oldest = f"{path}.{keep}"
+        if os.path.exists(oldest):
+            os.remove(oldest)
+        for i in range(keep - 1, 0, -1):
+            src, dst = f"{path}.{i}", f"{path}.{i + 1}"
+            if os.path.exists(src):
+                os.replace(src, dst)
+        os.replace(path, f"{path}.1")
+        print(f"[log] {os.path.basename(path)} 超过 {max_bytes / 1024 ** 2:.0f}MB, "
+              f"已轮转(保留 {keep} 份)", flush=True)
+        return 1
+    except OSError:
+        return 0
+
+
 def _mark_paused(log: dict) -> None:
     """把暂停状态写进状态文件, 界面可见"""
     log["status"] = "paused"
@@ -1200,6 +1242,8 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             if _paused():
                 _mark_paused(log)
                 return
+            # issue #23 P2.3: 批次边界轮转 ml_auto.log, 防重演 5.3GB 磁盘告警
+            _rotate_log()
             # ---- issue #22 T2: 收集本周期待跑配置（同 tag 去重）→ 磁盘 gate → P 路并行 ----
             planned, seen = [], set()
             for lb in configs(cycle):

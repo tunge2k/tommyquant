@@ -37,8 +37,8 @@ def render():
     st.subheader("💰 交易成本")
     st.caption("A 股真实交易成本模型, 所有策略回测统一使用。调整后缓存自动失效。")
 
-    # 读取当前值
-    _cr = float(data_store.get_setting("cost_commission_rate", 0.0001154))
+    # 读取当前值 (issue #23 P2.1: 兜底默认对齐 app_settings 真实值 万9)
+    _cr = float(data_store.get_setting("cost_commission_rate", 0.0009))
     _cmin = float(data_store.get_setting("cost_commission_min", 1.0))
     _ecr = float(data_store.get_setting("cost_etf_commission_rate", 0.0001))
     _ecmin = float(data_store.get_setting("cost_etf_commission_min", 0.2))
@@ -50,7 +50,7 @@ def render():
     with _tc1:
         new_cr = st.number_input("股票佣金费率", value=_cr, min_value=0.0, max_value=0.01,
                                   step=0.000001, format="%.6f",
-                                  help="默认 0.0001154 (万1.154), 双向收取")
+                                  help="默认 0.0009 (万9, 与 app_settings 真实值一致), 双向收取")
         new_cmin = st.number_input("股票佣金最低(元)", value=_cmin, min_value=0.0, max_value=50.0,
                                     step=0.1, help="默认 1 元, 单笔佣金不足此值按此值收")
     with _tc2:

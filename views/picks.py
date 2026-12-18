@@ -163,7 +163,7 @@ def render():
                 fig_cap.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
                                       height=300, margin=dict(l=0, r=20, t=20, b=0),
                                       font=dict(color="#f5f8ff"))
-                st.plotly_chart(fig_cap, use_container_width=True, config={"scrollZoom": True})
+                st.plotly_chart(fig_cap, width="stretch", config={"scrollZoom": True})
             with col2:
                 st.subheader("📊 动量分布 (20日涨幅)")
                 colors = [_mc["up"] if v > 20 else "#f59e0b" if v > 0 else _mc["down"] for v in display["20日涨幅%"]]
@@ -175,7 +175,7 @@ def render():
                 fig_ret.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
                                       height=300, margin=dict(l=0, r=20, t=20, b=0),
                                       font=dict(color="#f5f8ff"))
-                st.plotly_chart(fig_ret, use_container_width=True, config={"scrollZoom": True})
+                st.plotly_chart(fig_ret, width="stretch", config={"scrollZoom": True})
         else:
             st.subheader("📊 动量分布 (20日涨幅)")
             colors = [_mc["up"] if v > 20 else "#f59e0b" if v > 0 else _mc["down"] for v in display["20日涨幅%"]]
@@ -187,7 +187,7 @@ def render():
             fig_ret.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
                                   height=300, margin=dict(l=0, r=20, t=20, b=0),
                                   font=dict(color="#f5f8ff"))
-            st.plotly_chart(fig_ret, use_container_width=True, config={"scrollZoom": True})
+            st.plotly_chart(fig_ret, width="stretch", config={"scrollZoom": True})
 
 
 # --- 💼 投资组合 (模拟交易) ---
