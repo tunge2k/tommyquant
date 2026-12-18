@@ -28,6 +28,10 @@ sys.path.insert(0, BASE_DIR)
 
 import ml_limit_up as mlu
 from zt_ml_auto import CHAMPION, OUT_DIR, _data_tag, _lb_from_tag  # 研究循环的冠军与产物目录
+from research.env_probe import lgb_threads
+
+# issue #22 T1: LightGBM 线程数自适应, 替代 n_jobs=-1（吃满全部核心）
+_LGB_JOBS = lgb_threads()
 
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 MODEL_PATH = os.path.join(MODEL_DIR, "ml_first_board.txt")
@@ -85,12 +89,12 @@ def _train(df: pd.DataFrame, features: list, label_mode: str,
         model = lgb.LGBMClassifier(n_estimators=EARLY_STOP, learning_rate=0.03,
                                   num_leaves=31, subsample=0.8,
                                   colsample_bytree=0.8, random_state=42,
-                                  n_jobs=-1)
+                                  n_jobs=_LGB_JOBS)
     else:
         model = lgb.LGBMRegressor(n_estimators=EARLY_STOP, learning_rate=0.03,
                                  num_leaves=31, subsample=0.8,
                                  colsample_bytree=0.8, random_state=42,
-                                 n_jobs=-1)
+                                 n_jobs=_LGB_JOBS)
     model.fit(X, y)
     booster = model.booster_
     gain = booster.feature_importance(importance_type="gain")

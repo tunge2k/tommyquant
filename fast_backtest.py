@@ -635,7 +635,10 @@ def run_sweep(feat: dict, select_fn, grid: dict, fixed: dict = None,
 
     # 需要财务的策略在小市值轮动上矩阵较重, 进程数别开太高
     if workers is None:
-        workers = min(os.cpu_count() or 1, 8)
+        # issue #22 T1: 并行 worker 上限由 env_probe 自适应（原 min(cpu,8) 语义,
+        # want_n=8 保留旧上限; 内存不足/高负载时自动降档）
+        from research.env_probe import plan
+        workers = plan(want_n=8)[0]
 
     _SWEEP_CTX.clear()
     _SWEEP_CTX.update({

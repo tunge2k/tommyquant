@@ -309,8 +309,9 @@ class TestDefaults(unittest.TestCase):
 
     def test_meta_written_ver(self):
         # build 的 meta 写入必须带 label_variant 与顺延统计字段（源码级契约）
+        # issue #22 T0: build() 变为加锁入口, 构建体在 _build_impl
         import inspect
-        src = inspect.getsource(build.build)
+        src = inspect.getsource(build._build_impl)
         self.assertIn("label_variant=LABEL_VARIANT", src)
         self.assertIn("label_deferred=lab_stats", src)
 

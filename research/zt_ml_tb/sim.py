@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .build import conn
-from .train import (_alpha_metrics, _lgb_params,
+from .train import (_alpha_metrics, _lgb_params, _THREADS,
                      _lgb_train_valid, _purge_days, _status, _year_metrics)
 from . import config
 from .config import (RESULT, ROLL_RESULT, CV_RESULT, EQUITY, TRADES,
@@ -832,7 +832,7 @@ def roll(step_months: int = 6):
             continue
         tr["target"] = tr["label_ret"] - tr.groupby("date")["label_ret"].transform("mean")
         model = _lgb_train_valid(params, tr)
-        p = model.predict(te[FEATURES], num_threads=8)
+        p = model.predict(te[FEATURES], num_threads=_THREADS)
         mm = {**_year_metrics(te, p), **_alpha_metrics(te, p)}
         mm["best_iter"] = int(model.best_iteration)
         rows.append(dict(block=f"{m0}~{m1}", purge_days=int(purge_n), **mm))
@@ -907,7 +907,7 @@ def cv(k: int = CV_FOLDS):
         _status(stage="cv", progress=int(100 * j / (k + 1)),
                 message=f"第 {j}/{k} 折训练: {v_start}~{v_end}")
         model = _lgb_train_valid(params, tr)
-        p = model.predict(va[FEATURES], num_threads=8)
+        p = model.predict(va[FEATURES], num_threads=_THREADS)
         m = {**_year_metrics(va, p), **_alpha_metrics(va, p)}
         m["best_iter"] = int(model.best_iteration)
         folds.append(dict(fold=f"F{j}", val=f"{v_start}~{v_end}",

@@ -24,6 +24,23 @@ def _research_dir() -> str:
     return "/app/data/zt_research"
 
 
+def _status_name() -> str:
+    """issue #22 T0: STATUS 已按 tag 后缀隔离 (ml_tb_status_<tag>.json),
+    界面按 mtime 展示最新的 ml_tb_status*.json (兼容旧无后缀文件)。"""
+    d = _research_dir()
+    try:
+        cands = [n for n in os.listdir(d)
+                 if n.startswith("ml_tb_status") and n.endswith(".json")]
+    except OSError:
+        cands = []
+    if not cands:
+        return "ml_tb_status.json"
+    try:
+        return max(cands, key=lambda n: os.path.getmtime(os.path.join(d, n)))
+    except OSError:
+        return "ml_tb_status.json"
+
+
 def _load(name):
     path = os.path.join(_research_dir(), name)
     if not os.path.exists(path):
@@ -158,7 +175,7 @@ def render(lang: str = "zh"):
 
     @st.fragment(run_every="5s")
     def _live_progress():
-        status = _load("ml_tb_status.json") or {}
+        status = _load(_status_name()) or {}
         auto = _load("ml_tb_auto.json") or {}
         running = bool(status.get("running"))
         stage = str(status.get("stage", "-") or "-")

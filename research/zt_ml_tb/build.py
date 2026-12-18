@@ -541,7 +541,81 @@ def _fin_risk_flags(df):
     return df
 
 
+# ---- issue #22 T0: 同 tag 数据集构建文件锁（R5 风险: 两进程同时判定缺失→重复 build）----
+BUILD_LOCK_WAIT_S = 1800.0      # 锁被占时最长等待（秒）, 超时视为对方进程异常
+BUILD_LOCK_STALE_S = 1800.0     # 锁文件 mtime 超过此值视为残留锁, 清理后重试
+BUILD_LOCK_POLL_S = 5.0         # 等待轮询间隔
+
+
+def _acquire_build_lock(lock_path: str, wait_s: float = None,
+                        stale_s: float = None, poll_s: float = None):
+    """O_CREAT|O_EXCL 独占创建锁文件, 跨平台（Windows/Linux 同语义, 无需 fcntl）。
+    返回 (acquired, contended_at): contended_at 为首次发现锁被占的时刻（epoch 秒）,
+    从未被占时为 None——调用方据此判断"等待期间别人是否已建好数据集"。
+    锁被占: 轮询等待, 超过 stale_s 的残留锁（持有进程崩溃未清理）删除后重试;
+    等待超过 wait_s 返回 (False, contended_at)。本函数不抛异常。"""
+    wait_s = BUILD_LOCK_WAIT_S if wait_s is None else wait_s
+    stale_s = BUILD_LOCK_STALE_S if stale_s is None else stale_s
+    poll_s = BUILD_LOCK_POLL_S if poll_s is None else poll_s
+    contended_at = None
+    deadline = time.time() + wait_s
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"pid={os.getpid()} at={time.time():.0f}".encode())
+            finally:
+                os.close(fd)
+            return True, contended_at
+        except FileExistsError:
+            if contended_at is None:
+                contended_at = time.time()
+            try:
+                if time.time() - os.path.getmtime(lock_path) > stale_s:
+                    os.remove(lock_path)          # 残留锁清理后重试
+                    print(f"[lock] {os.path.basename(lock_path)} 超过 "
+                          f"{stale_s:.0f}s 未更新, 视为残留锁已清理", flush=True)
+                    continue
+            except OSError:
+                return True, contended_at         # 锁刚好被释放/读不到状态: 放行
+            if time.time() >= deadline:
+                return False, contended_at
+            time.sleep(poll_s)
+        except OSError:
+            return True, contended_at             # 文件系统异常不阻塞研究链路
+
+
+def _release_build_lock(lock_path: str):
+    """释放锁文件（只删自己创建的路径, 异常吞掉不影响主流程）"""
+    try:
+        os.remove(lock_path)
+    except OSError:
+        pass
+
+
 def build():
+    """数据集构建入口（issue #22 T0）: 按 DATA_PARQ 加文件锁, 同一数据集串行构建。
+    锁被占且等待超时 → 跳过重建并记日志（对方正在写同一份 parquet）;
+    等待期间锁被释放且数据集已生成 → 同样跳过, 避免重复构建。"""
+    lock = DATA_PARQ + ".lock"
+    acquired, contended_at = _acquire_build_lock(lock)
+    if not acquired:
+        print(f"[build] {os.path.basename(DATA_PARQ)} 构建锁被占用超过 "
+              f"{BUILD_LOCK_WAIT_S:.0f}s, 跳过重建（同 tag 并发构建去重, issue #22）",
+              flush=True)
+        return
+    try:
+        if contended_at is not None and os.path.exists(DATA_PARQ) \
+                and os.path.getmtime(DATA_PARQ) >= contended_at:
+            print(f"[build] {os.path.basename(DATA_PARQ)} 在等锁期间已由并发进程"
+                  f"构建完成, 跳过重建", flush=True)
+            return
+        _build_impl()
+    finally:
+        _release_build_lock(lock)
+
+
+def _build_impl():
     t0 = time.time()
     _status(running=True, stage="build", progress=5, message="读取研究库行情")
     c = conn()

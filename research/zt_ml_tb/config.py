@@ -98,7 +98,9 @@ OOS_PARQ = f"{OUT_DIR}/ml_tb_oos{_SFX}.parquet"
 RESULT = f"{OUT_DIR}/ml_tb_result{_SFX}.json"
 ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll{_SFX}.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果
 CV_RESULT = f"{OUT_DIR}/ml_cv_result{_SFX}.json"   # 训练集内部 Purged 滚动 K 折, 独立落盘
-STATUS = f"{OUT_DIR}/ml_tb_status.json"            # 进度文件共用, 界面实时观察
+# issue #22 T0: 进度文件按 tag 后缀隔离, 消除多配置并行时的并发写竞争;
+# TAG 为空时仍是 ml_tb_status.json, 旧文件与界面读取不受影响。
+STATUS = f"{OUT_DIR}/ml_tb_status{_SFX}.json"
 EQUITY = f"{OUT_DIR}/ml_tb_equity{_SFX}.csv"
 TRADES = f"{OUT_DIR}/ml_tb_trades{_SFX}.csv"       # 回测逐笔交易明细（含价格/股数/盈亏/原因）
 MODEL = f"{OUT_DIR}/ml_tb_model{_SFX}.txt"

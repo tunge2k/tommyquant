@@ -31,6 +31,9 @@ import time
 
 import numpy as np
 
+# issue #22 T1/T2: 环境自适应并行度（ZT_ML_AUTO_ENV=0 回退旧串行行为）
+from research.env_probe import plan as _env_plan, probe as _env_probe
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
 OUT_DIR = os.path.dirname(DB)
@@ -185,6 +188,28 @@ def _meta_ok(meta: str, lb: dict) -> bool:
         return False
 
 
+def _status_file() -> str:
+    """issue #22 T0: STATUS 已按 tag 后缀隔离, 读取端兼容——优先当前 ZT_ML_TAG
+    对应文件, 缺失时按 mtime 取最新的 ml_tb_status*.json 兜底（旧无后缀文件、
+    界面与编排器都能工作）。"""
+    tag = os.environ.get("ZT_ML_TAG", "")
+    exact = os.path.join(OUT_DIR, f"ml_tb_status_{tag}.json" if tag
+                         else "ml_tb_status.json")
+    if os.path.exists(exact):
+        return exact
+    try:
+        cands = [os.path.join(OUT_DIR, n) for n in os.listdir(OUT_DIR)
+                 if n.startswith("ml_tb_status") and n.endswith(".json")]
+    except OSError:
+        return exact
+    if not cands:
+        return exact
+    try:
+        return max(cands, key=os.path.getmtime)
+    except OSError:
+        return exact
+
+
 def _untagged_dataset(lb: dict) -> str:
     """无 tag 数据集若参数一致则复用; 老数据集没有 meta 时退回 status.mode。
     v2 新特征只能靠 sidecar meta 判定, 老数据集一律视为 v1。"""
@@ -196,7 +221,7 @@ def _untagged_dataset(lb: dict) -> str:
     if lb["featset"] != "v1":
         return ""
     try:
-        with open(os.path.join(OUT_DIR, "ml_tb_status.json"), encoding="utf-8") as f:
+        with open(_status_file(), encoding="utf-8") as f:
             mode = json.load(f).get("mode") or {}
         # 与 _data_tag 同口径: cont 忽略 up/dn, triple 必须一致
         ok = (int(mode.get("window", -1)) == lb["window"]
@@ -261,6 +286,236 @@ def _run(args: list, env_extra: dict) -> int:
         f.flush()
         p = subprocess.run(cmd, cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
     return p.returncode
+
+
+# =====================================================================
+# issue #22 T0/T2: 磁盘 gate、同 tag 去重、P 路并发子进程池
+# =====================================================================
+
+def _disk_free_gb() -> float:
+    """研究产物目录剩余磁盘 GB。探测失败返回 inf（不阻塞, 与改造前行为一致）。"""
+    try:
+        return shutil.disk_usage(OUT_DIR).free / 1024 ** 3
+    except OSError:
+        return float("inf")
+
+
+def _disk_gate(needs_build: bool, free_gb: float = None) -> bool:
+    """issue #22 T0 磁盘 gate: 需要重建数据集的配置, 剩余磁盘 < DISK_LOW_GB 时
+    禁止启动 build（返回 True = 延后）。不重建数据的配置不受影响。"""
+    if not needs_build:
+        return False
+    free = _disk_free_gb() if free_gb is None else free_gb
+    return free < DISK_LOW_GB
+
+
+def _plan_steps(lb: dict, tag: str, rebuild: bool, tried: set):
+    """为单个标签配置规划子进程步骤序列: build(如需) → train(如需) → sim×未试。
+    配置级串行、批内并发由 _pool_run 调度; 判定逻辑与旧串行循环一致
+    （issue #22 T2 仅搬移, 不改任何口径）。返回 (steps, data, needs_build)。"""
+    data = _dataset_path(lb)
+    env = _env_for(lb)
+    if lb["label"] == "cont":
+        env["ZT_ML_DATA"] = data   # cont 数据集按 (窗口,特征) 唯一, up/dn 共用
+    reuse = ""
+    tagged_ok = _dataset_ok(lb)
+    if not (rebuild or tagged_ok):
+        reuse = "" if lb["label"] == "cont" else _untagged_dataset(lb)
+    needs_build = bool(rebuild or not (tagged_ok or reuse))
+    steps = []
+    if needs_build:
+        steps.append(dict(args=["build"], env=dict(env), kind="build",
+                          label=f"build {tag}"))
+    elif reuse:
+        env["ZT_ML_DATA"] = reuse
+        data = reuse
+        print(f"[reuse] {tag} ← {os.path.basename(reuse)}", flush=True)
+    if not _val_done(tag, data):
+        steps.append(dict(args=["train"], env=dict(env), kind="train",
+                          label=f"wf {tag} (12 个年度 OOS 段)"))
+    for cfg in EXEC_GRID:
+        key = f"{tag}|{_exec_key(cfg)}"
+        if key in tried:
+            continue
+        sim_env = dict(env)
+        sim_env.update(
+            ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
+            ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
+            ZT_ML_POS=cfg["pos"], ZT_ML_EXIT=EXIT_MODE,
+            ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
+            ZT_ML_FILL_MODE=FILL_MODE,
+            ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
+        name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
+                f"hold{cfg['minhold']} buf{cfg['buffer']} "
+                f"tp{cfg['tp']:.2f} pos{cfg['pos']:.0%}")
+        steps.append(dict(args=["sim"], env=sim_env, kind="sim", cfg=cfg,
+                          key=key, name=name, label=f"sim {name}"))
+    return steps, data, needs_build
+
+
+def _launch(job: dict, threads: int):
+    """启动一个步骤子进程（非阻塞 Popen, issue #22 T2）, 输出追加 ml_auto.log;
+    注入 ZT_ML_THREADS 保证批内线程一致（train/sim 内 env_probe.lgb_threads 读取）。
+    返回 (proc, 日志句柄)。"""
+    env = dict(os.environ)
+    env.update({k: str(v) for k, v in job["env"].items()})
+    env["ZT_ML_THREADS"] = str(threads)
+    cmd = [sys.executable, "-X", "utf8", "-m", "research.zt_ml_tb"] + job["args"]
+    f = open(AUTO_STDOUT, "a", encoding="utf-8")
+    f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] [pool] {job['label']} :: "
+            f"{' '.join(cmd)}\n")
+    f.flush()
+    p = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
+    return p, f
+
+
+def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
+              best: dict, cycle: int):
+    """sim 成功后父进程单点记账: 读结果 → 指标 → 实验行 → 最优判定 → tried/
+    DSR 报告 → 落盘。逻辑与旧串行循环一致（issue #22 T2 仅搬移, 口径不变）。
+    返回新的 best。"""
+    cfg = job["cfg"]
+    r_json = _read(tag)
+    m = _metrics(r_json)
+    row = dict(round=len(log["experiments"]) + 1, label=tag, cycle=cycle,
+               featset=lb["featset"], window=lb["window"],
+               mode=lb["label"], up=lb["up"], dn=lb["dn"],
+               data=data, exit_mode=EXIT_MODE, rotate=int(ROTATE), **cfg,
+               # issue #14: 成本口径切换(0.002→系统真实费率)后实验表
+               # 新旧行不可直接横向比较, 每行显式记录 cost
+               cost=(r_json or {}).get("cost"),
+               fill_mode=FILL_MODE, target_mode=TARGET_MODE,
+               daily_mean_ret=m.get("daily_mean_ret"),
+               excess_annual=m.get("excess_annual"),
+               excess_annual_ungated=m.get("excess_annual_ungated"),
+               excess_annual_gated=m.get("excess_annual_gated"),
+               ic_mean=m.get("ic_mean"),
+               ic_pos_ratio=m.get("ic_pos_ratio"),
+               alpha_score=m.get("alpha_score"),
+               alpha_ic_ir=m.get("alpha_ic_ir"),
+               alpha_ic_mean=m.get("alpha_ic_mean"),
+               alpha_day_pos_ratio=m.get("alpha_day_pos_ratio"),
+               decile_monotonic=m.get("decile_monotonic"),
+               top5_excess=m.get("top5_excess"),
+               ls_spread=m.get("ls_spread"),
+               max_drawdown=m.get("max_drawdown"),
+               annual_return=m.get("annual_return"),
+               benchmark_annual=m.get("benchmark_annual"),
+               benchmark_pool_annual=m.get("benchmark_pool_annual"),
+               excess_pool_annual=m.get("excess_pool_annual"),
+               win_rate=m.get("win_rate"), trades=m.get("trades"),
+               turnover_annual=m.get("turnover_annual"),
+               wf_report=m.get("wf_report"))
+    print(f"[{row['round']}] {job['name']}", flush=True)
+    # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
+    # 5 仓组合靠几笔运气交易刷出的日均收益不再主导排序);
+    # alpha_score 缺失(旧结果无 overall 段)时退回旧口径
+    a = m.get("alpha_score")
+    if a is not None:
+        keep = (m.get("max_drawdown") is not None
+                and (best is None
+                     or (a > (best.get("alpha_score") or -9e9)
+                         and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
+    else:
+        key_ret = ("daily_mean_ret" if TARGET_MODE == "daily"
+                   else "excess_annual")
+        keep = (m.get("max_drawdown") is not None
+                and m.get(key_ret) is not None
+                and (best is None
+                     or (m[key_ret] > (best.get(key_ret) or -9e9)
+                         and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
+    row["kept"] = bool(keep)
+    if keep:
+        best = dict(row)
+        best["data"] = data
+        log["best"] = best
+        ex_s = ("-" if m.get("excess_annual") is None
+                else f"{m['excess_annual']:+.2%}")
+        dd_s = ("-" if m.get("max_drawdown") is None
+                else f"{m['max_drawdown']:.2%}")
+        print(f"    ✓ 本轮最优: alpha_score {a} · 超额 {ex_s} "
+              f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
+              f"回撤 {dd_s}", flush=True)
+    else:
+        ex_s = ("-" if m.get("excess_annual") is None
+                else f"{m['excess_annual']:+.2%}")
+        dd_s = ("-" if m.get("max_drawdown") is None
+                else f"{m['max_drawdown']:.2%}")
+        print(f"    · 不保留: alpha_score {a} · 超额 {ex_s} "
+              f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
+              f"回撤 {dd_s}", flush=True)
+    log["experiments"].append(row)
+    tried.add(job["key"])
+    _dsr_pbo_report(log)          # issue #18 3.3: 每个实验后刷新 DSR/PBO 报告
+    _save(log)
+    return best
+
+
+def _pool_run(batch: list, p: int, threads: int, log: dict, tried: set,
+              best: dict, cycle: int, limit: int, done_cfgs: int):
+    """issue #22 T2: P 路并发子进程池。同一配置的步骤串行执行, 不同配置并发,
+    同时存活子进程 ≤ p。champion/AUTO_LOG/TARGET_FLAG 等全局文件仍只由父进程写。
+    单配置失败（returncode≠0）只终止该配置步骤链, 不拖垮整批;
+    PAUSE_FLAG / 调试限额在派发新步骤时生效, 在跑步骤自然跑完（等价旧「当前配置
+    跑完后退出」语义）。返回 (best, done_cfgs, paused)。"""
+    for st in batch:
+        st["i"] = 0
+        st["proc"] = None
+        st["fh"] = None
+        st["finished"] = False
+    stop = False
+    while True:
+        # 1) 回收已结束的进程并推进各配置
+        for st in batch:
+            if st["finished"] or st["proc"] is None or st["proc"].poll() is None:
+                continue
+            rc = st["proc"].returncode
+            try:
+                st["fh"].close()
+            except OSError:
+                pass
+            st["proc"] = st["fh"] = None
+            job = st["steps"][st["i"]]
+            if rc != 0:
+                log["last_error"] = f"{job['kind']} {st['tag']} 失败 (rc={rc})"
+                _save(log)
+                print(f"[error] {log['last_error']}", flush=True)
+                st["finished"] = True
+                continue
+            if job["kind"] == "sim":
+                best = _sim_done(st["lb"], st["tag"], st["data"], job,
+                                 log, tried, best, cycle)
+            st["i"] += 1
+            if st["i"] >= len(st["steps"]):
+                st["finished"] = True
+                done_cfgs += 1
+        # 2) 暂停/调试限额: 停止派发新步骤, 在跑步骤自然跑完
+        if not stop and (_paused() or (limit and done_cfgs >= limit)):
+            stop = True
+        # 3) 派发: 维持 ≤p 个并发子进程
+        running = sum(1 for st in batch if st["proc"] is not None)
+        if not stop:
+            for st in batch:
+                if st["finished"] or st["proc"] is not None:
+                    continue
+                if running >= p:
+                    break
+                if st["i"] >= len(st["steps"]):
+                    st["finished"] = True
+                    continue
+                st["proc"], st["fh"] = _launch(st["steps"][st["i"]], threads)
+                running += 1
+        live = [st for st in batch if not st["finished"]]
+        if not live or (stop and all(st["proc"] is None for st in live)):
+            break
+        time.sleep(2)
+    for st in batch:               # 兜底: 关闭未回收的日志句柄
+        if st.get("fh") is not None:
+            try:
+                st["fh"].close()
+            except OSError:
+                pass
+    return best, done_cfgs, stop and _paused()
 
 
 def _read(tag: str) -> dict:
@@ -939,14 +1194,16 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
         done_cfgs = 0
 
         while True:
-            progressed = False
+            if _paused():
+                _mark_paused(log)
+                return
+            # ---- issue #22 T2: 收集本周期待跑配置（同 tag 去重）→ 磁盘 gate → P 路并行 ----
+            planned, seen = [], set()
             for lb in configs(cycle):
-                if _paused():
-                    _mark_paused(log)
-                    return
                 tag = _tag(lb)
-                if tag in finalized:
-                    continue
+                if tag in finalized or tag in seen:
+                    continue      # 同 tag 去重: 池内同一 tag 同时只有一个任务(R5)
+                seen.add(tag)
                 res0 = _read(tag)
                 if res0 and res0.get("phase") not in ("wf",):
                     # issue #10: 主评估已切 walk-forward。旧 val 结果的配置不再用
@@ -956,170 +1213,44 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                     continue
                 if all(f"{tag}|{_exec_key(c)}" in tried for c in EXEC_GRID):
                     continue
-                progressed = True
-
-                # issue #10: 主评估改为 walk-forward（train, 12 个年度 OOS 段）,
-                # 不再用单一切分的 val 段训练; 75/25 留出段只留给终判一次
-                data = _dataset_path(lb)
-                env = _env_for(lb)
-                if lb["label"] == "cont":
-                    env["ZT_ML_DATA"] = data   # cont 数据集按 (窗口,特征) 唯一, up/dn 共用
-                reuse = ""
-                tagged_ok = _dataset_ok(lb)
-                if not (rebuild or tagged_ok):
-                    reuse = "" if lb["label"] == "cont" else _untagged_dataset(lb)
-                log["status"] = "running"
-                log["cycle"] = cycle
-                if rebuild or not (tagged_ok or reuse):
-                    log["message"] = f"批次 {cycle} · 构建数据集 {tag}"
+                steps, data, needs_build = _plan_steps(lb, tag, rebuild, tried)
+                planned.append(dict(lb=lb, tag=tag, data=data, steps=steps,
+                                    needs_build=needs_build))
+            # build 前磁盘保护: 剩余 < DISK_LOW_GB 先清理(cont 冗余副本优先),
+            # 清理统计写进 log。issue #21 R1: 先清理后并行, 作为编排前置门
+            if any(x["needs_build"] for x in planned):
+                n_del, gb_freed = _cleanup_datasets(
+                    {x["data"] for x in planned if x["needs_build"]}
+                    | {_champ_dataset(champ)})
+                if n_del:
+                    log["disk_cleanup"] = dict(files=n_del, freed_gb=gb_freed,
+                                               at=time.strftime("%Y-%m-%d %H:%M:%S"))
                     _save(log)
-                    print(f"[build] {tag}", flush=True)
-                    # build 前磁盘保护: 剩余 < DISK_LOW_GB 先清理(cont 冗余副本优先),
-                    # 清理统计写进 log
-                    n_del, gb_freed = _cleanup_datasets(
-                        {data, _champ_dataset(champ)})
-                    if n_del:
-                        log["disk_cleanup"] = dict(files=n_del, freed_gb=gb_freed,
-                                                   at=time.strftime("%Y-%m-%d %H:%M:%S"))
-                        _save(log)
-                    if _run(["build"], env) != 0:
-                        log["last_error"] = f"build {tag} 失败"
-                        _save(log)
-                        print(f"[error] {log['last_error']}", flush=True)
-                        time.sleep(5)
-                        continue
-                elif reuse:
-                    env["ZT_ML_DATA"] = reuse
-                    data = reuse
-                    print(f"[reuse] {tag} ← {os.path.basename(reuse)}", flush=True)
+            # issue #22 T0 磁盘 gate: 低于阈值禁止启动需重建数据集的配置（延后重试）
+            free = _disk_free_gb()
+            batch, disk_blocked = [], 0
+            for x in planned:
+                if _disk_gate(x["needs_build"], free):
+                    disk_blocked += 1
+                    print(f"[disk] 余量 {free:.2f}GB < 阈值 {DISK_LOW_GB:.1f}GB, "
+                          f"延后 {x['tag']}（不启动数据集重建）", flush=True)
+                    continue
+                batch.append(x)
+            if limit:
+                batch = batch[:max(0, limit - done_cfgs)]
 
-                if not _val_done(tag, data):
-                    log["message"] = f"批次 {cycle} · walk-forward 训练 {tag}"
-                    _save(log)
-                    print(f"[wf] {tag} walk-forward 训练 (12 个年度 OOS 段)", flush=True)
-                    if _run(["train"], env) != 0:
-                        log["last_error"] = f"walk-forward 训练 {tag} 失败"
-                        _save(log)
-                        print(f"[error] {log['last_error']}", flush=True)
-                        time.sleep(5)
-                        continue
-                else:
-                    print(f"[skip] {tag} val 已完成, 直接复用", flush=True)
-
-                for cfg in EXEC_GRID:
-                    key = f"{tag}|{_exec_key(cfg)}"
-                    if key in tried:
-                        continue
-                    sim_env = dict(env)
-                    sim_env.update(
-                        ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
-                        ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
-                        ZT_ML_POS=cfg["pos"], ZT_ML_EXIT=EXIT_MODE,
-                        ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
-                        ZT_ML_FILL_MODE=FILL_MODE,
-                        ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
-                    name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
-                            f"hold{cfg['minhold']} buf{cfg['buffer']} "
-                            f"tp{cfg['tp']:.2f} pos{cfg['pos']:.0%}")
-                    log["round"] = len(log["experiments"]) + 1
-                    log["message"] = f"批次 {cycle} · 实验 {log['round']}: {name}"
-                    _save(log)
-                    print(f"[{log['round']}] {name}", flush=True)
-                    if _run(["sim"], sim_env) != 0:
-                        log["last_error"] = f"sim 失败: {name}"
-                        _save(log)
-                        continue
-                    r_json = _read(tag)
-                    m = _metrics(r_json)
-                    row = dict(round=log["round"], label=tag, cycle=cycle,
-                               featset=lb["featset"], window=lb["window"],
-                               mode=lb["label"], up=lb["up"], dn=lb["dn"],
-                               data=data, exit_mode=EXIT_MODE, rotate=int(ROTATE), **cfg,
-                               # issue #14: 成本口径切换(0.002→系统真实费率)后实验表
-                               # 新旧行不可直接横向比较, 每行显式记录 cost
-                               cost=(r_json or {}).get("cost"),
-                               fill_mode=FILL_MODE, target_mode=TARGET_MODE,
-                               daily_mean_ret=m.get("daily_mean_ret"),
-                               excess_annual=m.get("excess_annual"),
-                               excess_annual_ungated=m.get("excess_annual_ungated"),
-                               excess_annual_gated=m.get("excess_annual_gated"),
-                               ic_mean=m.get("ic_mean"),
-                               ic_pos_ratio=m.get("ic_pos_ratio"),
-                               alpha_score=m.get("alpha_score"),
-                               alpha_ic_ir=m.get("alpha_ic_ir"),
-                               alpha_ic_mean=m.get("alpha_ic_mean"),
-                               alpha_day_pos_ratio=m.get("alpha_day_pos_ratio"),
-                               decile_monotonic=m.get("decile_monotonic"),
-                               top5_excess=m.get("top5_excess"),
-                               ls_spread=m.get("ls_spread"),
-                               max_drawdown=m.get("max_drawdown"),
-                               annual_return=m.get("annual_return"),
-                               benchmark_annual=m.get("benchmark_annual"),
-                               benchmark_pool_annual=m.get("benchmark_pool_annual"),
-                               excess_pool_annual=m.get("excess_pool_annual"),
-                               win_rate=m.get("win_rate"), trades=m.get("trades"),
-                               turnover_annual=m.get("turnover_annual"),
-                               wf_report=m.get("wf_report"))
-                    # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
-                    # 5 仓组合靠几笔运气交易刷出的日均收益不再主导排序);
-                    # alpha_score 缺失(旧结果无 overall 段)时退回旧口径
-                    a = m.get("alpha_score")
-                    if a is not None:
-                        keep = (m.get("max_drawdown") is not None
-                                and (best is None
-                                     or (a > (best.get("alpha_score") or -9e9)
-                                         and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
-                    else:
-                        key_ret = ("daily_mean_ret" if TARGET_MODE == "daily"
-                                   else "excess_annual")
-                        keep = (m.get("max_drawdown") is not None
-                                and m.get(key_ret) is not None
-                                and (best is None
-                                     or (m[key_ret] > (best.get(key_ret) or -9e9)
-                                         and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
-                    row["kept"] = bool(keep)
-                    if keep:
-                        best = dict(row)
-                        best["data"] = data
-                        log["best"] = best
-                        ex_s = ("-" if m.get("excess_annual") is None
-                                else f"{m['excess_annual']:+.2%}")
-                        dd_s = ("-" if m.get("max_drawdown") is None
-                                else f"{m['max_drawdown']:.2%}")
-                        print(f"    ✓ 本轮最优: alpha_score {a} · 超额 {ex_s} "
-                              f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
-                              f"回撤 {dd_s}", flush=True)
-                    else:
-                        ex_s = ("-" if m.get("excess_annual") is None
-                                else f"{m['excess_annual']:+.2%}")
-                        dd_s = ("-" if m.get("max_drawdown") is None
-                                else f"{m['max_drawdown']:.2%}")
-                        print(f"    · 不保留: alpha_score {a} · 超额 {ex_s} "
-                              f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
-                              f"回撤 {dd_s}", flush=True)
-                    log["experiments"].append(row)
-                    tried.add(key)
-                    _dsr_pbo_report(log)          # issue #18 3.3: 每个实验后刷新 DSR/PBO 报告
-                    _save(log)
-
-                done_cfgs += 1
-                if best and _judge(best)[0]:
-                    _final_judge(log, lb, best, champ)
-                    champ = log.get("champion") or champ
-                    if log.get("status") == "passed":
-                        return
-                    finalized.add(tag)
-                    log["finalized"] = sorted(finalized)
-                    _save(log)
-
+            if not batch:
+                if disk_blocked:
+                    print(f"[disk] {disk_blocked} 个配置因磁盘不足延后, 60s 后重试",
+                          flush=True)
+                    time.sleep(60)
+                    continue          # 批次不推进 cycle, 等磁盘腾出后重试
                 if limit and done_cfgs >= limit:
                     log["message"] = (f"已完成 {done_cfgs} 个标签配置（调试模式），退出；"
                                       f"最优 {_fmt_daily(best.get('daily_mean_ret')) if best else '-'}")
                     _save(log)
                     print("[done] " + log["message"], flush=True)
                     return
-
-            if not progressed:
                 # 一轮配置池跑完: 对本轮最优做一次 75/25 终判(留出段只在此被检验,
                 # 不再以不可达的 1%/日 为唯一触发条件), 之后进入下一批
                 if best and best["label"] not in finalized:
@@ -1134,11 +1265,53 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 log["message"] = f"批次 {cycle} · 扩展新标签/特征组合"
                 _save(log)
                 print(f"[cycle] 进入批次 {cycle}", flush=True)
-            else:
-                cycle += 1
-                log["cycle"] = cycle
-                _save(log)
+                print(f"[running] 仍在探索, 已试 {len(tried)} 组, "
+                      f"最优 {_fmt_daily(best.get('daily_mean_ret')) if best else '-'}",
+                      flush=True)
+                time.sleep(2)
+                continue
 
+            log["status"] = "running"
+            log["cycle"] = cycle
+            # P/threads 来自 env_probe（issue #22 T2）; ZT_ML_AUTO_ENV=0 → (1,8)
+            # 完全回退旧串行行为（池内 p=1 即逐配置阻塞执行）
+            p, threads = _env_plan(mem_per_worker_gb=4.5, want_n=len(batch))
+            prof = _env_probe()
+            try:                      # R7 防御: 记录本批数据集口径版本（当前恒单源）
+                from research.zt_ml_tb.config import LABEL_LOGIC_VER as _lver
+            except Exception:
+                _lver = "?"
+            print(f"[batch] 批次 {cycle} · {len(batch)} 配置 · P={p} threads={threads} · "
+                  f"cores={prof['cores_logical']} load1={prof['load1']:.1f} "
+                  f"mem_avail={prof['mem_avail_gb']:.1f}GB disk_free={free:.2f}GB "
+                  f"LABEL_LOGIC_VER={_lver}", flush=True)
+            best, done_cfgs, hit_pause = _pool_run(
+                batch, p, threads, log, tried, best, cycle, limit, done_cfgs)
+            champ = log.get("champion") or champ
+            if log.get("status") == "passed":
+                return
+            if hit_pause:
+                _mark_paused(log)
+                return
+            if limit and done_cfgs >= limit:
+                log["message"] = (f"已完成 {done_cfgs} 个标签配置（调试模式），退出；"
+                                  f"最优 {_fmt_daily(best.get('daily_mean_ret')) if best else '-'}")
+                _save(log)
+                print("[done] " + log["message"], flush=True)
+                return
+            # 批后终判（旧逐配置判定, 并行化后统一在批尾; 留出段仍只终判一次）
+            if best and _judge(best)[0] and best["label"] not in finalized:
+                lb_best = _lb_from_tag(best["label"])
+                _final_judge(log, lb_best, best, champ)
+                champ = log.get("champion") or champ
+                if log.get("status") == "passed":
+                    return
+                finalized.add(best["label"])
+                log["finalized"] = sorted(finalized)
+                _save(log)
+            cycle += 1
+            log["cycle"] = cycle
+            _save(log)
             print(f"[running] 仍在探索, 已试 {len(tried)} 组, "
                   f"最优 {_fmt_daily(best.get('daily_mean_ret')) if best else '-'}",
                   flush=True)

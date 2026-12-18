@@ -32,6 +32,11 @@ import numpy as np
 import pandas as pd
 
 from zt_features import add_env, compute_features, load_bars
+from research.env_probe import lgb_threads
+
+# issue #22 T1: 线程数由 env_probe 自适应（ZT_ML_THREADS/ZT_ML_AUTO_ENV 可覆盖）,
+# 替代原硬编码 num_threads=8
+_THREADS = lgb_threads()
 
 DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
 OUT_DIR = os.path.dirname(DB)
@@ -150,7 +155,7 @@ def _lgb_params():
     return dict(objective="binary", metric="auc", learning_rate=0.05,
                 num_leaves=63, min_child_samples=200, feature_fraction=0.8,
                 bagging_fraction=0.8, bagging_freq=1, lambda_l2=5.0,
-                num_threads=8, verbose=-1)
+                num_threads=_THREADS, verbose=-1)
 
 
 

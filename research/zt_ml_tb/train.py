@@ -22,6 +22,11 @@ from .config import (OOS_PARQ, RESULT, ROLL_RESULT, CV_RESULT, EQUITY,
 from . import config
 from .build import (_status, _lgb_train_valid, _purge_days, _train_cutoff,
                     _label_weights)
+from ..env_probe import lgb_threads
+
+# issue #22 T1: 线程数由 env_probe 自适应（ZT_ML_THREADS/ZT_ML_AUTO_ENV 可覆盖）,
+# 模块级取一次, 替代原硬编码 num_threads=8
+_THREADS = lgb_threads()
 
 FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",
               "volume_ratio", "turn_ratio", "pos120", "pos60",
@@ -183,7 +188,7 @@ def _lgb_params():
     p = dict(objective="regression", metric="rmse", learning_rate=0.03,
              num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
              bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
-             max_bin=127, num_threads=8, verbose=-1)
+             max_bin=127, num_threads=_THREADS, verbose=-1)
     if MONO:
         p["monotone_constraints"] = [-1 if f in MONO_DOWN else 0 for f in FEATURES]
         p["monotone_constraints_method"] = "advanced"
@@ -398,7 +403,7 @@ def train():
                          band_days=int(len(band)))
         t1 = time.time()
         model = _lgb_train_valid(params, tr)
-        p = model.predict(te[FEATURES], num_threads=8)
+        p = model.predict(te[FEATURES], num_threads=_THREADS)
         m = _year_metrics(te, p)
         m["best_iter"] = int(model.best_iteration)
         m["embargo"] = m_embargo
@@ -524,14 +529,14 @@ def holdout():
     model = lgb.train(params, dtr, num_boost_round=800, valid_sets=[dva],
                       callbacks=[lgb.early_stopping(80, verbose=False),
                                  lgb.log_evaluation(0)])
-    p = model.predict(te[FEATURES], num_threads=8)
+    p = model.predict(te[FEATURES], num_threads=_THREADS)
     print(f"训练完成 {time.time()-t1:.0f}s, best_iter={model.best_iteration}", flush=True)
     _status(stage="holdout_score", progress=85, message="样本外打分与评估")
 
     years = {}
     for y in sorted(te["date"].str[:4].unique()):
         sub = te[te["date"].str[:4] == y]
-        ps = model.predict(sub[FEATURES], num_threads=8)
+        ps = model.predict(sub[FEATURES], num_threads=_THREADS)
         years[y] = {**_year_metrics(sub, ps), **_alpha_metrics(sub, ps)}
     overall = {**_year_metrics(te, p), **_alpha_metrics(te, p)}
     event = _event_study(df)
