@@ -178,14 +178,17 @@ def _raise_for_code(code: int, message: str, request_id: str | None) -> None:
     raise exc(f"同花顺接口返回失败: {message or '-'}", code=code, request_id=request_id)
 
 
-def _http_get_json(path: str, params: dict | None = None) -> dict:
+def _http_get_json(path: str, params: dict | None = None,
+                   api_key: str | None = None) -> dict:
     """GET 并返回完整响应信封。
 
     重试策略: 网络异常 / HTTP 5xx / HTTP 429 / code∈{4001,5001,5002,5003} 走指数退避;
     鉴权(2001/2003)、参数(1001—1004)、无数据(3001/3002/3004) 立即失败, 不浪费配额。
+    api_key 显式传入时直接使用 (供 ths_finance 等补充源 provider 复用同一请求基建),
+    否则回落到本模块 get_api_key()。
     """
     url = BASE_URL + path
-    headers = {"X-api-key": get_api_key(), "Accept": "application/json"}
+    headers = {"X-api-key": api_key or get_api_key(), "Accept": "application/json"}
     last_err = ""
 
     for attempt in range(MAX_RETRIES + 1):
@@ -416,7 +419,8 @@ def _bars_frame(items: list[dict]) -> pd.DataFrame:
 
 
 def fetch_daily_bars(symbols: Iterable[str], start: str, end: str,
-                     adjust: str = "forward", strict: bool = True
+                     adjust: str = "forward", strict: bool = True,
+                     api_key: str | None = None
                      ) -> dict[str, pd.DataFrame]:
     """批量取日线, 返回 {项目代码: DataFrame}。
 
@@ -464,7 +468,7 @@ def fetch_daily_bars(symbols: Iterable[str], start: str, end: str,
                           "start": _to_ms(seg_start), "end": _to_ms(seg_end)}
                 if kind == "stock":
                     params["adjust"] = adjust
-                data = _data(_http_get_json(path, params))
+                data = _data(_http_get_json(path, params, api_key=api_key))
                 for block in data.get("item") or []:
                     try:
                         sym = from_thscode(block.get("thscode") or "")
@@ -537,9 +541,10 @@ def _snapshot_ts(data: dict) -> str:
 
 # ==================== 交易日历 ====================
 
-def fetch_trading_days() -> list[str]:
+def fetch_trading_days(api_key: str | None = None) -> list[str]:
     """A 股近一年交易日 (官方固定窗口 [今日-1年, 今日])。"""
-    item = _data(_http_get_json("/api/a-share/calendar/trading-days")).get("item") or []
+    item = _data(_http_get_json("/api/a-share/calendar/trading-days",
+                                api_key=api_key)).get("item") or []
     out = []
     for it in item:
         d = it.get("date")
