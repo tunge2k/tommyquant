@@ -52,6 +52,9 @@ RESEARCH_START = "2005-01-01"   # 与 research/zt_ml_tb/config.py START_DATE 保
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
 DISK_LOW_GB = float(os.environ.get("ZT_ML_DISK_LOW_GB", "6.0"))     # 低于此剩余空间触发清理
 DISK_TARGET_GB = float(os.environ.get("ZT_ML_DISK_TARGET_GB", "8.0"))  # 清理到此目标
+# issue #22 T2: 并行度上限（#21 评估「P=4~6 起, 不追求 28 核满开」）; 批内配置数再多
+# 也不超过此值, 防止 want_n=len(batch) 把 P 顶到内存公式上限导致单 worker 线程过少。
+PARALLEL_MAX = int(os.environ.get("ZT_ML_PARALLEL_MAX", "6"))
 TARGET_MODE = os.environ.get("ZT_ML_TARGET_MODE", "benchmark_excess")
 TARGET_EXCESS = float(os.environ.get("ZT_ML_TARGET_EXCESS", "0.03"))   # 扣费后年化超额目标
 TARGET_IC = float(os.environ.get("ZT_ML_TARGET_IC", "0.02"))          # 留出段 Rank IC 均值目标
@@ -1275,7 +1278,8 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             log["cycle"] = cycle
             # P/threads 来自 env_probe（issue #22 T2）; ZT_ML_AUTO_ENV=0 → (1,8)
             # 完全回退旧串行行为（池内 p=1 即逐配置阻塞执行）
-            p, threads = _env_plan(mem_per_worker_gb=4.5, want_n=len(batch))
+            p, threads = _env_plan(mem_per_worker_gb=4.5,
+                                   want_n=min(len(batch), PARALLEL_MAX))
             prof = _env_probe()
             try:                      # R7 防御: 记录本批数据集口径版本（当前恒单源）
                 from research.zt_ml_tb.config import LABEL_LOGIC_VER as _lver

@@ -117,8 +117,9 @@ class TestProbe(_CleanEnv):
         self.assertGreaterEqual(p["mem_total_gb"], 0.0)
 
     def test_plan_never_raises_on_broken_prof(self):
-        # 探测快照缺字段/为空 → 回退 (1, 8), 不抛
-        self.assertEqual(plan(4.5, 4, {}), (1, 8))
+        # 探测快照缺字段 → 回退 (1, 8), 不抛。注意必须传「非空但坏」的 dict:
+        # {} 是 falsy, plan 会忽略注入值改走真实 probe(), 断言随机器状态漂移。
+        self.assertEqual(plan(4.5, 4, dict(broken=True)), (1, 8))
         self.assertEqual(plan(4.5, 4, dict(cores_logical=0)), (1, 8))
 
     def test_plan_never_raises_when_probe_explodes(self):
