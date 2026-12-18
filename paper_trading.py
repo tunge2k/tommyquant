@@ -489,33 +489,61 @@ def _is_st_code(code: str, trade_date: str) -> bool:
         return False
 
 
-def _limit_block_reason(conn, code, price, side: str, trade_date: str) -> str | None:
-    """盘中实时价撮合的涨跌停拦截: 现价触及涨停拒买 / 触及跌停拒卖
+def _pre_close_of(conn, code: str, trade_date: str) -> float | None:
+    """涨跌停基准价: 优先当日实时快照的 pre_close, 缺失退回 trade_date 前最近日线收盘"""
+    day = str(trade_date)[:10]
+    try:
+        row = conn.execute(
+            "SELECT ts,pre_close FROM realtime_quote WHERE symbol=? AND ts>=? "
+            "ORDER BY ts DESC LIMIT 1", (code, day + " 00:00:00")).fetchone()
+        if row and str(row[0])[:10] == day and row[1] and float(row[1]) > 0:
+            return float(row[1])
+    except Exception:
+        pass
+    return _prev_closes(conn, [code], trade_date).get(code)
 
-    - 基准价 = trade_date 之前最近一根日线收盘; 取不到时不拦截 (无法判定,
-      宁可放行也不误伤), 板块口径与回测一致 (主板10%/创业科创20%/北交所30%,
-      ETF 仍 10%)。
-    - 差值 > PRICE_TOL (半分钱) 必须放行, 只拦真正触板的价。
-    - 本函数即 issue #17 第二段的盘口钩子: 封单/五档等可成交性判定后续在
-      此扩展, 不引入新依赖/新表。
-    返回拦截原因字符串, 可成交返回 None。
+
+def _can_fill(side: str, code: str, px: float, pre_close: float | None,
+              is_st: bool, trade_date: str) -> tuple[bool, str]:
+    """现价能否在该方向成交 (第一段: 涨跌停价格拦截)
+
+    - 买入现价 ≥ 涨停价 / 卖出现价 ≤ 跌停价 → 不可成交, 附拒绝原因。
+    - 差值 > PRICE_TOL (半分钱) 必须放行, 涨停下方 1 分照常成交。
+    - 板块口径与回测一致 (主板10%/创业科创20%/北交所30%, ETF 10%);
+      is_st 取不到时按板块默认涨跌幅, 不因缺字段放行。
+    - issue #17 第二段盘口钩子: 封单金额/五档深度/部分成交接入后在此扩展
+      depth 参数与判定, 不改撮合链路, 不引入新依赖/新表。
+
+    返回 (是否可成交, 拒绝原因); 可成交时原因为空串。
+    """
+    if not px or float(px) <= 0 or not pre_close or float(pre_close) <= 0:
+        return True, ""
+    pct = price_limits.price_limit_pct(code, trade_date, is_st)
+    up, down = price_limits.limit_prices(pre_close, pct)
+    if side == "buy" and (price_limits.at_price(px, up) or float(px) > up):
+        return False, f"涨停拦截 ({code} 现价 {px:.2f} 达涨停价 {up:.2f}, 拒绝买入)"
+    if side == "sell" and (price_limits.at_price(px, down) or float(px) < down):
+        return False, f"跌停拦截 ({code} 现价 {px:.2f} 达跌停价 {down:.2f}, 拒绝卖出)"
+    return True, ""
+
+
+def _limit_block_reason(conn, code, price, side: str, trade_date: str) -> str | None:
+    """盘中实时价撮合的涨跌停拦截 (由 _buy/_sell 入口统一调用)
+
+    基准价优先取当日快照 pre_close, 缺失退回昨收日线; 取不到时不拦截
+    (无法判定, 宁可放行也不误伤)。返回拦截原因字符串, 可成交返回 None。
     """
     try:
         if not price or float(price) <= 0:
             return None
-        prev = _prev_closes(conn, [code], trade_date).get(code)
+        prev = _pre_close_of(conn, code, trade_date)
         if not prev or prev <= 0:
             return None
-        pct = price_limits.price_limit_pct(
-            code, trade_date, _is_st_code(code, trade_date))
-        up, down = price_limits.limit_prices(prev, pct)
-        if side == "buy" and price_limits.at_price(price, up):
-            return f"涨停拦截 ({code} 现价 {price:.2f} 达涨停价 {up:.2f}, 拒绝买入)"
-        if side == "sell" and price_limits.at_price(price, down):
-            return f"跌停拦截 ({code} 现价 {price:.2f} 达跌停价 {down:.2f}, 拒绝卖出)"
+        ok, note = _can_fill(side, code, price, prev,
+                             _is_st_code(code, trade_date), trade_date)
+        return None if ok else note
     except Exception:
         return None      # 拦截判定自身异常不阻断正常交易
-    return None
 
 
 def _buy(conn, aid, code, name, qty, ref_price, reason, cm: CostModel,
@@ -853,9 +881,10 @@ def _tick_rebalance(conn, acc, ts, intraday=None) -> None:
 def _apply_signal(conn, aid, acc, names, cm, sig, prices, ts, reason) -> None:
     """把策略产出的 SignalEvent (buys/sells/sell_reasons) 映射到平台既有撮合函数。
     与回测引擎口径一致: sells 整仓清出, buys 等权建仓到 weight_fraction。
-    策略只出信号; 成本/碎单/低买高卖全由 _buy/_sell/_rebalance_to_target 把关。
-    涨跌停价格拦截已实现于 _buy/_sell 入口 (_limit_block_reason, 现价触板即拒);
-    封单/五档等盘口级可成交性拦截待盘口数据接入后在该函数扩展 (issue #17 第二段)。"""
+    策略只出信号; 已实现的撮合把关 (在 _buy/_sell/_rebalance_to_target 内):
+      成本/费率、碎单门槛、涨跌停价格拦截 (_can_fill, 现价触板即拒)、低买高卖调仓。
+    待盘口数据实现 (issue #17 第二段): 封单金额、五档深度、部分成交; 接入后只需
+      在 _can_fill 内扩展 depth 参数, 不改撮合链路。"""
     if sig is None:
         return
     p = acc["params"] or {}

@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -151,6 +152,41 @@ class PaperPriceLimitTest(unittest.TestCase):
         self.assertEqual(pt.get_trades(aid), [])
         self.assertIn("涨停拦截", pt._price_note())
 
+    # ---------- 钩子位: _can_fill 纯函数 ----------
+    def test_can_fill_hook(self):
+        """可成交性判定抽成纯函数 (第二段盘口只在此扩展), 返回 (bool, reason)"""
+        ok, note = pt._can_fill("buy", "sh600000", 11.0, 10.0, False, "2026-12-18")
+        self.assertFalse(ok)                              # 涨停价拒买
+        self.assertIn("涨停拦截", note)
+        ok, note = pt._can_fill("sell", "sh600000", 9.0, 10.0, False, "2026-12-18")
+        self.assertFalse(ok)                              # 跌停价拒卖
+        self.assertIn("跌停拦截", note)
+        ok, note = pt._can_fill("buy", "sh600000", 10.99, 10.0, False, "2026-12-18")
+        self.assertTrue(ok)                               # 涨停下方 1 分放行
+        self.assertEqual(note, "")
+        ok, note = pt._can_fill("buy", "sh600000", 11.2, 10.0, False, "2026-12-18")
+        self.assertFalse(ok)                              # 越过涨停价同样拒买
+
+    def test_pre_close_priority_from_realtime_quote(self):
+        """基准价优先取当日快照 pre_close: 昨收日线 1.0 / 快照 pre_close 2.0 → 涨停 2.20"""
+        self._insert_prev_close(CODE, 1.0)
+        today = datetime.now().strftime("%Y-%m-%d")
+        data_store.save_realtime([
+            {"symbol": CODE, "ts": today + " 14:56:52", "price": 2.20, "pre_close": 2.0},
+        ])
+        aid = pt.create_account("快照昨收", "ETF网格策略", 1_000_000,
+                                GRID_PARAMS, fee=ZERO_FEE)
+        conn = data_store.get_conn()
+        try:
+            fp = pt._buy(conn, aid, CODE, "测试标的", 100, 2.20, "测试买入",
+                         CostModel(**ZERO_FEE))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertIsNone(fp)                             # 拒买
+        self.assertEqual(pt.get_trades(aid), [])
+        self.assertIn("涨停价 2.20", pt._price_note())    # 用的是快照 pre_close 而非日线
+
     # ---------- 验收 4: 四条路径全覆盖 (无绕过) ----------
     def test_all_tick_paths_route_through_buy_sell(self):
         """四条 tick 路径的成交都必须经 _buy/_sell 入口 (含调仓/信号中转)"""
@@ -165,6 +201,10 @@ class PaperPriceLimitTest(unittest.TestCase):
         # 拦截逻辑必须挂在 _buy/_sell 入口 (唯一撮合出口)
         self.assertIn("_limit_block_reason", inspect.getsource(pt._buy))
         self.assertIn("_limit_block_reason", inspect.getsource(pt._sell))
+        # 成交流水只有 _log_trade 一处写入, 且只被 _buy/_sell 调用 → 无绕过通道
+        self.assertEqual(inspect.getsource(pt).count("INSERT INTO paper_trade"), 1)
+        self.assertEqual(inspect.getsource(pt._buy).count("_log_trade("), 1)
+        self.assertEqual(inspect.getsource(pt._sell).count("_log_trade("), 1)
 
     # ---------- 验收 7: 展示口径不变 ----------
     def test_price_map_display_untouched(self):

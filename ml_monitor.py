@@ -230,6 +230,50 @@ def _caliber_diff(bm: dict, res: dict, sim: dict) -> list:
     return diffs
 
 
+# =====================================================================
+# issue #8: 买卖双向流水展示层纯函数（与 streamlit 解耦, 便于单测; 只读）
+# =====================================================================
+
+FLOW_COLS = ("side", "sym", "date", "price", "shares", "notional", "fee",
+             "cash_after", "pnl", "ret", "hold", "reason", "score")
+
+
+def flows_summary(flows: list) -> dict:
+    """issue #8: 买卖流水汇总/配平校验（界面顶部指标与单测共用）。
+    cash_flow 为按流水重放的净现金流: 买 = -(notional+fee), 卖 = notional-fee;
+    与 sim 的现金口径一致, 故「起始现金 + cash_flow」应闭合到期末权益。"""
+    buys = sells = 0
+    fee_total = 0.0
+    cash_flow = 0.0
+    for f in flows or []:
+        notional = float(f.get("notional") or 0.0)
+        fee = float(f.get("fee") or 0.0)
+        fee_total += fee
+        if f.get("side") == "buy":
+            buys += 1
+            cash_flow -= notional + fee
+        elif f.get("side") == "sell":
+            sells += 1
+            cash_flow += notional - fee
+    return dict(buys=buys, sells=sells, imbalance=buys - sells,
+                fee_total=fee_total, cash_flow=cash_flow)
+
+
+def flows_table(flows: list, side: str = None):
+    """issue #8: 流水展示表。side 取 None/全部、'buy'、'sell' 过滤;
+    按 date,sym,side 排序（同日同标的买卖配对显示）。空输入返回带表头的空表。"""
+    df = pd.DataFrame(flows or [])
+    if df.empty:
+        return pd.DataFrame(columns=list(FLOW_COLS))
+    if side in ("buy", "sell"):
+        df = df[df["side"] == side]
+    cols = [c for c in FLOW_COLS if c in df.columns]
+    df = df.sort_values(["date", "sym", "side"])[cols].reset_index(drop=True)
+    # 记录层保留全精度（验收3 要求流水重放严格等于现金路径）, 展示层按金额取 2 位
+    return df.round({"price": 3, "notional": 2, "fee": 2, "cash_after": 2,
+                     "pnl": 2, "ret": 6})
+
+
 def render(lang: str = "zh"):
     zh = lang == "zh"
 
@@ -661,23 +705,15 @@ def render(lang: str = "zh"):
             st.info(T("该结果早于流水功能上线，重跑 sim 后可见买卖双向流水。",
                       "Result predates flow logging; rerun sim to populate flows."))
         else:
-            fd = pd.DataFrame(flows)
-            nb = int((fd["side"] == "buy").sum())
-            ns = int((fd["side"] == "sell").sum())
-            fee_sum = float(pd.to_numeric(fd.get("fee"), errors="coerce").fillna(0).sum())
+            fs = flows_summary(flows)
             mm = st.columns(4)
-            mm[0].metric(T("买入笔数", "Buys"), nb)
-            mm[1].metric(T("卖出笔数", "Sells"), ns)
-            mm[2].metric(T("配平差额", "Imbalance"), nb - ns)
-            mm[3].metric(T("总手续费(元)", "Total fees"), f"{fee_sum:,.0f}")
+            mm[0].metric(T("买入笔数", "Buys"), fs["buys"])
+            mm[1].metric(T("卖出笔数", "Sells"), fs["sells"])
+            mm[2].metric(T("配平差额", "Imbalance"), fs["imbalance"])
+            mm[3].metric(T("总手续费(元)", "Total fees"), f"{fs['fee_total']:,.0f}")
             opt_all, opt_buy, opt_sell = (T("全部", "All"), T("买入", "Buy"), T("卖出", "Sell"))
             sel_s = st.selectbox(T("方向筛选", "Side filter"), [opt_all, opt_buy, opt_sell])
-            v = fd if sel_s == opt_all else fd[fd["side"] == ("buy" if sel_s == opt_buy else "sell")]
-            cols = [c for c in ("date", "side", "sym", "price", "shares", "notional",
-                                "fee", "cash_after", "hold", "hold_days", "reason",
-                                "pnl", "ret", "exit_px", "entry_px", "entry_date",
-                                "score") if c in v.columns]
-            v = v.sort_values(["date", "sym", "side"])[cols]
+            v = flows_table(flows, {opt_all: None, opt_buy: "buy", opt_sell: "sell"}[sel_s])
             if zh:  # 方向取值也一并中文化, 表头由 _cn 统一映射
                 v = v.assign(side=v["side"].map({"buy": "买入", "sell": "卖出"}))
             st.dataframe(_cn(v), width="stretch", hide_index=True)
