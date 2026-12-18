@@ -28,7 +28,7 @@ FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
          # 缺任一即容器内 import data_store 失败 (ModuleNotFoundError)
          "db.py", "etf_store.py", "downloaders.py", "feat_cache.py",
          "perf_report.py", "news_fetcher.py", "update_worker.py", "doh_patch.py",
-         "htbr_source.py", "exchange_source.py", "ths_source.py",
+         "htbr_source.py", "exchange_source.py", "ths_source.py", "ths_finance.py",
          "macro_source.py", "rt_feed.py",
          "custom_strategy.py",
          "ml_limit_up.py",

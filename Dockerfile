@@ -49,6 +49,7 @@ COPY doh_patch.py .
 COPY htbr_source.py .
 COPY exchange_source.py .
 COPY ths_source.py .
+COPY ths_finance.py .
 COPY macro_source.py .
 COPY rt_feed.py .
 COPY custom_strategy.py .

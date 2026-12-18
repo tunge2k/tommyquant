@@ -197,7 +197,7 @@ class BarsTest(unittest.TestCase):
         ts.resolve_asset_type = self._old_type
 
     def test_stock_window_split_under_10_years(self):
-        def fake(path, params=None):
+        def fake(path, params=None, api_key=None):
             self.calls.append((path, dict(params or {})))
             blocks = [{"thscode": c, "timestamp": 1, "item": [_bar("2020-01-02")]}
                       for c in params["thscodes"].split(",")]
@@ -215,7 +215,7 @@ class BarsTest(unittest.TestCase):
         self.assertFalse(out["sh600519"].empty)
 
     def test_stock_batch_max_10_codes_per_call(self):
-        def fake(path, params=None):
+        def fake(path, params=None, api_key=None):
             self.calls.append(params)
             return _envelope([{"thscode": c, "timestamp": 1, "item": [_bar("2024-01-02")]}
                               for c in params["thscodes"].split(",")])
@@ -236,7 +236,7 @@ class BarsTest(unittest.TestCase):
     def test_etf_non_strict_clips_to_5_years(self):
         ts.resolve_asset_type = lambda s: "etf"
 
-        def fake(path, params=None):
+        def fake(path, params=None, api_key=None):
             self.calls.append((path, dict(params or {})))
             return _envelope([{"thscode": "513100.SH", "timestamp": 1,
                                "item": [_bar("2025-01-02")]}])
@@ -269,7 +269,7 @@ class BarsTest(unittest.TestCase):
                         "item": [_bar("2020-01-02", 1.1), _bar("2020-01-03", 1.2)]}]),
         ]
 
-        def fake(path, params=None):
+        def fake(path, params=None, api_key=None):
             return seq.pop(0)
 
         ts._http_get_json = fake
@@ -292,7 +292,7 @@ class SnapshotTest(unittest.TestCase):
         ts.resolve_asset_type = self._old_type
 
     def test_etf_and_stock_rows(self):
-        def fake(path, params=None):
+        def fake(path, params=None, api_key=None):
             if path == "/api/fund/market/snapshot":
                 return _envelope([{"thscode": "513100.SH", "last_price": 2.088,
                                    "price_change_ratio_pct": 1.9, "open_price": 2.0,
@@ -369,7 +369,7 @@ class FinancialTest(unittest.TestCase):
         self.assertAlmostEqual(r["revenue_yoy"], 8.8)
 
     def test_indicator_percent_values(self):
-        def fake(path, params=None):
+        def fake(path, params=None, api_key=None):
             return {"code": 0, "message": "ok", "data": {"abilities": [
                 {"ability": "profitability", "indicators": [
                     {"index_id": "sale_gross_margin", "value": "89.12000000"},
