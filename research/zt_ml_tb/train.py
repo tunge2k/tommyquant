@@ -185,10 +185,12 @@ def _neutral_ic_compare(df0, df1):
     return out
 
 def _lgb_params():
+    # seed 固定: feature_fraction/bagging 的行列采样默认 seed=0=按时间随机,
+    # 不钉 seed 则同数据同线程两次训练结果也不可复现（issue #22 T3 前置修复）
     p = dict(objective="regression", metric="rmse", learning_rate=0.03,
              num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
              bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
-             max_bin=127, num_threads=_THREADS, verbose=-1)
+             max_bin=127, num_threads=_THREADS, seed=42, verbose=-1)
     if MONO:
         p["monotone_constraints"] = [-1 if f in MONO_DOWN else 0 for f in FEATURES]
         p["monotone_constraints_method"] = "advanced"
