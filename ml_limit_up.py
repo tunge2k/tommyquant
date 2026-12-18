@@ -93,165 +93,6 @@ class Scorer:
     def _series(self, df: pd.DataFrame):
         return compute_series(df, self.circ_offset)
 
-
-def compute_series(df: pd.DataFrame, circ_offset: float):
-    """单只标的的契约时间序列特征 (训练与打分同源, 无前视)。
-
-    返回 {特征名: pd.Series} 或 None (数据不足/缺列)。
-    """
-    if df is None or len(df) < 70:
-        return None
-    need = ("date", "close", "high", "low", "volume", "turnover_pct",
-            "cap_yi", "limit_up", "ma5", "ma10", "ma20", "ma60", "pct")
-    if any(c not in df.columns for c in need):
-        return None
-
-    dates = pd.to_datetime(df["date"])
-    close = pd.to_numeric(df["close"], errors="coerce").astype("float64")
-    ret1 = pd.to_numeric(df["pct"], errors="coerce").astype("float64") / 100.0
-    preclose = close / (1.0 + ret1)
-    high = pd.to_numeric(df["high"], errors="coerce").astype("float64")
-    low = pd.to_numeric(df["low"], errors="coerce").astype("float64")
-    vol = pd.to_numeric(df["volume"], errors="coerce").astype("float64")
-    turn = pd.to_numeric(df["turnover_pct"], errors="coerce").astype("float64")
-    lu = pd.to_numeric(df["limit_up"], errors="coerce").fillna(0).astype("float64")
-    open_ = _open(df)
-    amt = pd.to_numeric(df.get("amount"), errors="coerce")
-    amp = (high - low) / preclose.replace(0, np.nan)
-
-    o = {
-        "ret1": ret1, "amp": amp,
-        "mom5": close.pct_change(5), "mom10": close.pct_change(10),
-        "mom20": close.pct_change(20), "mom60": close.pct_change(60),
-        "ret_10": close.pct_change(10), "ret_120": close.pct_change(120),
-        "ret_250": close.pct_change(250),
-        "ma5_dev": close / df["ma5"] - 1, "ma10_dev": close / df["ma10"] - 1,
-        "ma20_dev": close / df["ma20"] - 1, "ma60_dev": close / df["ma60"] - 1,
-        "ma120_dev": close / close.rolling(120).mean() - 1,
-        "ma20_slope5": (df["ma20"] - df["ma20"].shift(5)) / df["ma20"].shift(5),
-        "ret1_lag": ret1.shift(1), "pct_lag": ret1.shift(1),
-        "vol20": ret1.rolling(20, min_periods=10).std(),
-        "vol60": ret1.rolling(60, min_periods=20).std(),
-        "vol5": ret1.rolling(5, min_periods=2).std(),
-        "vol_ratio_5_20": ret1.rolling(5, min_periods=2).std()
-        / ret1.rolling(20, min_periods=10).std(),
-        "vol_ratio_20_60": ret1.rolling(20, min_periods=10).std()
-        / ret1.rolling(60, min_periods=20).std(),
-        "turn5": turn.rolling(5, min_periods=2).mean(),
-        "turn20": turn.rolling(20, min_periods=5).mean(),
-        "turn_ratio": turn / turn.rolling(20, min_periods=5).mean().replace(0, np.nan),
-        "turn5_ratio": turn.rolling(5, min_periods=2).mean()
-        / turn.rolling(20, min_periods=5).mean(),
-        "turn_cv20": turn.rolling(20, min_periods=5).std()
-        / turn.rolling(20, min_periods=5).mean(),
-        "volume_ratio": vol / vol.rolling(20, min_periods=5).mean(),
-        "vol_ma5_ratio": vol / vol.rolling(5, min_periods=2).mean(),
-        "vr5": vol / vol.rolling(5, min_periods=2).mean(),
-        "high60_dist": close / high.rolling(60, min_periods=20).max() - 1,
-        "low60_dist": close / low.rolling(60, min_periods=20).min() - 1,
-        "pos60": (close - low.rolling(60, min_periods=20).min())
-        / (high.rolling(60, min_periods=20).max()
-           - low.rolling(60, min_periods=20).min()),
-        "pos120": (close - low.rolling(120, min_periods=30).min())
-        / (high.rolling(120, min_periods=30).max()
-           - low.rolling(120, min_periods=30).min()),
-        "range20": high.rolling(20, min_periods=5).max()
-        / low.rolling(20, min_periods=5).min() - 1,
-        "up_days20": (ret1 > 0).rolling(20, min_periods=5).sum(),
-        "limit20": lu.rolling(20, min_periods=5).sum(),
-        "limit60": lu.rolling(60, min_periods=10).sum(),
-        "amp20": amp.rolling(20, min_periods=5).mean(),
-        "amp5": amp.rolling(5, min_periods=2).mean(),
-        "amp_ratio": amp / amp.rolling(5, min_periods=2).mean(),
-        "big_up20": (ret1 >= 0.095).rolling(20, min_periods=5).sum(),
-        "down_vol20": (-ret1.clip(upper=0)).rolling(20, min_periods=5).sum(),
-        "ret_skew20": ret1.rolling(20, min_periods=5).skew(),
-        "ma5_ma20_spread": df["ma5"] / df["ma20"] - 1,
-        "new_high20_dist": close / high.rolling(20, min_periods=5).max() - 1,
-        "ma_spread": (df["ma5"] - df["ma20"]) / df["ma20"],
-        "higher_low20": (low.rolling(20, min_periods=5).min()
-                         > low.rolling(40, min_periods=10).min()
-                         ).astype(float),
-        "close_pos": (close - low) / (high - low).replace(0, np.nan),
-        "upper_shadow": (high - np.maximum(close, open_))
-        / preclose.replace(0, np.nan),
-        "lower_shadow": (np.minimum(close, open_) - low)
-        / preclose.replace(0, np.nan),
-        "gap": open_ / preclose - 1,
-        "log_circ_mv": np.log(pd.to_numeric(df["cap_yi"],
-                             errors="coerce").clip(lower=1.0)) + self.circ_offset,
-        "log_close": np.log(close.clip(lower=0.01)),
-        "is_st": pd.Series(0.0, index=df.index),
-        "is_star": pd.Series(0.0, index=df.index),
-    }
-    if amt is not None and amt.notna().any():
-        vwap = amt / vol.replace(0, np.nan)
-        o["vwap_dev"] = close / vwap - 1
-        o["amount_ratio5"] = amt / amt.rolling(5, min_periods=2).mean()
-        o["log_amount20"] = np.log(amt.rolling(20, min_periods=5).mean().clip(lower=1.0))
-    else:
-        o["vwap_dev"] = pd.Series(np.nan, index=df.index)
-        o["amount_ratio5"] = pd.Series(np.nan, index=df.index)
-        o["log_amount20"] = pd.Series(np.nan, index=df.index)
-
-    # V2 事件强度: streak = 连续涨停段长 (非涨停日为 0)
-    is_lu = (lu > 0).astype(float)
-    streak = is_lu * (is_lu.groupby((is_lu == 0).cumsum()).cumcount() + 1)
-    o["streak"] = streak
-    o["one_price20"] = _one_price20(df)
-    o["lu_cnt20"] = is_lu.rolling(20, min_periods=5).sum()
-    o["lu_cnt60"] = is_lu.rolling(60, min_periods=10).sum()
-    o["first_board20"] = (is_lu * (streak == 1)).rolling(20, min_periods=5).sum()
-    o["high_streak20"] = streak.rolling(20, min_periods=5).max()
-    tmean = turn.rolling(20, min_periods=5).mean()
-    tstd = turn.rolling(20, min_periods=5).std()
-    o["turn_z20"] = (turn - tmean) / tstd.replace(0, np.nan)
-
-    # V3 首板回调 / Alpha158 衍生
-    idx = np.arange(len(df), dtype=float)
-    lu_idx = pd.Series(np.where(is_lu > 0, idx, np.nan)).ffill()
-    o["days_since_lu"] = (idx - lu_idx).clip(upper=60)
-    lu_close = close.where(is_lu > 0).ffill()
-    o["lu_ret_since"] = close / lu_close - 1
-    lu_turn = turn.where(is_lu > 0).ffill()
-    o["lu_turn_ratio"] = lu_turn / tmean.replace(0, np.nan)
-    if amt is not None and amt.notna().any():
-        lu_amt = amt.where(is_lu > 0).ffill()
-        o["lu_amt_ratio"] = lu_amt / amt.rolling(20, min_periods=5).mean().replace(0, np.nan)
-    else:
-        o["lu_amt_ratio"] = pd.Series(np.nan, index=df.index)
-    hmax20 = high.rolling(20, min_periods=5).max()
-    lmin20 = low.rolling(20, min_periods=5).min()
-    o["days_since_high20"] = (close >= hmax20 * 0.999).astype(float)
-    o["rsvr20"] = (close - lmin20) / (hmax20 - lmin20).replace(0, np.nan)
-    up_gain = ret1.clip(lower=0).rolling(20, min_periods=5).sum()
-    dn_loss = (-ret1.clip(upper=0)).rolling(20, min_periods=5).sum()
-    o["sumd20"] = (up_gain - dn_loss) / (up_gain + dn_loss).replace(0, np.nan)
-    o["vstd20"] = vol.rolling(20, min_periods=5).std() \
-        / vol.rolling(20, min_periods=5).mean().replace(0, np.nan)
-
-    # V4 量能极端事件
-    if amt is not None and amt.notna().any():
-        vma5 = vol.rolling(5, min_periods=2).mean()
-        vma20 = vol.rolling(20, min_periods=5).mean()
-        ama20 = amt.rolling(20, min_periods=5).mean()
-        o["vol_spike5"] = np.maximum(0.0, vol / vma5.replace(0, np.nan) - 1)
-        o["vol_spike20"] = np.maximum(0.0, vol / vma20.replace(0, np.nan) - 1)
-        o["amt_spike20"] = np.maximum(0.0, amt / ama20.replace(0, np.nan) - 1)
-        o["vol_spike_x_ret"] = o["vol_spike20"] * np.sign(ret1)
-        o["vol_spike_x_pos"] = o["vol_spike20"] * o["pos60"]
-        o["limit_up_spike"] = ((is_lu > 0)
-                              & (vol / vma20.replace(0, np.nan) > 3)
-                              ).astype(float)
-    else:
-        for k in ("vol_spike5", "vol_spike20", "amt_spike20",
-                  "vol_spike_x_ret", "vol_spike_x_pos", "limit_up_spike"):
-            o[k] = pd.Series(np.nan, index=df.index)
-
-    # vp_state: 量比放大且换手抬升 (Scorer 契约口径)
-    o["vp_state"] = ((o["vr5"] > 1.2) & (turn > tmean)).astype(float)
-    return o, dates
-
     # ---- 批量: 单只时间序列 + 截面 rank/市场情绪 ----
     def prepare_batch(self, feat: dict, codes):
         """返回 {code: (dts, X)}; X 列序 = self.features。
@@ -338,6 +179,165 @@ def compute_series(df: pd.DataFrame, circ_offset: float):
             return {}
         p = self._booster.predict(np.vstack(rows))
         return {c: float(v) for c, v in zip(keep, p)}
+
+
+def compute_series(df: pd.DataFrame, circ_offset: float):
+    """单只标的的契约时间序列特征 (训练与打分同源, 无前视)。
+
+    返回 {特征名: pd.Series} 或 None (数据不足/缺列)。
+    """
+    if df is None or len(df) < 70:
+        return None
+    need = ("date", "close", "high", "low", "volume", "turnover_pct",
+            "cap_yi", "limit_up", "ma5", "ma10", "ma20", "ma60", "pct")
+    if any(c not in df.columns for c in need):
+        return None
+
+    dates = pd.to_datetime(df["date"])
+    close = pd.to_numeric(df["close"], errors="coerce").astype("float64")
+    ret1 = pd.to_numeric(df["pct"], errors="coerce").astype("float64") / 100.0
+    preclose = close / (1.0 + ret1)
+    high = pd.to_numeric(df["high"], errors="coerce").astype("float64")
+    low = pd.to_numeric(df["low"], errors="coerce").astype("float64")
+    vol = pd.to_numeric(df["volume"], errors="coerce").astype("float64")
+    turn = pd.to_numeric(df["turnover_pct"], errors="coerce").astype("float64")
+    lu = pd.to_numeric(df["limit_up"], errors="coerce").fillna(0).astype("float64")
+    open_ = _open(df)
+    amt = pd.to_numeric(df.get("amount"), errors="coerce")
+    amp = (high - low) / preclose.replace(0, np.nan)
+
+    o = {
+        "ret1": ret1, "amp": amp,
+        "mom5": close.pct_change(5), "mom10": close.pct_change(10),
+        "mom20": close.pct_change(20), "mom60": close.pct_change(60),
+        "ret_10": close.pct_change(10), "ret_120": close.pct_change(120),
+        "ret_250": close.pct_change(250),
+        "ma5_dev": close / df["ma5"] - 1, "ma10_dev": close / df["ma10"] - 1,
+        "ma20_dev": close / df["ma20"] - 1, "ma60_dev": close / df["ma60"] - 1,
+        "ma120_dev": close / close.rolling(120).mean() - 1,
+        "ma20_slope5": (df["ma20"] - df["ma20"].shift(5)) / df["ma20"].shift(5),
+        "ret1_lag": ret1.shift(1), "pct_lag": ret1.shift(1),
+        "vol20": ret1.rolling(20, min_periods=10).std(),
+        "vol60": ret1.rolling(60, min_periods=20).std(),
+        "vol5": ret1.rolling(5, min_periods=2).std(),
+        "vol_ratio_5_20": ret1.rolling(5, min_periods=2).std()
+        / ret1.rolling(20, min_periods=10).std(),
+        "vol_ratio_20_60": ret1.rolling(20, min_periods=10).std()
+        / ret1.rolling(60, min_periods=20).std(),
+        "turn5": turn.rolling(5, min_periods=2).mean(),
+        "turn20": turn.rolling(20, min_periods=5).mean(),
+        "turn_ratio": turn / turn.rolling(20, min_periods=5).mean().replace(0, np.nan),
+        "turn5_ratio": turn.rolling(5, min_periods=2).mean()
+        / turn.rolling(20, min_periods=5).mean(),
+        "turn_cv20": turn.rolling(20, min_periods=5).std()
+        / turn.rolling(20, min_periods=5).mean(),
+        "volume_ratio": vol / vol.rolling(20, min_periods=5).mean(),
+        "vol_ma5_ratio": vol / vol.rolling(5, min_periods=2).mean(),
+        "vr5": vol / vol.rolling(5, min_periods=2).mean(),
+        "high60_dist": close / high.rolling(60, min_periods=20).max() - 1,
+        "low60_dist": close / low.rolling(60, min_periods=20).min() - 1,
+        "pos60": (close - low.rolling(60, min_periods=20).min())
+        / (high.rolling(60, min_periods=20).max()
+           - low.rolling(60, min_periods=20).min()),
+        "pos120": (close - low.rolling(120, min_periods=30).min())
+        / (high.rolling(120, min_periods=30).max()
+           - low.rolling(120, min_periods=30).min()),
+        "range20": high.rolling(20, min_periods=5).max()
+        / low.rolling(20, min_periods=5).min() - 1,
+        "up_days20": (ret1 > 0).rolling(20, min_periods=5).sum(),
+        "limit20": lu.rolling(20, min_periods=5).sum(),
+        "limit60": lu.rolling(60, min_periods=10).sum(),
+        "amp20": amp.rolling(20, min_periods=5).mean(),
+        "amp5": amp.rolling(5, min_periods=2).mean(),
+        "amp_ratio": amp / amp.rolling(5, min_periods=2).mean(),
+        "big_up20": (ret1 >= 0.095).rolling(20, min_periods=5).sum(),
+        "down_vol20": (-ret1.clip(upper=0)).rolling(20, min_periods=5).sum(),
+        "ret_skew20": ret1.rolling(20, min_periods=5).skew(),
+        "ma5_ma20_spread": df["ma5"] / df["ma20"] - 1,
+        "new_high20_dist": close / high.rolling(20, min_periods=5).max() - 1,
+        "ma_spread": (df["ma5"] - df["ma20"]) / df["ma20"],
+        "higher_low20": (low.rolling(20, min_periods=5).min()
+                         > low.rolling(40, min_periods=10).min()
+                         ).astype(float),
+        "close_pos": (close - low) / (high - low).replace(0, np.nan),
+        "upper_shadow": (high - np.maximum(close, open_))
+        / preclose.replace(0, np.nan),
+        "lower_shadow": (np.minimum(close, open_) - low)
+        / preclose.replace(0, np.nan),
+        "gap": open_ / preclose - 1,
+        "log_circ_mv": np.log(pd.to_numeric(df["cap_yi"],
+                             errors="coerce").clip(lower=1.0)) + circ_offset,
+        "log_close": np.log(close.clip(lower=0.01)),
+        "is_st": pd.Series(0.0, index=df.index),
+        "is_star": pd.Series(0.0, index=df.index),
+    }
+    if amt is not None and amt.notna().any():
+        vwap = amt / vol.replace(0, np.nan)
+        o["vwap_dev"] = close / vwap - 1
+        o["amount_ratio5"] = amt / amt.rolling(5, min_periods=2).mean()
+        o["log_amount20"] = np.log(amt.rolling(20, min_periods=5).mean().clip(lower=1.0))
+    else:
+        o["vwap_dev"] = pd.Series(np.nan, index=df.index)
+        o["amount_ratio5"] = pd.Series(np.nan, index=df.index)
+        o["log_amount20"] = pd.Series(np.nan, index=df.index)
+
+    # V2 事件强度: streak = 连续涨停段长 (非涨停日为 0)
+    is_lu = (lu > 0).astype(float)
+    streak = is_lu * (is_lu.groupby((is_lu == 0).cumsum()).cumcount() + 1)
+    o["streak"] = streak
+    o["one_price20"] = _one_price20(df)
+    o["lu_cnt20"] = is_lu.rolling(20, min_periods=5).sum()
+    o["lu_cnt60"] = is_lu.rolling(60, min_periods=10).sum()
+    o["first_board20"] = (is_lu * (streak == 1)).rolling(20, min_periods=5).sum()
+    o["high_streak20"] = streak.rolling(20, min_periods=5).max()
+    tmean = turn.rolling(20, min_periods=5).mean()
+    tstd = turn.rolling(20, min_periods=5).std()
+    o["turn_z20"] = (turn - tmean) / tstd.replace(0, np.nan)
+
+    # V3 首板回调 / Alpha158 衍生
+    idx = np.arange(len(df), dtype=float)
+    lu_idx = pd.Series(np.where(is_lu > 0, idx, np.nan)).ffill()
+    o["days_since_lu"] = (idx - lu_idx).clip(upper=60)
+    lu_close = close.where(is_lu > 0).ffill()
+    o["lu_ret_since"] = close / lu_close - 1
+    lu_turn = turn.where(is_lu > 0).ffill()
+    o["lu_turn_ratio"] = lu_turn / tmean.replace(0, np.nan)
+    if amt is not None and amt.notna().any():
+        lu_amt = amt.where(is_lu > 0).ffill()
+        o["lu_amt_ratio"] = lu_amt / amt.rolling(20, min_periods=5).mean().replace(0, np.nan)
+    else:
+        o["lu_amt_ratio"] = pd.Series(np.nan, index=df.index)
+    hmax20 = high.rolling(20, min_periods=5).max()
+    lmin20 = low.rolling(20, min_periods=5).min()
+    o["days_since_high20"] = (close >= hmax20 * 0.999).astype(float)
+    o["rsvr20"] = (close - lmin20) / (hmax20 - lmin20).replace(0, np.nan)
+    up_gain = ret1.clip(lower=0).rolling(20, min_periods=5).sum()
+    dn_loss = (-ret1.clip(upper=0)).rolling(20, min_periods=5).sum()
+    o["sumd20"] = (up_gain - dn_loss) / (up_gain + dn_loss).replace(0, np.nan)
+    o["vstd20"] = vol.rolling(20, min_periods=5).std() \
+        / vol.rolling(20, min_periods=5).mean().replace(0, np.nan)
+
+    # V4 量能极端事件
+    if amt is not None and amt.notna().any():
+        vma5 = vol.rolling(5, min_periods=2).mean()
+        vma20 = vol.rolling(20, min_periods=5).mean()
+        ama20 = amt.rolling(20, min_periods=5).mean()
+        o["vol_spike5"] = np.maximum(0.0, vol / vma5.replace(0, np.nan) - 1)
+        o["vol_spike20"] = np.maximum(0.0, vol / vma20.replace(0, np.nan) - 1)
+        o["amt_spike20"] = np.maximum(0.0, amt / ama20.replace(0, np.nan) - 1)
+        o["vol_spike_x_ret"] = o["vol_spike20"] * np.sign(ret1)
+        o["vol_spike_x_pos"] = o["vol_spike20"] * o["pos60"]
+        o["limit_up_spike"] = ((is_lu > 0)
+                              & (vol / vma20.replace(0, np.nan) > 3)
+                              ).astype(float)
+    else:
+        for k in ("vol_spike5", "vol_spike20", "amt_spike20",
+                  "vol_spike_x_ret", "vol_spike_x_pos", "limit_up_spike"):
+            o[k] = pd.Series(np.nan, index=df.index)
+
+    # vp_state: 量比放大且换手抬升 (Scorer 契约口径)
+    o["vp_state"] = ((o["vr5"] > 1.2) & (turn > tmean)).astype(float)
+    return o, dates
 
 
 def _open(df):
