@@ -190,11 +190,15 @@ def _lgb_params():
     # force_row_wise: LightGBM 默认按首轮实测耗时自动选 col/row-wise 直方图,
     # 两轮系统负载不同会选不同方案 → 浮点求和顺序不同 → score 出现 ~1e-7 微差
     # （T3 首轮 t3a 实测 281166 行差 max 1.6e-7）; 显式钉死构造方案保证 bit 级复现。
+    # deterministic: 部分直方图/梯度循环默认 schedule(dynamic), 线程抢块顺序随
+    # 系统负载变 → 归约顺序随负载漂移; 该参数强制静态划分（T3 实测: 钉 seed +
+    # force_row_wise 后, 串行轮与并行轮的 t3a score 仍差同一批 281166 行,
+    # 且两轮各自内部 bit 全等 → 负载相关动态调度所致）。
     p = dict(objective="regression", metric="rmse", learning_rate=0.03,
              num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
              bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
              max_bin=127, num_threads=_THREADS, seed=42,
-             force_row_wise=True, verbose=-1)
+             force_row_wise=True, deterministic=True, verbose=-1)
     if MONO:
         p["monotone_constraints"] = [-1 if f in MONO_DOWN else 0 for f in FEATURES]
         p["monotone_constraints_method"] = "advanced"

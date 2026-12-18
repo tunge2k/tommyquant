@@ -42,7 +42,7 @@ SIM_EXTRA = dict(ZT_ML_TOPN="3", ZT_ML_GATE="0.9", ZT_ML_MINHOLD="3",
 
 # result json 中随运行时间变化的字段, 不参与全等断言
 VOLATILE = {"elapsed_s", "train_elapsed_s", "sim_elapsed_s", "updated_at",
-            "finished_at", "wall_s", "ts"}
+            "finished_at", "wall_s", "ts", "saved_at"}
 
 
 def log(msg):
