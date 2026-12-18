@@ -186,11 +186,15 @@ def _neutral_ic_compare(df0, df1):
 
 def _lgb_params():
     # seed 固定: feature_fraction/bagging 的行列采样默认 seed=0=按时间随机,
-    # 不钉 seed 则同数据同线程两次训练结果也不可复现（issue #22 T3 前置修复）
+    # 不钉 seed 则同数据同线程两次训练结果也不可复现（issue #22 T3 前置修复）。
+    # force_row_wise: LightGBM 默认按首轮实测耗时自动选 col/row-wise 直方图,
+    # 两轮系统负载不同会选不同方案 → 浮点求和顺序不同 → score 出现 ~1e-7 微差
+    # （T3 首轮 t3a 实测 281166 行差 max 1.6e-7）; 显式钉死构造方案保证 bit 级复现。
     p = dict(objective="regression", metric="rmse", learning_rate=0.03,
              num_leaves=63, min_data_in_leaf=800, feature_fraction=0.8,
              bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
-             max_bin=127, num_threads=_THREADS, seed=42, verbose=-1)
+             max_bin=127, num_threads=_THREADS, seed=42,
+             force_row_wise=True, verbose=-1)
     if MONO:
         p["monotone_constraints"] = [-1 if f in MONO_DOWN else 0 for f in FEATURES]
         p["monotone_constraints_method"] = "advanced"
@@ -440,6 +444,8 @@ def train():
 
     res = dict(phase="wf", mode="walk_forward",   # issue #10: 主评估标识, _val_done 据此续跑
                cost=COST, cost_source=config.COST_SOURCE, top_n=TOP_N,
+               # issue #23 P0-1: 口径徽标所需字段, 随结果落盘供界面同源读取
+               label_logic_ver=config.LABEL_LOGIC_VER, fill_mode=config.FILL_MODE,
                min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                first_test_year=FIRST_TEST_YEAR,
@@ -563,6 +569,8 @@ def holdout():
 
     res = dict(mode="holdout_75_25", phase=PHASE, cost=COST,
                cost_source=config.COST_SOURCE, top_n=TOP_N,
+               # issue #23 P0-1: 口径徽标字段(同 wf 分支)
+               label_logic_ver=config.LABEL_LOGIC_VER, fill_mode=config.FILL_MODE,
                min_amount=MIN_AMOUNT,
                tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
                target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,
