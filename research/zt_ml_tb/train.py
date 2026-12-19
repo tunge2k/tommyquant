@@ -659,7 +659,7 @@ def feat():
         dv = np.array([dec_ret[i] for i in di])
         mono = (float(pd.Series(di).corr(pd.Series(dv), method="spearman"))
                 if len(di) > 2 else float("nan"))
-        # 与参照因子的日截面 spearman 相关均值（issue #6 共线剔除标准 >0.9）
+        # 与参照因子的日截面 spearman 相关均值（issue #24 Step 1 共线剔除标准 >0.7）
         corr_ref = {}
         for r in refs:
             if r not in d.columns:
@@ -675,7 +675,7 @@ def feat():
             corr_ref[r] = round(float(cr.mean()), 3)
         ic_ret = round(float(ic_r.mean()), 4)
         # 入模门槛（issue #6, 单因子诊断标注, 不自动改 FEATURES）:
-        # |IC|>=0.02 且 十分位单调方向与 IC 一致 且 与参照因子相关 <= 0.9
+        # |IC|>=0.02 且 |ICIR|>=0.3 且 十分位单调方向与 IC 一致 且 与参照因子相关 <= 0.7
         mono_ok = (np.isfinite(mono) and ic_ret != 0
                    and np.sign(mono) == np.sign(ic_ret))
         corr_max = max((abs(v) for v in corr_ref.values()), default=0.0)
@@ -709,7 +709,8 @@ def feat():
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(dict(rows=int(len(df)), tag=TAG,
                        date_start=str(df["date"].min()), date_end=str(df["date"].max()),
-                       ic_threshold=ic_thr, corr_threshold=corr_thr,
+                       ic_threshold=ic_thr, icir_threshold=icir_thr,
+                       corr_threshold=corr_thr,
                        refs=refs, factors=out), fh,
                   ensure_ascii=False, indent=1)
     print(f"结果写入 {path}, 用时 {time.time()-t0:.0f}s", flush=True)
