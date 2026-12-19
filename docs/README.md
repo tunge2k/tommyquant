@@ -102,8 +102,11 @@
    标签：连续 max_ret_w 或三重障碍（止盈 up% / 止损 dn% / w 日到期）
         ▼  ② train（research.zt_ml_tb train）
    LightGBM 回归 · walk-forward 滚动重训 · 75% 训练 / 25% 留出(12 日 purge)
+   walk-forward 年度 OOS 排除不完整年度（数据内最大年份, issue #14）
         ▼  ③ sim（research.zt_ml_tb sim）
-   组合模拟：TopK 选股 + 障碍离场 + 排名缓冲换股 + 双边 0.2% 成本
+   组合模拟：TopK 选股 + 障碍离场 + 排名缓冲换股 + 双边成本
+   成本口径（issue #14 校准）: 默认读系统真实费率 app_settings（买入单边≈0.19%、
+   卖出单边≈0.24%，对称单边 COST≈0.001375）; ZT_ML_COST=0.002 可回退旧口径对照
    产出：日均净收益 / 年化 / 最大回撤 / 胜率 / 年换手
         ▼
    评估：日均净收益 ≥ 1%（目标）→ 75/25 终判
