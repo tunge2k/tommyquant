@@ -133,7 +133,7 @@ elif page == "help":
     help.render()
 
 st.divider()
-st.caption("🔬 数据来自 akshare (新浪财经) · 仅供研究参考，不构成投资建议")
+st.caption("🔬 多源数据（Tushare / 同花顺 / 掘金 / AKShare 等）· 仅供研究参考，不构成投资建议")
 
 # 末尾统一落库: 参数被修改后自动记住最近一次设置
 _persist_bt_settings()

@@ -11,6 +11,14 @@ def render():
     backtest_start = pd.Timestamp(st.session_state["backtest_start"])
     backtest_end = pd.Timestamp(st.session_state["backtest_end"])
 
+    # 窄屏判定 (提到 render() 开头: 地图与绩效块共用, 避免绩效块拿不到)
+    _ua = ""
+    try:
+        _ua = str(st.context.headers.get("User-Agent", ""))
+    except Exception:
+        pass
+    _is_mobile = any(k in _ua for k in ("Android", "iPhone", "iPad", "Mobile"))
+
     # ---- 紧凑 hero 行 (取代旧的 _render_top_nav: 侧边栏已有品牌按钮, 首页不需重复) ----
     _hero_sub = t("home_sub")
     st.markdown(f"""
@@ -19,6 +27,81 @@ def render():
   <div style="color:var(--text-tertiary);font-size:0.8125rem;">{_hero_sub}</div>
 </div>
 """, unsafe_allow_html=True)
+
+    # ---- 策略绩效概览 (参数未变时直接回显最近一次回测; 首屏前置, 默认展开) ----
+    with st.expander(t('strat_perf'), expanded=True):
+        st.caption(f"{t('dash_range')}: {backtest_start.strftime('%Y-%m-%d')} ~ "
+                   f"{backtest_end.strftime('%Y-%m-%d')}")
+
+        _dash_params = {
+            k: _bt_params(k, initial_capital, hold_days, top_n, limit_up_pct,
+                          backtest_start, backtest_end)
+            for k in DASH_STRATEGIES}
+        _need_run = [k for k in DASH_STRATEGIES
+                     if not (data_store.get_backtest_result(k, _bt_sig(_dash_params[k]))
+                             or data_store.get_latest_backtest_result(k))]
+        feat_data = require_data() if _need_run else {}
+
+        with st.spinner(t("running_bt")):
+            results = {}
+            for key in DASH_STRATEGIES:
+                try:
+                    results[key] = load_or_run_backtest(
+                        key, feat_data, initial_capital, hold_days, top_n,
+                        limit_up_pct, backtest_start, backtest_end)
+                except Exception as e:
+                    st.error(f"{key} 回测失败: {e}")
+
+        _metas = [r.get("_meta") or {} for r in results.values()]
+        if _metas and all(m.get("created_at") for m in _metas):
+            _ts = max(m["created_at"] for m in _metas)
+            if any(m.get("stale_params") for m in _metas):
+                _hint = "参数/区间已调整，可到「策略回测」点「开始回测」生成新结果"
+            elif any(m.get("stale") for m in _metas):
+                _hint = "行情数据已更新，可到「策略回测」点「开始回测」刷新"
+            else:
+                _hint = "参数未变更，直接展示已保存结果"
+            st.caption(f"📌 最近回测：{_ts} · {_hint}")
+
+        st.subheader(t("perf_compare"))
+        if results:
+            # 窄屏每策略独占一行, 避免多策略 KPI 数字被挤压截断
+            col_perf = st.columns(1 if _is_mobile else len(results))
+        else:
+            col_perf = []          # 无已保存回测结果时不能 st.columns(0), 否则整页崩溃
+        for i, (name, r) in enumerate(results.items()):
+            # calc_performance 在曲线点数 < 2 时返回空 dict, 取值必须走 .get 兜底
+            p = r.get("performance") or {}
+            with col_perf[i % len(col_perf)]:
+                st.markdown(f"**{name}**")
+                m1, m2 = st.columns(2)
+                m1.metric(t("total_return"), f"{p.get('total_return', 0):+.1f}%")
+                m2.metric("CAGR", f"{p.get('cagr', 0):+.1f}%")
+                m3, m4 = st.columns(2)
+                m3.metric(t("max_drawdown"), f"{p.get('max_drawdown', 0):.1f}%")
+                m4.metric(t("sharpe"), f"{p.get('sharpe', 0):.2f}")
+                m5, m6 = st.columns(2)
+                m5.metric(t("final_value"), fmt_money(p.get('final_value', 0)))
+                m6.metric(t("hit_rate"), f"{p.get('hit_rate', 0):.1f}%")
+
+        # 资金曲线
+        st.subheader(t("equity_curve"))
+        fig = go.Figure()
+        for name, r in results.items():
+            curve = r["curve"]
+            init_val = curve["value"].iloc[0]
+            curve_norm = curve["value"] / init_val * 100
+            fig.add_trace(go.Scatter(
+                x=curve["date"], y=curve_norm, mode="lines", name=name, line=dict(width=2)))
+        fig.update_layout(paper_bgcolor="#141c2c", plot_bgcolor="#141c2c",
+                          height=350, margin=dict(l=0, r=20, t=20, b=0),
+                          yaxis_title=t("equity_axis"), xaxis_title="", hovermode="x unified",
+                          font=dict(color="#eef2f8"), legend=dict(font=dict(color="#b6c2d6")))
+        fig.update_xaxes(showgrid=False, tickfont=dict(color="#b6c2d6"))
+        fig.update_yaxes(showgrid=True, gridcolor="rgba(148,176,214,0.12)", tickfont=dict(color="#b6c2d6"))
+        st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
+
+    st.divider()
 
     # ---- 全球主要市场: 浏览器端直连腾讯行情 (2 秒刷新, 不经 Streamlit 重绘) ----
     import data_manager
@@ -95,42 +178,19 @@ def render():
         f'<div class="cname" style="left:{_x}%;top:{_y}%">{_c}</div>'
         for _c, (_x, _y) in _LABEL_POS.items())
 
-    # 各国涨跌色系: 中文 涨=红系/跌=绿系, 英文 涨=绿系/跌=红系
-    # 色系内每个国家用不同色阶, 保证相邻国家可区分 (东亚 中/韩/日, 欧洲 英/法/德)
-    _RED_SHADES = {
-        "中国": "#d32f2f", "美国": "#e64a19", "日本": "#c2185b", "韩国": "#b71c1c",
-        "澳大利亚": "#f4511e", "德国": "#d81b60", "英国": "#bf360c", "法国": "#ad1457",
-        "香港": "#ef5350", "台湾": "#c62828", "新加坡": "#fb8c00", "泰国": "#e53935",
-        "印尼": "#dd2c00", "马来西亚": "#ff7043", "越南": "#e91e63",
-        "瑞士": "#ff5252", "荷兰": "#ffab91", "西班牙": "#f06292",
-        "巴西": "#d84315", "墨西哥": "#ef9a9a",
-    }
-    _GREEN_SHADES = {
-        "中国": "#2e7d32", "美国": "#00897b", "日本": "#558b2f", "韩国": "#1b5e20",
-        "澳大利亚": "#33691e", "德国": "#00695c", "英国": "#689f38", "法国": "#004d40",
-        "香港": "#66bb6a", "台湾": "#388e3c", "新加坡": "#7cb342", "泰国": "#43a047",
-        "印尼": "#4caf50", "马来西亚": "#9ccc65", "越南": "#26a69a",
-        "瑞士": "#a5d6a7", "荷兰": "#c5e1a5", "西班牙": "#81c784",
-        "巴西": "#4db6ac", "墨西哥": "#b2dfdb",
-    }
+    # 各国涨跌色: 统一三档低饱和色 (涨红/跌绿/中性), 遵循 A 股红涨绿跌 (英文界面互换)
     _zh = lang() != "en"
     _palette = {
-        "up": _RED_SHADES if _zh else _GREEN_SHADES,
-        "down": _GREEN_SHADES if _zh else _RED_SHADES,
-        "flat": "#3a4168",
+        "up": "#c24f57" if _zh else "#2e8f70",
+        "down": "#2e8f70" if _zh else "#c24f57",
+        "flat": "#263146",
     }
 
     st.markdown(f"### {t('global_markets')}")
     _mc = market_colors()
     # 高度兜底按设备区分: 手机 WebView 会屏蔽 JS 调 iframe 高度
-    # (frameElement/postMessage 均失效), 600 固定值在手机端留下大片空白。
-    # 手机内容约 320 (地图按屏宽 2:1 约 190 + 胶囊 + 两行脚注), 桌面约 580。
-    _ua = ""
-    try:
-        _ua = str(st.context.headers.get("User-Agent", ""))
-    except Exception:
-        pass
-    _is_mobile = any(k in _ua for k in ("Android", "iPhone", "iPad", "Mobile"))
+    # (frameElement/postMessage 均失效), 固定值在手机端留下大片空白。
+    # _is_mobile 已在 render() 开头统一判定 (地图与绩效块共用)
     _comp.html(
         paint_colors(
             _MARKET_CARDS_HTML
@@ -141,7 +201,7 @@ def render():
                 .replace("__LABELS__", _labels),
             _mc),
         # JS fitFrame 仍会按内容微调 (桌面生效); 此处仅为握手失效时的兜底
-        height=340 if _is_mobile else 600, scrolling=False)
+        height=340 if _is_mobile else 460, scrolling=False)
 
     st.divider()
 
@@ -294,79 +354,6 @@ def render():
         except Exception:
             pass
 
-    st.divider()
-
-    # ---- 策略绩效概览 (参数未变时直接回显最近一次回测) ----
-    with st.expander(t('strat_perf'), expanded=False):
-        st.caption(f"{t('dash_range')}: {backtest_start.strftime('%Y-%m-%d')} ~ "
-                   f"{backtest_end.strftime('%Y-%m-%d')}")
-
-        _dash_params = {
-            k: _bt_params(k, initial_capital, hold_days, top_n, limit_up_pct,
-                          backtest_start, backtest_end)
-            for k in DASH_STRATEGIES}
-        _need_run = [k for k in DASH_STRATEGIES
-                     if not (data_store.get_backtest_result(k, _bt_sig(_dash_params[k]))
-                             or data_store.get_latest_backtest_result(k))]
-        feat_data = require_data() if _need_run else {}
-
-        with st.spinner(t("running_bt")):
-            results = {}
-            for key in DASH_STRATEGIES:
-                try:
-                    results[key] = load_or_run_backtest(
-                        key, feat_data, initial_capital, hold_days, top_n,
-                        limit_up_pct, backtest_start, backtest_end)
-                except Exception as e:
-                    st.error(f"{key} 回测失败: {e}")
-
-        _metas = [r.get("_meta") or {} for r in results.values()]
-        if _metas and all(m.get("created_at") for m in _metas):
-            _ts = max(m["created_at"] for m in _metas)
-            if any(m.get("stale_params") for m in _metas):
-                _hint = "参数/区间已调整，可到「策略回测」点「开始回测」生成新结果"
-            elif any(m.get("stale") for m in _metas):
-                _hint = "行情数据已更新，可到「策略回测」点「开始回测」刷新"
-            else:
-                _hint = "参数未变更，直接展示已保存结果"
-            st.caption(f"📌 最近回测：{_ts} · {_hint}")
-
-        st.subheader(t("perf_compare"))
-        if results:
-            col_perf = st.columns(len(results))
-        else:
-            col_perf = []          # 无已保存回测结果时不能 st.columns(0), 否则整页崩溃
-        for i, (name, r) in enumerate(results.items()):
-            # calc_performance 在曲线点数 < 2 时返回空 dict, 取值必须走 .get 兜底
-            p = r.get("performance") or {}
-            with col_perf[i]:
-                st.markdown(f"**{name}**")
-                m1, m2 = st.columns(2)
-                m1.metric(t("total_return"), f"{p.get('total_return', 0):+.1f}%")
-                m2.metric("CAGR", f"{p.get('cagr', 0):+.1f}%")
-                m3, m4 = st.columns(2)
-                m3.metric(t("max_drawdown"), f"{p.get('max_drawdown', 0):.1f}%")
-                m4.metric(t("sharpe"), f"{p.get('sharpe', 0):.2f}")
-                m5, m6 = st.columns(2)
-                m5.metric(t("final_value"), fmt_money(p.get('final_value', 0)))
-                m6.metric(t("hit_rate"), f"{p.get('hit_rate', 0):.1f}%")
-
-        # 资金曲线
-        st.subheader(t("equity_curve"))
-        fig = go.Figure()
-        for name, r in results.items():
-            curve = r["curve"]
-            init_val = curve["value"].iloc[0]
-            curve_norm = curve["value"] / init_val * 100
-            fig.add_trace(go.Scatter(
-                x=curve["date"], y=curve_norm, mode="lines", name=name, line=dict(width=2)))
-        fig.update_layout(paper_bgcolor="#141430", plot_bgcolor="#141430",
-                          height=350, margin=dict(l=0, r=20, t=20, b=0),
-                          yaxis_title=t("equity_axis"), xaxis_title="", hovermode="x unified",
-                          font=dict(color="#f5f8ff"), legend=dict(font=dict(color="#c0cbe8")))
-        fig.update_xaxes(showgrid=False, tickfont=dict(color="#c0cbe8"))
-        fig.update_yaxes(showgrid=True, gridcolor="rgba(0,229,255,0.08)", tickfont=dict(color="#c0cbe8"))
-        st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
 
 
 # --- 📰 资讯详情页 (独立页面) ---

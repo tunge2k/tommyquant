@@ -123,8 +123,8 @@ def inject_css():
 
         /* ============ 5. 侧边栏 ============ */
         section[data-testid="stSidebar"] {
-            background: #ffffff;
-            border-right: 1px solid var(--border-subtle);
+            background: var(--cp-bg-1);
+            border-right: 1px solid var(--cp-border);
         }
         /* Streamlit 默认 360px 太宽, 我们收窄一点给主内容更多空间 */
         section[data-testid="stSidebar"] > div:first-child {
@@ -132,7 +132,7 @@ def inject_css():
             padding-left: 0.75rem !important;
             padding-right: 0.75rem !important;
         }
-        section[data-testid="stSidebar"] label { color: var(--text-secondary) !important; }
+        section[data-testid="stSidebar"] label { color: var(--cp-text-dim) !important; }
 
         /* 侧边栏导航项 —— 扁平一层, 所有功能平铺 */
         section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div {
@@ -141,10 +141,10 @@ def inject_css():
             transition: background-color 0.12s ease, color 0.12s ease;
         }
         section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:hover {
-            background: var(--bg-elevated);
+            background: var(--cp-bg-2);
         }
         section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div[data-selected="true"] {
-            background: var(--primary-50);
+            background: rgba(74, 168, 216, 0.12);
         }
         section[data-testid="stSidebar"] [data-testid="stRadioOption"] {
             /* 加大左内边距让短词 ("📰 资讯") 和长词视觉上左边对齐 */
@@ -154,27 +154,13 @@ def inject_css():
             display: none !important;        /* 隐藏 radio 圆点 */
         }
         section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div[data-selected="true"] p {
-            color: var(--primary-600) !important;
+            color: var(--cp-primary) !important;
             font-weight: 600 !important;
         }
         section[data-testid="stSidebar"] [data-testid="stRadioGroup"] p {
             font-size: 0.875rem !important;
-            color: var(--text-secondary);
+            color: var(--cp-text-dim);
             margin: 0 !important;
-        }
-        /* 分组分隔线: FLAT_NAV 里 portfolio 之后 (第 5 个 = nth-child(5))、
-           news 之后 (第 6 个 = nth-child(6)) 加一条灰色 1px 分隔线 */
-        section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(5) {
-            margin-bottom: 0.5rem;
-        }
-        section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(5)::after,
-        section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(6)::after {
-            content: "";
-            display: block;
-            height: 1px;
-            background: var(--border-subtle);
-            margin-top: 0.5rem;
-            margin-left: 0.25rem;
         }
 
         /* 侧边栏收起控件 */
@@ -194,7 +180,7 @@ def inject_css():
             width: 32px !important;
             height: 32px !important;
             padding: 0 !important;
-            color: var(--text-quaternary) !important;
+            color: var(--cp-text-faint) !important;
             display: flex !important;
             align-items: center;
             justify-content: center;
@@ -203,8 +189,8 @@ def inject_css():
         }
         [data-testid="stSidebarCollapsedControl"] button:hover,
         [data-testid="collapsedControl"] button:hover {
-            color: var(--primary-500) !important;
-            background: var(--bg-elevated) !important;
+            color: var(--cp-primary) !important;
+            background: var(--cp-bg-2) !important;
         }
         [data-testid="stSidebarCollapsedControl"] svg,
         [data-testid="collapsedControl"] svg { width: 18px !important; height: 18px !important; }
@@ -224,8 +210,8 @@ def inject_css():
             transition: all 0.15s ease;
         }
         section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button:hover {
-            color: var(--primary-500) !important;
-            background: var(--bg-elevated) !important;
+            color: var(--cp-primary) !important;
+            background: var(--cp-bg-2) !important;
         }
 
         /* 品牌按钮 */
@@ -897,86 +883,53 @@ def inject_css():
         }
 
         /* ================================================================ */
-        /* ============ 赛博朋克主题 (CYBERPUNK THEME OVERRIDE) ============ */
+        /* ============ 深色专业金融终端主题 (DARK FINANCE OVERRIDE) ====== */
         /* ================================================================ */
 
-        /* ---- 设计 Token: 最小色板 (霓虹青 + 电光蓝紫) ---- */
+        /* ---- 设计 Token: 深色专业金融终端色板 ---- */
         :root {
             /* 背景色阶 (深→浅) */
-            --cp-bg-0: #05050f;              /* 全局底色 深空黑 */
-            --cp-bg-1: #0a0a1f;              /* 侧边栏/容器底 深紫黑 */
-            --cp-bg-2: #141430;              /* 卡片/面板底 */
-            --cp-bg-3: #1c1c3e;              /* 悬浮/高亮底 */
-            /* 主色: 霓虹青 (统一主色调) */
-            --cp-primary: #00e5ff;           /* 主霓虹青 */
-            --cp-primary-dim: #00b8cc;       /* 暗青 (边框/次要) */
-            --cp-primary-glow: rgba(0, 229, 255, 0.5);
-            /* 强调色: 电光蓝紫 (点缀) */
-            --cp-accent: #7c6cff;            /* 电光蓝紫 */
-            /* 语义色 (去艳化, A股红涨绿跌) */
-            --cp-up: #ff4d6d;                /* 涨: 柔红 */
-            --cp-down: #3ddc84;              /* 跌: 柔绿 */
-            /* 文字 (高对比) */
-            --cp-text: #f5f8ff;              /* 主文字 亮冷白 */
-            --cp-text-dim: #c0cbe8;          /* 次要文字 (提亮保证可读) */
-            --cp-text-faint: #6b7596;        /* 辅助文字 (仅标签/说明) */
+            --cp-bg-0: #080c16;              /* 全局底色 */
+            --cp-bg-1: #0e1422;              /* 侧边栏/容器底 */
+            --cp-bg-2: #141c2c;              /* 卡片/面板底 */
+            --cp-bg-3: #1c263a;              /* 悬浮/高亮底 */
+            /* 主色: 低饱和钢青 (唯一交互主色) */
+            --cp-primary: #4aa8d8;
+            --cp-accent: #5f87ad;            /* 辅助蓝 (渐变/滚动条) */
+            /* 语义色 (A股红涨绿跌, 仅收益语义不作交互色) */
+            --cp-up: #e05a5a;
+            --cp-down: #2fae7c;
+            /* 文字 (三级对比, WCAG AA) */
+            --cp-text: #eef2f8;
+            --cp-text-dim: #b6c2d6;
+            --cp-text-faint: #7c8ca6;
             /* 边框 */
-            --cp-border: rgba(0, 229, 255, 0.22);
-            --cp-border-strong: rgba(0, 229, 255, 0.5);
-            /* 发光 */
-            --cp-glow: 0 0 8px rgba(0, 229, 255, 0.5), 0 0 20px rgba(0, 229, 255, 0.25);
+            --cp-border: rgba(148, 176, 214, 0.14);
+            --cp-border-strong: rgba(148, 176, 214, 0.28);
 
             /* ---- 覆盖 Streamlit 原生主题变量 (使 st.success/tabs/info 等走暗色) ---- */
-            --primary-50: rgba(0, 229, 255, 0.10);
-            --primary-100: rgba(0, 229, 255, 0.18);
-            --primary-200: rgba(0, 229, 255, 0.30);
-            --primary-300: rgba(0, 229, 255, 0.50);
-            --primary-400: rgba(0, 229, 255, 0.70);
-            --primary-500: #00e5ff;
-            --primary-600: #00b8cc;
-            --primary-700: #008a99;
-            --bg-page: #05050f;
-            --bg-card: #141430;
-            --bg-elevated: #1c1c3e;
-            --border-subtle: rgba(0, 229, 255, 0.22);
-            --border-default: rgba(0, 229, 255, 0.35);
-            --text-primary: #f5f8ff;
-            --text-secondary: #c0cbe8;
-            --text-tertiary: #8b95b5;
-            --text-quaternary: #6b7596;
+            --primary-50: rgba(74, 168, 216, 0.10);
+            --primary-100: rgba(74, 168, 216, 0.16);
+            --primary-200: rgba(74, 168, 216, 0.28);
+            --primary-300: rgba(74, 168, 216, 0.45);
+            --primary-400: rgba(74, 168, 216, 0.65);
+            --primary-500: #4aa8d8;
+            --primary-600: #3f93c2;
+            --primary-700: #357c9f;
+            --bg-page: #080c16;
+            --bg-card: #141c2c;
+            --bg-elevated: #1c263a;
+            --border-subtle: rgba(148, 176, 214, 0.14);
+            --border-default: rgba(148, 176, 214, 0.24);
+            --text-primary: #eef2f8;
+            --text-secondary: #b6c2d6;
+            --text-tertiary: #9aa8bd;
+            --text-quaternary: #7c8ca6;
         }
 
-        /* ---- 全局背景: 深空黑 + 淡网格 ---- */
+        /* ---- 全局背景: 纯深色底 (无网格/扫描线) ---- */
         .stApp {
-            background:
-                radial-gradient(ellipse at 15% 0%, rgba(124, 108, 255, 0.12) 0%, transparent 45%),
-                radial-gradient(ellipse at 85% 100%, rgba(0, 229, 255, 0.08) 0%, transparent 45%),
-                linear-gradient(180deg, var(--cp-bg-0) 0%, var(--cp-bg-1) 100%) !important;
-            background-attachment: fixed !important;
-        }
-        .stApp::before {
-            content: "";
-            position: fixed;
-            inset: 0;
-            background-image:
-                linear-gradient(rgba(0, 229, 255, 0.025) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(0, 229, 255, 0.025) 1px, transparent 1px);
-            background-size: 40px 40px;
-            pointer-events: none;
-            z-index: 0;
-        }
-        /* 扫描线: 极淡质感, 不挡字 */
-        .stApp::after {
-            content: "";
-            position: fixed;
-            inset: 0;
-            background: repeating-linear-gradient(
-                0deg, transparent, transparent 3px,
-                rgba(0, 0, 0, 0.05) 3px, rgba(0, 0, 0, 0.05) 4px
-            );
-            pointer-events: none;
-            z-index: 9998;
-            opacity: 0.10;
+            background: var(--cp-bg-0) !important;
         }
 
         /* ---- 文字 (高对比, 仅文本节点) ---- */
@@ -984,49 +937,20 @@ def inject_css():
             color: var(--cp-text) !important;
         }
         h1, h2, h3, h4 {
-            color: var(--cp-primary) !important;
-            text-shadow: 0 0 10px var(--cp-primary-glow) !important;
-            letter-spacing: 0.05em !important;
+            color: var(--cp-text) !important;
         }
-        h1, h2 { font-family: 'Courier New', 'Consolas', monospace !important; }
         h2 { border-bottom: 1px solid var(--cp-border); padding-bottom: 0.3rem; }
-
-        /* ---- 侧边栏 ---- */
-        section[data-testid="stSidebar"] {
-            background: linear-gradient(180deg, var(--cp-bg-1) 0%, var(--cp-bg-0) 100%) !important;
-            border-right: 1px solid var(--cp-border) !important;
-            box-shadow: 2px 0 20px rgba(0, 229, 255, 0.08) !important;
-        }
-        section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div[data-selected="true"] {
-            background: rgba(0, 229, 255, 0.10) !important;
-            border-left: 2px solid var(--cp-primary) !important;
-        }
-        section[data-testid="stSidebar"] [data-testid="stRadioGroup"] > div[data-selected="true"] p {
-            color: var(--cp-primary) !important;
-        }
-        section[data-testid="stSidebar"] [data-testid="stRadioGroup"] p {
-            color: var(--cp-text-dim) !important;
-        }
-        section[data-testid="stSidebar"] label { color: var(--cp-text-dim) !important; }
-        /* 侧边栏品牌按钮 */
-        section[data-testid="stSidebar"] button[kind="secondary"]:first-of-type {
-            color: var(--cp-primary) !important;
-            text-shadow: 0 0 10px var(--cp-primary-glow) !important;
-            font-family: 'Courier New', monospace !important;
-        }
 
         /* ---- Metric 卡片 ---- */
         div[data-testid="stMetric"] {
-            background: linear-gradient(135deg, var(--cp-bg-2) 0%, var(--cp-bg-1) 100%) !important;
+            background: var(--cp-bg-2) !important;
             border: 1px solid var(--cp-border) !important;
             border-radius: 8px !important;
             padding: 0.75rem 1rem !important;
-            box-shadow: 0 0 10px rgba(0, 229, 255, 0.06) !important;
-            transition: all 0.25s ease !important;
+            transition: border-color 0.25s ease !important;
         }
         div[data-testid="stMetric"]:hover {
-            border-color: var(--cp-primary) !important;
-            box-shadow: var(--cp-glow) !important;
+            border-color: var(--cp-border-strong) !important;
         }
         /* Metric 标签 (覆盖所有可能结构, 高优先级强制亮色) */
         div[data-testid="stMetric"] [data-testid="stMetricLabel"],
@@ -1035,19 +959,17 @@ def inject_css():
         div[data-testid="stMetric"] > div:first-child,
         div[data-testid="stMetric"] div[class*="label"],
         div[data-testid="stMetric"] div[class*="Label"] {
-            color: var(--cp-text) !important;
+            color: var(--cp-text-dim) !important;
             opacity: 1 !important;
             font-size: 0.85rem !important;
         }
-        /* Metric 数值 (加强发光) */
+        /* Metric 数值 */
         div[data-testid="stMetric"] [data-testid="stMetricValue"],
         div[data-testid="stMetric"] [data-testid="stMetricValue"] * {
-            color: var(--cp-primary) !important;
-            font-family: 'Courier New', 'Consolas', monospace !important;
+            color: var(--cp-text) !important;
             font-weight: 700 !important;
-            text-shadow: 0 0 12px var(--cp-primary-glow), 0 0 4px var(--cp-primary-glow) !important;
         }
-        /* Metric 涨跌 (A股红涨绿跌, 去艳化) */
+        /* Metric 涨跌 (A股红涨绿跌) */
         div[data-testid="stMetric"] [data-testid="stMetricDelta"] {
             color: var(--cp-up) !important;
         }
@@ -1068,19 +990,18 @@ def inject_css():
         [data-testid="stDataFrame"] table { background: var(--cp-bg-2) !important; }
         [data-testid="stDataFrame"] th,
         [data-testid="stDataFrame"] [role="columnheader"] {
-            background: linear-gradient(180deg, rgba(0, 229, 255, 0.12) 0%, rgba(0, 229, 255, 0.04) 100%) !important;
+            background: var(--cp-bg-3) !important;
             color: var(--cp-primary) !important;
             border-bottom: 1px solid var(--cp-border-strong) !important;
-            font-family: 'Courier New', monospace !important;
         }
         [data-testid="stDataFrame"] td,
         [data-testid="stDataFrame"] [role="gridcell"] {
-            border-bottom: 1px solid rgba(0, 229, 255, 0.06) !important;
+            border-bottom: 1px solid rgba(148, 176, 214, 0.08) !important;
             color: var(--cp-text) !important;
         }
         [data-testid="stDataFrame"] tr:hover td,
         [data-testid="stDataFrame"] [role="row"]:hover [role="gridcell"] {
-            background: rgba(0, 229, 255, 0.05) !important;
+            background: rgba(148, 176, 214, 0.06) !important;
         }
 
         /* ---- 按钮 (兼容 .stButton 与 [data-testid="stButton"]) ---- */
@@ -1088,31 +1009,29 @@ def inject_css():
         [data-testid="stButton"] > button,
         button[kind="primary"],
         button[kind="secondary"] {
-            background: linear-gradient(135deg, rgba(0, 229, 255, 0.12) 0%, rgba(124, 108, 255, 0.12) 100%) !important;
-            border: 1px solid var(--cp-primary) !important;
-            color: var(--cp-primary) !important;
+            background: var(--cp-bg-2) !important;
+            border: 1px solid var(--cp-border-strong) !important;
+            color: var(--cp-text) !important;
             border-radius: 4px !important;
-            font-family: 'Courier New', monospace !important;
-            letter-spacing: 0.05em !important;
             font-size: 0.8rem !important;
             transition: all 0.2s ease !important;
-            box-shadow: 0 0 6px rgba(0, 229, 255, 0.15) !important;
         }
         .stButton > button:hover,
         [data-testid="stButton"] > button:hover,
         button[kind="primary"]:hover,
         button[kind="secondary"]:hover {
-            background: linear-gradient(135deg, rgba(0, 229, 255, 0.25) 0%, rgba(124, 108, 255, 0.25) 100%) !important;
-            box-shadow: var(--cp-glow) !important;
+            background: var(--cp-bg-3) !important;
+            border-color: var(--cp-primary) !important;
+            color: var(--cp-primary) !important;
         }
         /* 选中/禁用态的策略胶囊 */
         .stButton > button:disabled,
         [data-testid="stButton"] > button:disabled,
         button[kind="primary"]:disabled,
         button[kind="secondary"]:disabled {
-            background: linear-gradient(135deg, rgba(0, 229, 255, 0.25) 0%, rgba(124, 108, 255, 0.25) 100%) !important;
-            color: var(--cp-primary) !important;
-            border-color: var(--cp-primary) !important;
+            background: var(--cp-bg-2) !important;
+            color: var(--cp-text-faint) !important;
+            border-color: var(--cp-border) !important;
             opacity: 1 !important;
         }
 
@@ -1126,7 +1045,6 @@ def inject_css():
         }
         .stTextInput input:focus, .stNumberInput input:focus, .stTextArea textarea:focus {
             border-color: var(--cp-primary) !important;
-            box-shadow: var(--cp-glow) !important;
         }
         /* 数字输入框的 +/- 按钮 */
         .stNumberInput button {
@@ -1135,7 +1053,7 @@ def inject_css():
             border-color: var(--cp-border) !important;
         }
         .stNumberInput button:hover {
-            background: rgba(0, 229, 255, 0.15) !important;
+            background: rgba(74, 168, 216, 0.16) !important;
         }
         /* 日期输入框 */
         .stDateInput input {
@@ -1158,11 +1076,10 @@ def inject_css():
             background: var(--cp-primary) !important;
             border: 2px solid var(--cp-bg-0) !important;
             border-radius: 50% !important;
-            box-shadow: 0 0 6px var(--cp-primary) !important;
             margin-top: -5px !important;
         }
         input[type="range"]::-moz-range-track {
-            background: linear-gradient(90deg, var(--cp-primary), var(--cp-accent)) !important;
+            background: var(--cp-primary) !important;
             border-radius: 4px !important;
             height: 6px !important;
         }
@@ -1170,7 +1087,6 @@ def inject_css():
             background: var(--cp-primary) !important;
             border: 2px solid var(--cp-bg-0) !important;
             border-radius: 50% !important;
-            box-shadow: 0 0 6px var(--cp-primary) !important;
         }
         /* 弹窗 (st.dialog) 暗色 */
         [data-testid="stDialog"] {
@@ -1195,7 +1111,7 @@ def inject_css():
             color: var(--cp-text-dim) !important;
         }
         [data-testid="stDialog"] button[aria-label="Close"]:hover {
-            background: rgba(0, 229, 255, 0.15) !important;
+            background: rgba(74, 168, 216, 0.16) !important;
             color: var(--cp-primary) !important;
         }
         /* 下拉选项 */
@@ -1208,17 +1124,16 @@ def inject_css():
         }
         [data-baseweb="popover"] li[aria-selected="true"],
         [data-baseweb="popover"] li:hover {
-            background: rgba(0, 229, 255, 0.12) !important;
+            background: rgba(74, 168, 216, 0.14) !important;
             color: var(--cp-primary) !important;
         }
 
         /* ---- 滑块 ---- */
         [data-testid="stSlider"] [role="slider"] {
             background: var(--cp-primary) !important;
-            box-shadow: 0 0 8px var(--cp-primary) !important;
         }
         [data-testid="stSlider"] > div > div > div > div {
-            background: linear-gradient(90deg, var(--cp-primary), var(--cp-accent)) !important;
+            background: var(--cp-primary) !important;
         }
 
         /* ---- 选项卡 (Tabs) ---- */
@@ -1228,7 +1143,6 @@ def inject_css():
         }
         .stTabs [data-baseweb="tab"] {
             color: var(--cp-text-dim) !important;
-            font-family: 'Courier New', monospace !important;
         }
         .stTabs [aria-selected="true"] {
             color: var(--cp-primary) !important;
@@ -1257,7 +1171,7 @@ def inject_css():
         /* success 绿框 */
         [data-testid="stAlert"][data-testid*="success"],
         .stAlert[data-testid*="success"] {
-            border-color: rgba(61, 220, 132, 0.4) !important;
+            border-color: rgba(47, 174, 124, 0.45) !important;
         }
 
         /* ---- 列容器 (防止 st.columns 透出白底) ---- */
@@ -1274,13 +1188,13 @@ def inject_css():
             font-family: 'Courier New', 'Consolas', monospace !important;
             background: var(--cp-bg-2) !important;
             color: var(--cp-text) !important;
-            border: 1px solid rgba(0, 229, 255, 0.25) !important;
+            border: 1px solid rgba(148, 176, 214, 0.22) !important;
             border-radius: 4px !important;
         }
 
         /* ---- 顶部 Header ---- */
         header[data-testid="stHeader"] {
-            background: rgba(5, 5, 15, 0.8) !important;
+            background: rgba(8, 12, 22, 0.85) !important;
             backdrop-filter: blur(8px);
             border-bottom: 1px solid var(--cp-border) !important;
         }
@@ -1294,7 +1208,6 @@ def inject_css():
         }
         ::-webkit-scrollbar-thumb:hover {
             background: var(--cp-primary);
-            box-shadow: 0 0 8px var(--cp-primary);
         }
 
         /* ---- 主内容区 ---- */
@@ -1310,19 +1223,18 @@ def inject_css():
             overflow: hidden !important;
         }
         .stMarkdown th {
-            background: rgba(0, 229, 255, 0.10) !important;
+            background: rgba(74, 168, 216, 0.12) !important;
             color: var(--cp-primary) !important;
             border-bottom: 1px solid var(--cp-border-strong) !important;
         }
         .stMarkdown td {
-            border-bottom: 1px solid rgba(0, 229, 255, 0.08) !important;
+            border-bottom: 1px solid rgba(148, 176, 214, 0.08) !important;
             color: var(--cp-text) !important;
         }
 
         /* ---- 进度条 ---- */
         [data-testid="stProgress"] > div > div > div {
-            background: linear-gradient(90deg, var(--cp-primary), var(--cp-accent)) !important;
-            box-shadow: 0 0 8px var(--cp-primary) !important;
+            background: var(--cp-primary) !important;
         }
 
         /* ---- Spinner ---- */
@@ -1388,6 +1300,19 @@ def inject_css():
         /* 内联表格白底覆盖 */
         table[style*="background:#fff"], table[style*="background: #fff"] {
             background: var(--cp-bg-2) !important;
+        }
+
+        /* ---- 窄屏紧凑 (≤768px): KPI 数字/标签/标题缩小防截断 ---- */
+        @media (max-width: 768px) {
+            div[data-testid="stMetric"] [data-testid="stMetricValue"],
+            div[data-testid="stMetric"] [data-testid="stMetricValue"] * {
+                font-size: 1rem !important;
+            }
+            div[data-testid="stMetric"] [data-testid="stMetricLabel"],
+            div[data-testid="stMetric"] [data-testid="stMetricLabel"] * {
+                font-size: 0.7rem !important;
+            }
+            h2 { font-size: 1.05rem !important; }
         }
 
     </style>

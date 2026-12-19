@@ -140,27 +140,27 @@ def _render_top_nav(cur_page: str, subtitle: str = None, cfg_toggle=None):
 _MARKET_CARDS_HTML = r"""
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
   * { box-sizing: border-box; }
-  body { margin:0; background:#0a0a1f; font-family:'Inter',-apple-system,BlinkMacSystemFont,
+  body { margin:0; background:#0e1422; font-family:'Inter',-apple-system,BlinkMacSystemFont,
                    'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
          display:flex; flex-direction:column; }
   /* ---- 世界地图: 横向填满容器, 纵向按 viewBox 比例 (1000:500=2:1) 等比缩放 ---- */
-  .mapwrap { position:relative; border:1px solid rgba(0,229,255,.16);
-             border-radius:12px; background:linear-gradient(180deg,#0c0c24,#0a0a1f); padding:2px 4px;
+  .mapwrap { position:relative; border:1px solid rgba(148,176,214,.14);
+             border-radius:12px; background:linear-gradient(180deg,#101a2c,#0e1422); padding:2px 4px;
              container-type: inline-size;
              /* flex 列容器里 margin:auto 会放弃拉伸按内容收缩, 必须显式 width:100%,
                 否则容器塌缩到 padding 宽度 (曾实测 9.6px), 地图 0×0 不可见 */
              width:100%; max-width:960px; margin:0 auto; }
   .mapinner { position:relative; }
   svg.ww { width:100%; height:auto; display:block; }
-  .ctx path { fill:#131a30; stroke:#1e2942; stroke-width:.45; stroke-linejoin:round; }
-  .cty { fill:#2a3050; stroke:#41507a; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
+  .ctx path { fill:#121a29; stroke:#1d283c; stroke-width:.45; stroke-linejoin:round; }
+  .cty { fill:#263146; stroke:#3a4a66; stroke-width:.7; stroke-linejoin:round; cursor:pointer;
          transition:fill .3s ease, stroke .3s ease; }
   .cty:hover { filter:brightness(1.6) !important; }
   /* 开盘中: 整块国家明暗脉冲呼吸 (只调明度不调色相, 保留涨跌底色) */
   .cty.live { animation:breathe 1.9s ease-in-out infinite alternate; }
   @keyframes breathe { from { filter:brightness(.72); } to { filter:brightness(1.5); } }
   .mk { cursor:pointer; }
-  .mk circle { stroke:#ffc53d; fill:rgba(255,197,61,.45); stroke-width:1.2; transition:fill .25s; }
+  .mk circle { stroke:#d9a441; fill:rgba(217,164,65,.45); stroke-width:1.2; transition:fill .25s; }
   .mk:hover circle { filter:brightness(1.5) !important; }
   .mk.live circle { animation:breathe 1.9s ease-in-out infinite alternate; }
   /* 国名随地图容器宽度等比缩放: 手机窄屏不再只看到国名看不到地图
@@ -171,41 +171,41 @@ _MARKET_CARDS_HTML = r"""
            color:#a9b8dc; pointer-events:none; text-shadow:0 1px 3px #000; letter-spacing:.2px; }
   /* ---- 悬停浮层: 该国全部指数实时行情 ---- */
   .tipbox { position:absolute; z-index:20; min-width:200px; display:none;
-            background:rgba(12,14,34,.97); border:1px solid rgba(0,229,255,.42);
+            background:rgba(12,14,34,.97); border:1px solid rgba(148,176,214,.28);
             border-radius:10px; padding:8px 10px; box-shadow:0 8px 24px rgba(0,0,0,.55);
             pointer-events:none; font-variant-numeric:tabular-nums; }
-  .tbh { font-size:12px; font-weight:700; color:#7fe9ff; margin-bottom:5px;
+  .tbh { font-size:12px; font-weight:700; color:#9fc6e0; margin-bottom:5px;
          display:flex; justify-content:space-between; gap:10px; }
   .tbh span:last-child { font-weight:400; color:#6b7596; font-size:10px; }
   .tbr { display:flex; justify-content:space-between; gap:14px; font-size:11.5px; line-height:1.7; }
-  .tbr .n { color:#c0cbe8; }
+  .tbr .n { color:#b6c2d6; }
   .hint { position:absolute; right:9px; bottom:4px; font-size:10px; color:#6b7596; }
   /* ---- 商品/汇率/加密 胶囊 ---- */
   /* 胶囊单行横向滚动: 手机窄屏不换行, 避免堆叠 5 行挤高组件 */
   .chips { display:flex; flex-wrap:nowrap; gap:6px; margin-top:8px; flex:none;
            overflow-x:auto; scrollbar-width:thin; -webkit-overflow-scrolling:touch;
            touch-action:pan-x; overscroll-behavior-x:contain; }
-  .chip { display:flex; align-items:center; gap:6px; background:#141430; cursor:pointer;
+  .chip { display:flex; align-items:center; gap:6px; background:#141c2c; cursor:pointer;
           white-space:nowrap; flex:0 0 auto;
-          border:1px solid rgba(0,229,255,.2); border-radius:999px; padding:4px 10px;
-          font-size:11.5px; color:#c0cbe8; font-variant-numeric:tabular-nums;
+          border:1px solid rgba(148,176,214,.18); border-radius:999px; padding:4px 10px;
+          font-size:11.5px; color:#b6c2d6; font-variant-numeric:tabular-nums;
           transition:border-color .15s, box-shadow .15s; }
-  .chip:hover { border-color:#00e5ff; box-shadow:0 0 10px rgba(0,229,255,.18); }
+  .chip:hover { border-color:#4aa8d8; box-shadow:0 0 10px rgba(74,168,216,.18); }
   .chip b { font-weight:600; }
   .foot { margin-top:6px; font-size:10.5px; color:#6b7596; flex:none; }
   /* ---- K线面板 (点击国家后就地展开, 不占额外高度) ---- */
-  .chartwrap { display:none; border:1px solid rgba(0,229,255,.3); border-radius:12px;
-               background:linear-gradient(180deg,#0c0c24,#0a0a1f); padding:6px 10px 2px;
+  .chartwrap { display:none; border:1px solid rgba(148,176,214,.22); border-radius:12px;
+               background:linear-gradient(180deg,#101a2c,#0e1422); padding:6px 10px 2px;
                flex:1; min-height:0; }
   .chartwrap.on { display:flex; flex-direction:column; }
   .chead { display:flex; align-items:center; justify-content:space-between; margin-bottom:4px; }
-  .chead .t { font-size:13px; font-weight:700; color:#7fe9ff; }
+  .chead .t { font-size:13px; font-weight:700; color:#9fc6e0; }
   .mx { cursor:pointer; color:#8b95b5; font-size:13px; padding:1px 7px; border-radius:6px; }
-  .mx:hover { background:#1b2140; color:#fff; }
+  .mx:hover { background:#1c263a; color:#fff; }
   .mbar { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:4px; }
   .tg { font-size:11px; padding:2px 9px; border-radius:999px; cursor:pointer;
-        border:1px solid #2c3c66; color:#c0cbe8; user-select:none; }
-  .tg.on { background:rgba(0,229,255,.14); border-color:#00e5ff; color:#7fe9ff; }
+        border:1px solid #2c3c66; color:#b6c2d6; user-select:none; }
+  .tg.on { background:rgba(74,168,216,.14); border-color:#4aa8d8; color:#9fc6e0; }
   canvas { width:100%; flex:1; min-height:0; display:block; }
   .mfoot { font-size:10px; color:#5c6688; text-align:right; }
   /* 窄屏: 地图保持按屏宽等比缩放、整幅可见 (不放大、不横向滑动);
@@ -268,8 +268,8 @@ function paintCountries(){
     var c = el.getAttribute('data-c'); if(!c) return;
     var p = countryPct(c), col;
     if(p === null){ col = PALETTE.flat; }
-    else if(p > 0.001){ col = PALETTE.up[c] || PALETTE.flat; }
-    else if(p < -0.001){ col = PALETTE.down[c] || PALETTE.flat; }
+    else if(p > 0.001){ col = (typeof PALETTE.up === 'string') ? PALETTE.up : (PALETTE.up[c] || PALETTE.flat); }
+    else if(p < -0.001){ col = (typeof PALETTE.down === 'string') ? PALETTE.down : (PALETTE.down[c] || PALETTE.flat); }
     else { col = PALETTE.flat; }
     var circ = (el.tagName === 'g') ? el.querySelector('circle') : null;
     if(circ){ circ.style.fill = col; circ.style.stroke = shadeColor(col, 55); }
