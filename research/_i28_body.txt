@@ -1,0 +1,53 @@
+﻿[执行] 冻结已证伪 cont 基线进入自动循环 + ML 页主 KPI 口径过滤与徽标补全 + 状态 message 残留修复
+open
+# 背景与定位（2026-12-19 21:36 只读诊断）
+
+用户 21:27 反馈「ML 越学越差，上午正收益、现在负数」。核实结果：**不是模型在训练中退化，而是自动循环在 20:30 重跑已证伪的 `cont` 基线并覆写结果文件，UI 按 mtime 取最新 walk-forward 后把主 KPI 切了过去。**
+
+## 证据链（容器 `/app/data/zt_research` 实测）
+
+- 截图数值完全对应 `ml_tb_result_w20_u9_d6_cont_v1.json` 的 `sim_gated`：年化 −15.07%、基准 43.28%、超额 −58.35%、回撤 −93.21%、夏普 −0.506、胜率 42.3%、2134 笔；页面显示 `saved_at 2026-12-19 10:59:43`，但文件 mtime 为 **20:30:29**。`ml_auto.log:688/933/1021` 显示 20:23、20:28 连续 3 次 `[pool] sim w20_u9_d6_cont_v1`，最后一次覆写同 tag 文件。
+- `ml_monitor.py:87-96 _result_names()` 按 mtime 倒序；`:157-167 _pick_main_result()` 取第一个 `mode=walk_forward`；`:175-189 _caliber_badge()` 只标 `mode/phase/cost/fill_mode/label_logic_ver`，**不标 `label`（cont/triple）、`featset`、`target_mode` 或是否已证伪**，所以页面看不出这是一个已知反向的目标口径。
+- 该 `cont_v1` 结果 `saved_at 10:59:43` 起就是负的，并非后来变差。`sim_gated.exit_breakdown`：止损 272 笔（12.75%）均值 −9.25%、合计 −375.1 万；止盈 153 笔（7.17%）均值 +12.54%、合计 +296.1 万；到期 1709 笔（80.08%）均值 −0.016%、合计 −6.1 万。净亏来自止损超过止盈——正是 #24 已确认的 `cont` 训练 y=`max_ret` 与目标结算 y=`ret_tb` 错配（12 个主 gain 因子 10 个符号反转）。
+- #24 Step 0 已判定 `ZT_ML_LABEL=triple`（A1）为胜出口径：A0 `cont` OOS IC −0.0213 / 符号一致 1/12；A1 `triple` OOS IC +0.0913 / ICIR 0.9604 / 单调 1.0 / 符号一致 12/12 / gated 年化 +24.88% / `excess_pool_annual` +56.01pp。`c15_v5`（#15 独立 tag，triple + v5，13:34）年化 +52.01% / gated +48.53%，`excess_annual` +8.84% / +5.36%，是当前全部 walk-forward 中唯一相对基准为正的结果。
+- **超额口径需如实标注**（按 #24 Trae 回报第 105 行）：`excess_annual` 用全市场等权基准 +42.86%，对涨停池单边策略属口径错配；选股层超额应看 `excess_pool_annual`（相对涨停池等权 −31.13%）。UI 不应只挑一个有利口径展示，须两者并列并写明基准定义。
+- `zt_ml_auto.py:86 LABEL_MODES = ["cont", "triple"]`、`:147-153 configs()` 每轮 `itertools.product` 仍把 `cont` 与 `triple` 各半稳定产出 → 自动循环必然持续生成 `cont` 结果并顶掉 UI 展示位。
+- `zt_ml_auto.py:1118-1123 _mark_paused()` 写入 `message="已手动暂停…"`；`:1212` 重启时 `log.update(status="running", ...)` **未重置 `message`** → `ml_tb_paused` 已删除、`status=running` 时，`ml_tb_auto.json` 仍残留暂停文案，实测不一致。
+- `ml_dsr_pbo.json`（20:28，2011 次试验）最高 DSR 仍远低于 0.95，当前无达标模型。
+
+## 改动清单
+
+### P0-1 · 冻结已证伪 `cont` 目标进入自动循环网格（`zt_ml_auto.py`）
+
+1. `:86 LABEL_MODES` 默认改为 `["triple"]`；`cont` 不再进入 `configs()` 自动网格。理由：#24 Step 0 已用 OOS IC、单调性、Top5 扣费超额、符号一致率四项证伪 `cont`，继续在 1238+ 轮里半量消耗算力并持续污染结果目录。
+2. `cont` 保留为**显式复现开关**（例如 `ZT_ML_LABEL_MODES=cont` 或独立诊断命令），产物在结果 JSON 与 UI 中打「已证伪基线 / 仅作 A0 对照」标，不参与 `best` 与冠军候选。
+3. 现存的 `ml_tb_result_*_cont_*.json` 不删除（保留审计），但不得作为「当前模型」展示。
+
+### P0-2 · ML 页主结果选择加口径过滤 + 徽标补全（`ml_monitor.py`）
+
+1. `:157 _pick_main_result()` 不再纯按 mtime 取最新 walk_forward：跳过带「已证伪 / disabled / A0 对照」标记的结果（可由结果 JSON 字段或显式禁用清单判定，具体以最小侵入实现为准）。
+2. `:175-189 _caliber_badge()` 扩展 `label`（cont/triple）、`featset`、`target_mode`、`excess_annual` 与 `excess_pool_annual` 及各自基准定义；`:528-537` 徽标行同步渲染，确保用户能区分「相对全市场等权」与「相对涨停池等权」。
+3. 主 KPI 区对「理论上已证伪」的 `label=cont` 结果增加醒目警示（类似现有 `_is_archived()` 的 75/25 归档提示），避免再次出现负收益结果无声顶替正收益实验。
+
+### P1 · `ml_tb_auto.json` 的 message 残留修复（`zt_ml_auto.py:1212`）
+
+- 循环恢复运行时同步重置 `log["message"]` 为运行态文案（或删除该键），保证 `status`、`message` 与 `ml_tb_paused` 文件存在性三者一致；`ml_monitor.py:357-373` 的暂停提示只以 `_paused()` 为准，不依赖残留文案。
+
+## 不改范围
+
+- 不改 #24 的任何实验结论、不改 `research/zt_ml_tb/config.py` 默认 `LABEL_MODE`（它已是 `cont`，自动循环 `LABEL_MODES` 与之分离；本次仅改自动循环网格）、不改 VER=4 标签与三处 purge、不改真实费率 `COST=0.00216` 与 `FILL_MODE=barrier`。
+- 不动 `ml_tb_champion.json`、`ml_tb_auto.json.best`、研究循环 `cycle/round` 计数与 #24/#25/#26/#27 的处理结果；不删除历史结果文件。
+- 不处理「2019 年后涨停池 alpha 衰减」与基准链路缺失（见下），另立调研/执行项。
+
+## 验收标准
+
+1. 自动循环重启后 `configs(1)` 不再产生 `label=cont` 配置，`LABEL_MODES` 默认仅 `["triple"]`；显式开关仍可复现 cont 对照。
+2. 主 KPI 不再选中 `ml_tb_result_w20_u9_d6_cont_v1.json` 或任何 `label=cont` 已证伪结果；页面默认展示最新合法 `triple` walk-forward（按 mtime），且带完整新徽标。
+3. 徽标同时显示 `label`、`featset`、`excess_annual`（全市场等权基准）与 `excess_pool_annual`（涨停池等权基准），无单一有利口径误导。
+4. 对 `label=cont` 结果的警示在 UI 可见；`py_compile` / 现有单测无回归。
+5. 删除 `ml_tb_paused` 并重启循环后，`ml_tb_auto.json` 的 `status=running`、`message` 无「已手动暂停」残留；冠军文件 md5 前后一致，容器 healthy / 8501 HTTP 200。
+
+## 风险与交接声明
+
+- 本 issue 为只读审查结论与执行方案，WorkBuddy 未修改仓库、容器 `/app` 或任何项目源码，未关闭 #24/#25/#26/#27。
+- 「2019–2025 年 7 年中 6 年负收益」是 #24 已确认的结构性问题（涨停池 alpha 衰减），本 issue 只解决「展示位与算力错配」，不宣称提升策略收益；DSR 门槛仍是最终守门（当前最高 DSR < 0.95）。
