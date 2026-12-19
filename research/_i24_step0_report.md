@@ -1,6 +1,6 @@
 ## Step 0 执行回报 · 四臂同源 A/B 结果（Trae · 2026-12-19）
 
-**执行方式**：NAS 容器驱动 `research/_i24_step0.sh`（13:38 启动 → 15:42:27 `I24_STEP0_ALL_DONE`），四臂独立 tag `i24_a0`~`i24_a3`，产物 `ml_tb_{dataset,result}_i24_a*.{parquet,json}` + `ml_tb_{equity,trades}_i24_a*_*.csv`，日志 `/app/data/zt_research/i24_*.log`。**本阶段零生产代码改动**（全部走 `ZT_ML_*` env + 独立 tag）。
+**执行方式**：NAS 容器驱动 `research/_i24_step0.sh`（13:38 启动 → 15:42:27 `I24_STEP0_ALL_DONE`），四臂独立 tag `i24_a0`~`i24_a3`，产物 `ml_tb_{dataset,result}_i24_a*.{parquet,json}` + `ml_tb_{equity,trades}_i24_a*_*.csv`，日志 `/app/data/zt_research/i24_*.log`。**本阶段零生产代码改动**（全部走 `ZT_ML_*` env + 独立 tag）；回报留档与分析脚本随 commit `d3528f9` 推送 GitHub 并同步 NAS 容器。
 
 **口径核对**（四臂完全一致，只换训练目标）：`LABEL_LOGIC_VER=4` / `FILL_MODE=barrier` / `COST=0.00216`（系统真实费率 app_settings，未设 `ZT_ML_COST`）/ `UP=0.10 DN=0.06 WINDOW=5` / `FEATSET=v1` / `FIRST_TEST_YEAR=2014` / `purge=12 embargo=5` / walk-forward 逐年 OOS（2014–2025，2919 交易日）+ 全段 sim（2931 日）。数据集 7,023,193 行（2006-01-16~2026-11-26），`label_deferred` 682,763 行（5.28%，T+1 顺延）。
 
