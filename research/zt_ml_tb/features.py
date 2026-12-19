@@ -231,3 +231,30 @@ def _add_v7_features(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
     return df
 
+
+def _add_v8_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v8_rel（issue #24 Step 1）: 行业相对强弱。
+
+    rel_strength_w = ret_w − 同日同行业 ret_w 均值; ind_mom_20 = 同日同行业
+    ret_20 均值（行业层面动量）。行业身份 fun_industry 由 build._merge_fundamentals
+    按 ann_date PIT 前向填充（缺失保持 NaN, 不猜值）; 本函数只做同日截面
+    groupby 均值, 只用当日数据, 无全样本拟合、无未来函数。财报链路未加载
+    （单测帧/无库）时三列留 NaN, 链路如实为空, 不报错。
+    """
+    cols = ("rel_strength_20", "rel_strength_60", "ind_mom_20")
+    if "fun_industry" not in df.columns or "ret_20" not in df.columns:
+        for col in cols:
+            df[col] = np.nan
+        return df
+    ind = df["fun_industry"]
+    g = df.groupby(["date", ind], sort=False)
+    m20 = g["ret_20"].transform("mean")
+    df["rel_strength_20"] = (df["ret_20"] - m20).astype("float32")
+    df["ind_mom_20"] = m20.astype("float32")
+    if "ret_60" in df.columns:
+        m60 = g["ret_60"].transform("mean")
+        df["rel_strength_60"] = (df["ret_60"] - m60).astype("float32")
+    else:
+        df["rel_strength_60"] = np.nan
+    return df
+

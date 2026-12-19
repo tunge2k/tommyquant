@@ -20,11 +20,11 @@ from .config import (DB, OUT_DIR, DATA_PARQ, STATUS, FEATURES, WINDOW,
 from . import config
 from .config import (CV_PURGE, FEATSET, LABEL_LOGIC_VER, TARGET_POS,
                      VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5,
-                     FEATURES_V6_EXTRA, FEATURES_V7_EXTRA, FIN_RISK,
-                     TARGET_MODE, NEUTRAL, LABEL_VARIANT)
+                     FEATURES_V6_EXTRA, FEATURES_V7_EXTRA, FEATURES_V8_EXTRA,
+                     FIN_RISK, TARGET_MODE, NEUTRAL, LABEL_VARIANT)
 from .features import (_add_v2_features, _add_v3_features,
                         _add_v4_features, _add_v5_features, _add_v7_features,
-                        _board_limit, _is_main)
+                        _add_v8_features, _board_limit, _is_main)
 
 def _purge_days() -> int:
     """purge 交易日数：必须 >= 标签 horizon（issue #19: ver=4 起为 config.WINDOW+1,
@@ -644,9 +644,9 @@ def _build_impl():
         ev = _read_event_tables(c)
     c.close()
     fund = None
-    # issue #18: 财报链路按需加载 —— v6/v7_dyn 特征、财务排雷(FIN_RISK)、
+    # issue #18: 财报链路按需加载 —— v6/v7_dyn/v8_rel 特征、财务排雷(FIN_RISK)、
     # 行业 rank 目标(industry_rank)、行业中性化(NEUTRAL=industry/both)都需要
-    if (FEATSET in ("v6", "v7_dyn") or FIN_RISK
+    if (FEATSET in ("v6", "v7_dyn", "v8_rel") or FIN_RISK
             or TARGET_MODE == "industry_rank"
             or NEUTRAL in ("industry", "both")):
         print("读取财报数据（生产 fundamental, ann_date PIT）...", flush=True)
@@ -819,6 +819,10 @@ def _build_impl():
         print("计算 v7_dyn 动态因子（issue #18 改动一, 严格 PIT 滚动）...", flush=True)
         df = _add_v7_features(df)
         g = df.groupby("symbol", sort=False)
+    if FEATSET == "v8_rel":
+        print("计算 v8_rel 行业相对强弱（issue #24 Step 1, PIT ann_date）...", flush=True)
+        df = _add_v8_features(df)
+        g = df.groupby("symbol", sort=False)
 
     print("计算标签（三重障碍 + 连续 max_ret, ver=4 T+1 口径）...", flush=True)
     lab, lab_stats = _compute_labels(df)
@@ -892,6 +896,11 @@ def _build_impl():
         # issue #18: 动态因子非空率显式输出, 禁止静默全空
         print("v7 动态因子覆盖率（非空率, 全空即链路未通）:", flush=True)
         for col in FEATURES_V7_EXTRA:
+            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
+    if FEATSET == "v8_rel":
+        # issue #24 Step 1: 行业相对强弱非空率显式输出, 禁止静默全空
+        print("v8_rel 行业相对强弱覆盖率（非空率, 全空即链路未通）:", flush=True)
+        for col in FEATURES_V8_EXTRA:
             print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
     if FIN_RISK and "fin_risk_flag" in out.columns:
         print(f"fin_risk 标记行占比: {float((out['fin_risk_flag'] == 1).mean()):.2%}",

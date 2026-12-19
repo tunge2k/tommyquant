@@ -637,7 +637,8 @@ def feat():
                  if ref_env else ("vr5", "volume_ratio"))
     refs = [f for f in ref_names if f in df.columns]
     ic_thr = float(os.environ.get("ZT_ML_FEAT_IC_MIN", "0.02"))     # 入模门槛沿用 #6
-    corr_thr = float(os.environ.get("ZT_ML_FEAT_CORR_MAX", "0.9"))
+    icir_thr = float(os.environ.get("ZT_ML_FEAT_ICIR_MIN", "0.3"))  # issue #24 Step 1: |ICIR|>=0.3
+    corr_thr = float(os.environ.get("ZT_ML_FEAT_CORR_MAX", "0.7"))  # issue #24 Step 1: 0.9→0.7
     for f in check:
         if f not in df.columns:
             continue
@@ -678,9 +679,14 @@ def feat():
         mono_ok = (np.isfinite(mono) and ic_ret != 0
                    and np.sign(mono) == np.sign(ic_ret))
         corr_max = max((abs(v) for v in corr_ref.values()), default=0.0)
-        enabled = bool(abs(ic_ret) >= ic_thr and mono_ok and corr_max <= corr_thr)
+        icir = (round(float(ic_r.mean() / ic_r.std()), 3)
+                if ic_r.std() > 0 else None)
+        enabled = bool(abs(ic_ret) >= ic_thr and mono_ok
+                       and (icir is not None and abs(icir) >= icir_thr)
+                       and corr_max <= corr_thr)
         note = "" if enabled else (
             f"|IC|<{ic_thr}" if abs(ic_ret) < ic_thr else
+            f"|ICIR|<{icir_thr}" if (icir is None or abs(icir) < icir_thr) else
             "十分位方向不一致" if not mono_ok else
             f"与参照因子相关>{corr_thr}")
         out[f] = dict(

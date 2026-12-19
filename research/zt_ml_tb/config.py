@@ -26,7 +26,7 @@ OUT_DIR = os.path.dirname(DB)
 TAG = os.environ.get("ZT_ML_TAG", "")                    # 输出后缀, 如 w10_cont
 WINDOW = int(os.environ.get("ZT_ML_WINDOW", "5"))        # 预测/持有窗口（交易日）
 LABEL_MODE = os.environ.get("ZT_ML_LABEL", "cont")       # cont=连续max_ret; triple=三重障碍
-FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+涨停事件/估值/情绪; v5=+公告/龙虎榜/停复牌事件(issue #12); v6=+财报基本面(issue #16)
+FEATSET = os.environ.get("ZT_ML_FEATSET", "v1")          # v1=基础量价; v2=+涨停事件/估值/情绪; v5=+公告/龙虎榜/停复牌事件(issue #12); v6=+财报基本面(issue #16); v7_dyn=静态因子动态化(issue #18); v8_rel=+行业相对强弱(issue #24 Step 1)
 UP_PCT = float(os.environ.get("ZT_ML_UP", "0.10"))       # 止盈阈值
 DN_PCT = float(os.environ.get("ZT_ML_DN", "0.06"))       # 止损阈值
 TARGET_POS = float(os.environ.get("ZT_ML_POS", "0.75"))  # 目标仓位（75%）
@@ -273,13 +273,24 @@ FEATURES_V7_EXTRA = [
 ]
 FEATURES_V7 = FEATURES_V1 + FEATURES_V7_EXTRA
 
+# ---- issue #24 Step 1: v8_rel 行业相对强弱（独立特征集, 不改 V1~V7）----
+# rel_strength_w = ret_w − 同日同行业 ret_w 均值（个股超越行业的强度）;
+# ind_mom_20 = 同日同行业 ret_20 均值（行业层面动量）。
+# 行业身份 fun_industry 由 build._merge_fundamentals 按 ann_date PIT 前向填充,
+# 特征本身只做同日截面 groupby 均值, 无全样本拟合、无未来数据。
+FEATURES_V8_EXTRA = [
+    "rel_strength_20", "rel_strength_60", "ind_mom_20",
+]
+FEATURES_V8 = FEATURES_V1 + FEATURES_V8_EXTRA
+
 FEATURES = (FEATURES_V1
             + (FEATURES_V2 if FEATSET in _V2_SETS else [])
             + (FEATURES_V3 if FEATSET == "v3" else [])
             + (FEATURES_V4 if FEATSET == "v4" else [])
             + (FEATURES_V5_EXTRA if FEATSET == "v5" else [])
             + (FEATURES_V6_EXTRA if FEATSET == "v6" else [])
-            + (FEATURES_V7_EXTRA if FEATSET == "v7_dyn" else []))
+            + (FEATURES_V7_EXTRA if FEATSET == "v7_dyn" else [])
+            + (FEATURES_V8_EXTRA if FEATSET == "v8_rel" else []))
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [
