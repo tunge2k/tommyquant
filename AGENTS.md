@@ -98,6 +98,15 @@ py -3.13 -X utf8 deploy_update.py               # 全量; --only <文件...> 增
 - 测试命令必须是 `discover -s tests`，`python -m unittest tests.xxx` 会 ImportError。
 - 回测逻辑有实质变更时 `BACKTEST_LOGIC_VERSION` +1；默认值变更同时升 `_BT_MIG_VER` 做一次性迁移。
 
+### 部署后镜像清理（2026-12-18 确立，强制）
+
+- `deploy_update.py` 每次重建镜像都会把旧版本变成悬空镜像（1.46GB/个），**部署且验证服务正常后必须立即清理，无需用户提醒**；堆积是爆盘事故的直接帮凶之一（2026-12-20 实证）。
+- 命令在 NAS 宿主机执行（`py -3.13 -X utf8 research/_nas_host.py "<cmd>"`）：
+  1. `docker tag <最新悬空ID> tommyquant:rollback`（保留最近 1 个可回滚版本）；
+  2. `docker image prune -f`（删除其余悬空镜像）；
+  3. 复查 `docker images` + `df -h`，结果写进交付说明。
+- 只清理本项目镜像；悬空但被运行中容器引用的（如 changedetection.io）prune 会自动跳过，不要强删；其它项目（dify/n8n/trilium/openclaw 等）的镜像不在本项目权限内。
+
 ## 七、GitHub Issues 自动处理工作流（2026-12-08 确立）
 
 分析方（另一个 agent）把结论写成 GitHub issue，本工具负责执行。本工作流是双方的交接契约。
