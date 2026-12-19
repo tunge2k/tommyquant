@@ -158,13 +158,25 @@ def _pick_main_result(cands: list) -> str:
     """issue #23 P0-1: 主 KPI 来源选择。cands=[(name, res)] 按 mtime 新→旧。
     优先最新 mode=walk_forward（与 zt_ml_auto 当前评估口径一致）;
     无 wf 时取最近一个有完整组合回测的; 全都没有则退回最新一个文件。"""
-    wf = [n for n, r in cands if (r or {}).get("mode") == "walk_forward"]
+    # issue #28: 已证伪基线(cont)结果不参与主 KPI 与冠军展示
+    wf = [n for n, r in cands if (r or {}).get("mode") == "walk_forward"
+          and not _is_refuted(r, n)]
     if wf:
         return wf[0]
-    done = [n for n, r in cands if _has_sim(r)]
+    done = [n for n, r in cands
+            if _has_sim(r) and not _is_refuted(r, n)]
     if done:
         return done[0]
     return cands[0][0] if cands else ""
+
+
+def _is_refuted(res: dict, res_name: str = "") -> bool:
+    """issue #28: 已证伪基线(cont)结果 —— 不参与主 KPI 与冠军展示。
+    判据: 结果 JSON 的 refuted/role 标(#28 起新产物), 或文件名 tag 含 cont(历史产物)。"""
+    r = res or {}
+    if r.get("refuted") or r.get("role") or r.get("label") == "cont":
+        return True
+    return "cont" in _tag_of(res_name or "")
 
 
 def _is_archived(res: dict) -> bool:
@@ -184,9 +196,17 @@ def _caliber_badge(res: dict, res_name: str, sim: dict) -> dict:
             fm = fm if fm is not None else _cfg.FILL_MODE
         except Exception:
             pass
+    sim = sim or {}
     return dict(mode=res.get("mode") or "-", phase=res.get("phase") or "-",
                 cost=res.get("cost"), cost_source=res.get("cost_source"),
-                fill_mode=fm, label_logic_ver=llv, file=res_name)
+                fill_mode=fm, label_logic_ver=llv, file=res_name,
+                # issue #28: 口径徽标扩展 —— 标签/特征集/目标模式/超额口径与基准定义
+                label=res.get("label"), featset=res.get("featset"),
+                target_mode=res.get("target_mode"),
+                excess_annual=sim.get("excess_annual"),
+                excess_pool_annual=sim.get("excess_pool_annual"),
+                benchmark_annual=sim.get("benchmark_annual"),
+                benchmark_pool_annual=sim.get("benchmark_pool_annual"))
 
 
 def _same_val(a, b) -> bool:
@@ -410,7 +430,10 @@ def render(lang: str = "zh"):
                 f"tried {auto.get('round', '-')} · target {tgt * 100:.2f}%/day · "
                 f"best {_pct(bst.get('daily_mean_ret'), 3)}/day "
                 f"({bst.get('label') or '-'}) · final {_pct(fin.get('daily_mean_ret'), 3)}/day"))
-            if auto.get("message"):
+            # issue #28: status=running 且暂停标志不在位时, 不显示残留的暂停文案
+            if auto.get("message") and not (
+                    stt == "running" and "暂停" in auto["message"]
+                    and not _is_paused()):
                 st.caption(auto["message"])
             if auto.get("last_error"):
                 st.caption(T(f"最近一次异常: {auto['last_error']}（循环会自动重试）",
@@ -518,6 +541,12 @@ def render(lang: str = "zh"):
                 f"Latest experiment: {latest} · {_mtime(latest)} · "
                 f"daily {_pct(lsim.get('daily_mean_ret'), 3)} · "
                 f"DD {_pct(lsim.get('max_drawdown'))} (discarded if not better)"))
+        if _is_refuted(lres, latest):
+            # issue #28: cont 结果照常列出, 但打已证伪标 + 警示, 不参与主 KPI
+            st.warning(T("⚠️ 已证伪基线（label=cont, 仅作 A0 对照）: "
+                         "issue #24 实测无增量且有害, 不参与主 KPI 与冠军展示",
+                         "Refuted baseline (label=cont, A0 control only): "
+                         "no incremental value per issue #24, excluded from KPIs"))
 
     # ---- issue #23 P0-1: 单行口径徽标, mode/phase/cost/fill_mode/label_logic_ver/
     # 文件名/时间全部取自同一结果 JSON(_caliber_badge), 与下方 13 项 KPI 同源 ----
@@ -526,15 +555,29 @@ def render(lang: str = "zh"):
                    "（mode=holdout_75_25），产生新的 walk-forward 结果后自动替换",
                    "Archived 75/25 result — not the current model"))
     st.caption(T(
-        f"🏷 口径徽标（与下方 KPI 同源）: mode={_bdg['mode']} · phase={_bdg['phase']} · "
+        f"🏷 口径徽标（与下方 KPI 同源）: label={_bdg['label'] or '-'} · "
+        f"featset={_bdg['featset'] or '-'} · target_mode={_bdg['target_mode'] or '-'} · "
+        f"mode={_bdg['mode']} · phase={_bdg['phase']} · "
         f"cost={_bdg['cost'] if _bdg['cost'] is not None else '-'}"
         f"（{_bdg['cost_source'] or '-'}） · fill_mode={_bdg['fill_mode'] or '-'} · "
         f"label_logic_ver={_bdg['label_logic_ver'] if _bdg['label_logic_ver'] is not None else '-'} · "
         f"{res_name} · {res.get('saved_at') or _mtime(res_name)}",
-        f"Caliber badge (same source as KPIs): mode={_bdg['mode']} · phase={_bdg['phase']} · "
+        f"Caliber badge (same source as KPIs): label={_bdg['label'] or '-'} · "
+        f"featset={_bdg['featset'] or '-'} · target_mode={_bdg['target_mode'] or '-'} · "
+        f"mode={_bdg['mode']} · phase={_bdg['phase']} · "
         f"cost={_bdg['cost']} ({_bdg['cost_source'] or '-'}) · fill={_bdg['fill_mode']} · "
         f"label_logic_ver={_bdg['label_logic_ver']} · {res_name} · "
         f"{res.get('saved_at') or _mtime(res_name)}"))
+    # issue #28: 超额口径与基准定义 (excess_annual=组合年化−全市场等权; pool=vs 标的池等权)
+    st.caption(T(
+        f"超额口径: excess_annual={_pct(_bdg['excess_annual'])}"
+        f"（组合年化 − 全市场等权基准 {_pct(_bdg['benchmark_annual'])}） · "
+        f"excess_pool_annual={_pct(_bdg['excess_pool_annual'])}"
+        f"（组合年化 − 标的池等权基准 {_pct(_bdg['benchmark_pool_annual'])}）",
+        f"Excess: excess_annual={_pct(_bdg['excess_annual'])}"
+        f" (vs equal-weight all-market {_pct(_bdg['benchmark_annual'])}) · "
+        f"excess_pool_annual={_pct(_bdg['excess_pool_annual'])}"
+        f" (vs equal-weight pool {_pct(_bdg['benchmark_pool_annual'])})"))
     split = res.get("split", {})
     if split:
         _ph = split.get("phase") or "holdout"

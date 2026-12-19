@@ -83,7 +83,7 @@ LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"
 
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]
-LABEL_MODES = ["cont", "triple"]          # 连续 max_ret / 三重障碍
+LABEL_MODES = os.environ.get("ZT_ML_LABEL_MODES", "triple").split()   # issue #28: cont 已证伪(#24 实测无增量且有害), 默认只跑 triple; cont 仅作显式复现开关
 FEATSETS = ["v3", "v2", "v1"]            # v3 最新特征先试, 再退 v2/v1
 # v4（issue #6 放巨量因子）只走专项对照, 不加入自动循环网格（避免稀释批次效率）
 UPDN = [(0.10, 0.06), (0.08, 0.05), (0.15, 0.08),
@@ -376,6 +376,21 @@ def _launch(job: dict, threads: int):
     return p, f
 
 
+def _mark_cont_result(tag: str):
+    """issue #28: cont 结果 JSON 打「已证伪基线」标 (只标注, 不改指标) ——
+    cont 仅作 A0 对照, 不参与 best 与冠军候选。"""
+    p = os.path.join(OUT_DIR, f"ml_tb_result_{tag}.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            r = json.load(f)
+        r["refuted"] = True
+        r["role"] = "已证伪基线（仅作 A0 对照）"
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(r, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
 def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
               best: dict, cycle: int):
     """sim 成功后父进程单点记账: 读结果 → 指标 → 实验行 → 最优判定 → tried/
@@ -383,6 +398,9 @@ def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
     返回新的 best。"""
     cfg = job["cfg"]
     r_json = _read(tag)
+    if lb["label"] == "cont":
+        # issue #28: cont 产物打标 (已证伪基线/A0 对照), 不参与 best 与冠军候选
+        _mark_cont_result(tag)
     m = _metrics(r_json)
     row = dict(round=len(log["experiments"]) + 1, label=tag, cycle=cycle,
                featset=lb["featset"], window=lb["window"],
@@ -434,6 +452,8 @@ def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
                 and (best is None
                      or (m[key_ret] > (best.get(key_ret) or -9e9)
                          and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
+    if lb["label"] == "cont":
+        keep = False      # issue #28: 已证伪基线不参与 best 竞争
     row["kept"] = bool(keep)
     if keep:
         best = dict(row)
@@ -1215,7 +1235,8 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                    champion=champ or None, production_ready=False,
                    started_at=log.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
                    experiments=log.get("experiments") or [],
-                   finalized=log.get("finalized") or [])
+                   finalized=log.get("finalized") or [],
+                   message="")     # issue #28: 重启清掉上轮 message 残留
         if not log.get("best"):
             log["best"] = None
         _save(log)
@@ -1442,13 +1463,16 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
                 and (not champ_is_baseline
                      or (fin_ann > champ["annual_equiv"]
                          and fin["max_drawdown"] > champ["max_drawdown"])))
-    if beats:
+    if beats and lb["label"] != "cont":
+        # issue #28: 已证伪基线(cont)不得晋升冠军
         champ = _champ_from(fin, f"ml_tb_result_{tag}.json", label=tag,
                            selected_on="holdout", sel_metrics=fin)
         _save_champion(champ)
         log["champion"] = champ
         print(f"[champion] 新冠军 {tag}: 年化 {champ['annual_return']:+.2%} · "
               f"回撤 {champ['max_drawdown']:+.2%}", flush=True)
+    elif beats:
+        print(f"[discard] cont 终判通过但已证伪, 不晋升冠军 (仅作 A0 对照)", flush=True)
     else:
         print(f"[discard] 终判未超越现冠军, 已丢弃 "
               f"(现冠军 {champ.get('file') if champ else '-'})", flush=True)
@@ -1457,9 +1481,11 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     fin["fail_reasons"] = reasons
     cache[tag] = dict(fin)
     log["final"] = fin
-    if passed:
+    if passed and lb["label"] != "cont":
         _mark_passed(log, fin)
         _promote(lb, tag)          # 全自动化: 终判通过即晋升生产模型
+    elif passed:
+        print(f"[note] cont 终判通过但已证伪, 不晋升 (仅作 A0 对照)", flush=True)
     else:
         log["status"] = "running"
         log["message"] = (f"终判未达标/未超越冠军 {tag}: "
