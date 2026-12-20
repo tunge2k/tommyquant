@@ -176,21 +176,50 @@ def _lbl_path(lb: dict) -> str:
     return os.path.join(OUT_DIR, f"ml_tb_lbl_{_tag(lb)}.parquet")
 
 
+# 特征依赖源表 → 指纹锚点(与 build._FP_TABLES 同口径, 改动必须两处同步)。
+_FP_TABLES = (
+    ("zt_daily_bar", "date"),
+    ("zt_limit_up_events", "date"),
+    ("zt_daily_basic", "date"),
+    ("zt_market_daily", "date"),
+    ("zt_forecast", "ann_date"),
+    ("zt_express", "ann_date"),
+    ("zt_toplist", "trade_date"),
+    ("zt_suspend", "trade_date"),
+)
+_FP_CACHE = {"ts": 0.0, "val": None}   # 单批内多配置复用, 避免重复扫全表
+
+
 def _db_fingerprint() -> dict:
-    """源库指纹(issue #30): bars 行数 / 最大日期 / DB 文件字节数。
-    任一变化 → 底座失效重建; 探测失败返回空 dict(视为失效, 宁重建不误用)。"""
+    """源库指纹(issue #30): 特征依赖各源表的 (行数, 最大业务日期)。
+    不含整库 db_bytes——容器启动回填 zt_stk_limit/zt_namechange 会让 db_bytes
+    抖动、底座被误判失效(详见 build._FP_TABLES 注释)。探测失败返回空 dict。
+    60s 缓存: 编排层单批多配置反复调用, 全表 COUNT 代价高, 按时间窗复用。"""
+    now = time.time()
+    if _FP_CACHE["val"] is not None and now - _FP_CACHE["ts"] < 60:
+        return _FP_CACHE["val"]
+    fp = None
     try:
         import sqlite3
         c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=60)
         try:
-            n, mx = c.execute(
-                "SELECT COUNT(*), MAX(date) FROM zt_daily_bar").fetchone()
+            fp = {}
+            for t, dc in _FP_TABLES:
+                if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                             "AND name=?", (t,)).fetchone() is None:
+                    continue
+                n, mx = c.execute(
+                    f"SELECT COUNT(*), MAX({dc}) FROM {t}").fetchone()
+                fp[t] = [int(n or 0), str(mx)]
         finally:
             c.close()
-        return dict(bars_rows=int(n or 0), bars_max_date=str(mx),
-                    db_bytes=(os.path.getsize(DB) if os.path.exists(DB) else -1))
     except Exception:
+        fp = None
+    if fp is None:            # 探测失败不缓存, 下次重试(宁重建不误用)
         return {}
+    _FP_CACHE["ts"] = now
+    _FP_CACHE["val"] = fp
+    return fp
 
 
 def _expected_features(fs: str) -> list:

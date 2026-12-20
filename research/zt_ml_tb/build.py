@@ -637,18 +637,42 @@ _CORE_BASE_COLS = ["symbol", "date", "open", "high", "low", "close", "pct",
                    "amount_ma20", "env_up_ma5", "env_up_ratio"]
 
 
+# 参与特征/标签计算的源表 → 指纹锚点 (表名, 业务日期列)。
+# issue #30 验收发现: 原指纹含整库 db_bytes, 但容器启动时 zt_backfill.py limits
+# 会持续写 zt_stk_limit / zt_namechange(两张表都不参与特征/标签计算), 使 db_bytes
+# 抖动 → 底座被误判失效 → 每批都重建, 正好抵消拆层省算力的收益。改为只锚定特征
+# 实际读取的表: 源数据新增交易日/新行 → 指纹变 → 重建; 无关表回填 → 指纹不变 →
+# 底座复用。纯历史值改写(行数与最大日期都不变)不会被捕获, 但研究库为追加式更新,
+# 且此类改写同样会让既有全量宽表口径失真, 需人工 --rebuild, 属可接受边界。
+_FP_TABLES = (
+    ("zt_daily_bar", "date"),
+    ("zt_limit_up_events", "date"),
+    ("zt_daily_basic", "date"),
+    ("zt_market_daily", "date"),
+    ("zt_forecast", "ann_date"),
+    ("zt_express", "ann_date"),
+    ("zt_toplist", "trade_date"),
+    ("zt_suspend", "trade_date"),
+)
+
+
 def _db_fingerprint() -> dict:
-    """源库指纹(issue #30): bars 行数 / 最大日期 / DB 文件字节数。
+    """源库指纹(issue #30): 特征依赖各源表的 (行数, 最大业务日期)。
     任一变化 → 底座失效并重建; 探测失败返回空 dict(视为失效, 宁重建不误用)。"""
     try:
         c = conn()
         try:
-            n, mx = c.execute(
-                "SELECT COUNT(*), MAX(date) FROM zt_daily_bar").fetchone()
+            fp = {}
+            for t, dc in _FP_TABLES:
+                if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                             "AND name=?", (t,)).fetchone() is None:
+                    continue
+                n, mx = c.execute(
+                    f"SELECT COUNT(*), MAX({dc}) FROM {t}").fetchone()
+                fp[t] = [int(n or 0), str(mx)]
         finally:
             c.close()
-        return dict(bars_rows=int(n or 0), bars_max_date=str(mx),
-                    db_bytes=(os.path.getsize(DB) if os.path.exists(DB) else -1))
+        return fp
     except Exception:
         return {}
 
