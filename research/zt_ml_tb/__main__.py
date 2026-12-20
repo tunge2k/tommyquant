@@ -12,7 +12,15 @@ from .sim import sim, sweep, roll, cv
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     if cmd == "build":
-        build()
+        # issue #30: build --stage=feat|label|all（默认 all=feat+label 一气呵成）
+        stage = "all"
+        for a in sys.argv[2:]:
+            if a.startswith("--stage="):
+                stage = a.split("=", 1)[1].strip().lower() or "all"
+        if stage not in ("feat", "label", "all"):
+            print(f"未知 --stage={stage}, 可选 feat|label|all")
+            sys.exit(2)
+        build(stage)
     elif cmd == "holdout":
         holdout()
     elif cmd == "train":

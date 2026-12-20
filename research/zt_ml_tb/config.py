@@ -94,6 +94,13 @@ LABEL_LOGIC_VER = 4
 _SFX = f"_{TAG}" if TAG else ""
 DATA_PARQ = (os.environ.get("ZT_ML_DATA")
              or f"{OUT_DIR}/ml_tb_dataset{_SFX}.parquet")   # 可指定外部数据集复用
+# issue #30 特征底座与标签窄表拆层:
+#   FEAT_PARQ = 特征底座(只随 featset/源库变化, 各标签配置共享一份);
+#   LBL_PARQ  = 窄标签(随 window/up/dn/label 变化, ~15 列)。
+#   旧宽表 ml_tb_dataset*.parquet 不再新建, load_out() 双路径兼容读取。
+FEAT_PARQ = f"{OUT_DIR}/ml_tb_feat_{FEATSET}.parquet"
+LBL_PARQ = (os.environ.get("ZT_ML_LBL")
+            or f"{OUT_DIR}/ml_tb_lbl{_SFX}.parquet")
 OOS_PARQ = f"{OUT_DIR}/ml_tb_oos{_SFX}.parquet"
 RESULT = f"{OUT_DIR}/ml_tb_result{_SFX}.json"
 ROLL_RESULT = f"{OUT_DIR}/ml_tb_roll{_SFX}.json"   # 滚动重训独立落盘, 不覆盖 75/25 主结果

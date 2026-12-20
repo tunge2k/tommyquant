@@ -16,7 +16,8 @@ import pandas as pd
 
 from .config import (DB, OUT_DIR, DATA_PARQ, STATUS, FEATURES, WINDOW,
                      LABEL_MODE, UP_PCT, DN_PCT, TAG, _SFX, MIN_AMOUNT,
-                     START_DATE, TRAIN_RATIO, FIRST_TEST_YEAR)
+                     START_DATE, TRAIN_RATIO, FIRST_TEST_YEAR,
+                     FEAT_PARQ, LBL_PARQ)
 from . import config
 from .config import (CV_PURGE, FEATSET, LABEL_LOGIC_VER, TARGET_POS,
                      VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5,
@@ -621,10 +622,186 @@ def _release_build_lock(lock_path: str):
         pass
 
 
-def build():
+# ---- issue #30: 特征底座与标签窄表拆层 ----
+# 特征只随 featset/源库变化, 标签随 window/up/dn/label 变化; 拆层后
+# N 个标签配置共享 1 份底座 + 各自 1 份窄标签, 不再按 _data_tag 复制全量宽表。
+
+# 窄标签必带列（label 阶段输出; sim 侧审计列 t1_one_price/bad_adj 一并保留,
+# load_out 拼接后按 _wide_keep 裁回旧宽表列序, 口径零漂移）
+_CORE_LABEL_COLS = ["symbol", "date", "entry_date", "exit_date", "entry_open",
+                    "exit_price", "days_held", "ret_tb", "max_ret", "label_ret",
+                    "fut_limit", "t1_gap", "t1_one_price", "bad_adj"]
+# 底座必带列: 标签计算(shift 链)与 mask 过滤所需的最小行情/衍生列
+_CORE_BASE_COLS = ["symbol", "date", "open", "high", "low", "close", "pct",
+                   "limit_up", "is_one_price", "is_st", "is_main", "listed_n",
+                   "amount_ma20", "env_up_ma5", "env_up_ratio"]
+
+
+def _db_fingerprint() -> dict:
+    """源库指纹(issue #30): bars 行数 / 最大日期 / DB 文件字节数。
+    任一变化 → 底座失效并重建; 探测失败返回空 dict(视为失效, 宁重建不误用)。"""
+    try:
+        c = conn()
+        try:
+            n, mx = c.execute(
+                "SELECT COUNT(*), MAX(date) FROM zt_daily_bar").fetchone()
+        finally:
+            c.close()
+        return dict(bars_rows=int(n or 0), bars_max_date=str(mx),
+                    db_bytes=(os.path.getsize(DB) if os.path.exists(DB) else -1))
+    except Exception:
+        return {}
+
+
+def _base_cols(df):
+    """特征底座列清单: 核心行情/衍生列 + FEATURES + 按需附加列(与旧宽表 keep
+    的底座侧部分一致)。fun_industry/fin_risk 列仅在链路开启且已计算时保留。"""
+    cols = list(_CORE_BASE_COLS) + list(FEATURES)
+    if FEATSET == "v4":
+        cols += [f for f in VOL_SPIKE_ALL if f not in FEATURES]
+    extra = []
+    if (TARGET_MODE == "industry_rank"
+            or NEUTRAL in ("industry", "both")) and "fun_industry" in df.columns:
+        extra.append("fun_industry")
+    if FIN_RISK and "fin_risk_flag" in df.columns:
+        extra += ["fin_risk_flag", "fin_risk_reason"]
+    return list(dict.fromkeys(cols + extra))
+
+
+def _label_cols():
+    """窄标签列清单: 核心标签列 + 按需变体/复合列(与旧宽表 extra_keep 同条件)"""
+    cols = list(_CORE_LABEL_COLS)
+    if LABEL_VARIANT == "t1_limit_up":
+        cols.append("t1_limit_up")
+    elif LABEL_VARIANT == "ret5_net_close":
+        cols.append("cl_ret")
+    if config.LABEL_MODE == "compound":        # issue #29: 复合二分类标签列
+        cols += ["y_comp", "min_lo_dd"]
+    return list(dict.fromkeys(cols))
+
+
+def _wide_keep():
+    """旧宽表(拼接目标)列序: 与原 _build_impl keep 完全一致, load_out 裁剪用"""
+    keep = ["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
+            "days_held", "ret_tb", "max_ret", "label_ret", "fut_limit", "close",
+            "amount_ma20", "limit_up", "env_up_ma5", "env_up_ratio", "t1_gap"]
+    keep += list(FEATURES)
+    if FEATSET == "v4":
+        keep += [f for f in VOL_SPIKE_ALL if f not in FEATURES]
+    extra = []
+    if TARGET_MODE == "industry_rank" or NEUTRAL in ("industry", "both"):
+        extra.append("fun_industry")
+    if FIN_RISK:
+        extra += ["fin_risk_flag", "fin_risk_reason"]
+    if LABEL_VARIANT == "t1_limit_up":
+        extra.append("t1_limit_up")
+    elif LABEL_VARIANT == "ret5_net_close":
+        extra.append("cl_ret")
+    if config.LABEL_MODE == "compound":
+        extra += ["y_comp", "min_lo_dd"]
+    return list(dict.fromkeys(keep + extra))
+
+
+def _write_base(df):
+    """feat 阶段落盘: 底座 parquet + meta(含源库指纹/特征列清单), (symbol,date) 序"""
+    cols = _base_cols(df)
+    base = df[cols].copy()
+    for col in FEATURES:
+        base[col] = base[col].astype("float32")
+    for col in ("amount_ma20", "env_up_ma5", "env_up_ratio"):
+        base[col] = base[col].astype("float32")
+    base = base.sort_values(["symbol", "date"], kind="stable").reset_index(drop=True)
+    base.to_parquet(FEAT_PARQ, index=False)
+    meta = dict(kind="feat", featset=FEATSET, feature_cols=list(FEATURES),
+                fingerprint=_db_fingerprint(), rows=int(len(base)),
+                start=str(base["date"].min()), end=str(base["date"].max()),
+                symbols=int(base["symbol"].nunique()), start_date=START_DATE)
+    with open(FEAT_PARQ.replace(".parquet", ".meta.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    print(f"ml_tb_feat_{FEATSET}.parquet（底座）: {len(base)} 行 x {base.shape[1]} 列",
+          flush=True)
+
+
+def _read_base_verified():
+    """label 阶段读底座: 指纹/特征列/featset 任一不一致即报错退出, 禁止静默续跑"""
+    if not os.path.exists(FEAT_PARQ):
+        raise RuntimeError("特征底座不存在, 请先执行 build --stage=feat")
+    with open(FEAT_PARQ.replace(".parquet", ".meta.json"), encoding="utf-8") as f:
+        bm = json.load(f)
+    if str(bm.get("featset")) != FEATSET:
+        raise RuntimeError(f"底座 featset={bm.get('featset')} ≠ 当前 {FEATSET}, "
+                           f"请重跑 build --stage=feat")
+    if list(bm.get("feature_cols") or []) != list(FEATURES):
+        raise RuntimeError("特征列清单与底座 meta 不一致, 请重跑 build --stage=feat")
+    if bm.get("fingerprint") != _db_fingerprint():
+        raise RuntimeError("源库指纹变化, 底座失效, 请重跑 build --stage=feat")
+    print("读特征底座（不触源库, issue #30 拆层）...", flush=True)
+    df = pd.read_parquet(FEAT_PARQ)
+    return df.sort_values(["symbol", "date"], kind="stable").reset_index(drop=True)
+
+
+def load_out():
+    """issue #30 Stage2 双路径数据读取(train/sim 统一入口):
+    窄标签存在 → 底座+窄标签拼接(强制校验)返回, 列名/列序/排序/dtype 与旧宽表
+    完全一致; 否则回退读旧宽表 DATA_PARQ(过渡兼容)。拼接结果不落盘。
+    路径经 config 模块属性动态取, 保证测试 patch config.DATA_PARQ 生效。"""
+    if os.path.exists(config.LBL_PARQ):
+        base = pd.read_parquet(config.FEAT_PARQ)
+        lbl = pd.read_parquet(config.LBL_PARQ)
+        return _join_base_label(base, lbl)
+    return pd.read_parquet(config.DATA_PARQ)
+
+
+def _join_base_label(base, lbl):
+    """底座×窄标签拼接 + 强制校验: 键唯一/行数一致/entry_open=open.shift(-1)
+    抽样一致; 任一失败直接报错退出, 禁止静默继续。"""
+    for d, name in ((base, "底座"), (lbl, "窄标签")):
+        if d.duplicated(["symbol", "date"]).any():
+            raise RuntimeError(f"{name} (symbol,date) 键不唯一, 拒绝拼接")
+    if not len(lbl):
+        raise RuntimeError("窄标签为空, 拒绝拼接")
+    lkeys = set(map(tuple, lbl[["symbol", "date"]].to_numpy()))
+    bkeys = set(map(tuple, base[["symbol", "date"]].to_numpy()))
+    if lkeys - bkeys:
+        raise RuntimeError(f"窄标签含底座缺失键 {len(lkeys - bkeys)} 条, 拒绝拼接")
+    b = base.sort_values(["symbol", "date"], kind="stable")
+    b = b.assign(_entry_chk=b.groupby("symbol", sort=False)["open"].shift(-1))
+    merged = lbl.merge(b[["symbol", "date", "_entry_chk"]],
+                       on=["symbol", "date"], how="left", validate="many_to_one")
+    if len(merged) != len(lbl):
+        raise RuntimeError("拼接后行数与窄标签不一致, 拒绝拼接")
+    ok = merged["_entry_chk"].notna()
+    if int(ok.sum()):
+        sub = merged[ok].sample(n=min(1000, int(ok.sum())), random_state=0)
+        bad = (sub["entry_open"].astype("float32")
+               != sub["_entry_chk"].astype("float32"))
+        if bool(bad.any()):
+            raise RuntimeError(f"entry_open 与底座 open.shift(-1) 抽样不一致 "
+                               f"{int(bad.sum())} 条, 拒绝拼接")
+    merged = merged.drop(columns=["_entry_chk"])
+    keep = _wide_keep()
+    req = [c for c in keep if c not in ("fun_industry", "fin_risk_flag",
+                                        "fin_risk_reason")]
+    miss = [c for c in req if c not in merged.columns]
+    if miss:
+        raise RuntimeError(f"拼接缺少必需列 {miss[:8]}, 拒绝拼接")
+    out = merged[[c for c in keep if c in merged.columns]].copy()
+    for col in FEATURES:
+        out[col] = out[col].astype("float32")
+    for col in ("entry_open", "exit_price", "ret_tb", "max_ret", "label_ret",
+                "close", "amount_ma20", "env_up_ma5", "env_up_ratio", "t1_gap"):
+        if col in out.columns:
+            out[col] = out[col].astype("float32")
+    return out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
+
+
+def build(stage="all"):
     """数据集构建入口（issue #22 T0）: 按 DATA_PARQ 加文件锁, 同一数据集串行构建。
     锁被占且等待超时 → 跳过重建并记日志（对方正在写同一份 parquet）;
-    等待期间锁被释放且数据集已生成 → 同样跳过, 避免重复构建。"""
+    等待期间锁被释放且数据集已生成 → 同样跳过, 避免重复构建。
+    issue #30: stage ∈ feat|label|all —— feat 只建底座, label 只建窄标签(读底座),
+    all = feat+label 一气呵成(内存直续, 不落临时宽表)。"""
     lock = DATA_PARQ + ".lock"
     acquired, contended_at = _acquire_build_lock(lock)
     if not acquired:
@@ -633,18 +810,22 @@ def build():
               flush=True)
         return
     try:
-        if contended_at is not None and os.path.exists(DATA_PARQ) \
-                and os.path.getmtime(DATA_PARQ) >= contended_at:
-            print(f"[build] {os.path.basename(DATA_PARQ)} 在等锁期间已由并发进程"
-                  f"构建完成, 跳过重建", flush=True)
+        done = FEAT_PARQ if stage == "feat" else LBL_PARQ
+        if contended_at is not None and any(
+                os.path.exists(p) and os.path.getmtime(p) >= contended_at
+                for p in (DATA_PARQ, done)):
+            print(f"[build] 在等锁期间已由并发进程构建完成, 跳过重建",
+                  flush=True)
             return
-        _build_impl()
+        _build_impl(stage)
     finally:
         _release_build_lock(lock)
 
 
-def _build_impl():
-    t0 = time.time()
+def _compute_features():
+    """feat 阶段: 读研究库 → 域合并 → 全部特征计算（不含标签/掩码, issue #30 拆层）。
+    特征值与拆层前逐位一致: 计算顺序与原 _build_impl 完全相同, 仅把
+    fin_risk/amount_ma20 两段（只依赖特征、不依赖标签）上移到标签计算之前。"""
     _status(running=True, stage="build", progress=5, message="读取研究库行情")
     c = conn()
     print("读取日线...", flush=True)
@@ -852,19 +1033,43 @@ def _build_impl():
         df = _add_v8_features(df)
         g = df.groupby("symbol", sort=False)
 
+    if FIN_RISK:
+        print("计算财务排雷标记（issue #18 改动二, 只标记不删行, 剔除在 sim 侧）...",
+              flush=True)
+        df = _fin_risk_flags(df)
+    df["amount_ma20"] = df.groupby("symbol", sort=False)["amount"].transform(
+        lambda s: s.rolling(20, min_periods=5).mean())
+    return df
+
+
+def _build_impl(stage="all"):
+    """issue #30 拆层构建体: feat=只落底座; label=读底座只算标签/掩码落窄表;
+    all=feat 后内存直续算标签, 全程不落临时宽表。meta 契约字段
+    (label_variant=LABEL_VARIANT / label_deferred=lab_stats) 保持不变。"""
+    t0 = time.time()
+    if stage == "label":
+        df = _read_base_verified()
+    else:
+        df = _compute_features()
+        _write_base(df)
+        if stage == "feat":
+            print(f"完成(feat 阶段, issue #30 拆层), 用时 {time.time()-t0:.0f}s",
+                  flush=True)
+            _status(running=False, stage="build_done", progress=100,
+                    message=f"特征底座 {len(df)} 行 / featset={FEATSET}",
+                    mode=dict(tag=TAG, window=config.WINDOW, label=LABEL_MODE,
+                              up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS),
+                    dataset=dict(rows=int(len(df)), start=str(df["date"].min()),
+                                 end=str(df["date"].max()),
+                                 symbols=int(df["symbol"].nunique())))
+            return
     print("计算标签（三重障碍 + 连续 max_ret, ver=4 T+1 口径）...", flush=True)
     lab, lab_stats = _compute_labels(df)
     for col, v in lab.items():
         df[col] = v
     print(f"  买入日触碰顺延样本 {lab_stats['deferred']} 行 "
           f"({lab_stats['deferred_ratio']:.2%})", flush=True)
-    if FIN_RISK:
-        print("计算财务排雷标记（issue #18 改动二, 只标记不删行, 剔除在 sim 侧）...",
-              flush=True)
-        df = _fin_risk_flags(df)
     print("过滤训练/交易域...", flush=True)
-    df["amount_ma20"] = df.groupby("symbol", sort=False)["amount"].transform(
-        lambda s: s.rolling(20, min_periods=5).mean())
     mask = (
         (df["is_main"] == 1)
         & (df["is_st"] == 0)
@@ -881,64 +1086,43 @@ def _build_impl():
         & df["ma60_dev"].notna()
         & df["ret_60"].notna()
     )
-    # v4 诊断: 全部 6 个候选因子列都保留（供 feat 单因子 IC）, 模型只用 FEATURES
-    # issue #18: 行业身份列(行业 rank 目标/行业中性化)与排雷标记列按需保留
-    extra_keep = []
-    if (TARGET_MODE == "industry_rank"
-            or NEUTRAL in ("industry", "both")) and "fun_industry" in df.columns:
-        extra_keep.append("fun_industry")
-    if FIN_RISK and "fin_risk_flag" in df.columns:
-        extra_keep += ["fin_risk_flag", "fin_risk_reason"]
-    # issue #19 阶段三: 标签变体目标列只保留实际用到的, 不撑大数据集
-    # (ret5_max_real 复用 max_ret, pos_bucket_rank 复用特征列 pos60)
-    if LABEL_VARIANT == "t1_limit_up":
-        extra_keep.append("t1_limit_up")
-    elif LABEL_VARIANT == "ret5_net_close":
-        extra_keep.append("cl_ret")
-    if config.LABEL_MODE == "compound":        # issue #29: 复合二分类标签列
-        extra_keep += ["y_comp", "min_lo_dd"]
-    keep = (["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
-             "days_held", "ret_tb", "max_ret", "label_ret", "fut_limit", "close",
-             "amount_ma20", "limit_up", "env_up_ma5", "env_up_ratio", "t1_gap"]
-            + FEATURES
-            + ([f for f in VOL_SPIKE_ALL if f not in FEATURES]
-               if FEATSET == "v4" else [])
-            + extra_keep)
-    keep = list(dict.fromkeys(keep))   # 去重保序（v4 时 FEATURES_V4 已含通过项, 避免重复列）
-    out = df.loc[mask, keep].copy()
-    for col in FEATURES:
-        out[col] = out[col].astype("float32")
-    for col in ("entry_open", "exit_price", "ret_tb", "max_ret", "label_ret", "close",
-                "amount_ma20", "env_up_ma5", "env_up_ratio", "t1_gap"):
+    # issue #30 拆层: 只落窄标签（列清单与旧宽表 extra_keep 同条件）,
+    # 特征留在底座, train/sim 经 load_out() 拼接读取, 不再新建全量宽表
+    out = df.loc[mask, _label_cols()].copy()
+    for col in ("entry_open", "exit_price", "ret_tb", "max_ret", "label_ret", "t1_gap"):
         out[col] = out[col].astype("float32")
     if FEATSET == "v5":
         # 验收 3: 事件特征非空率必须显式输出, 禁止静默全空
+        # (诊断列在底座侧, 在过滤后行上输出, 与拆层前同口径)
         ev_cols = [f for f in FEATURES_V5 if f not in FEATURES_V1]
         print("事件特征覆盖率（非空率, 全空即事件链路未通）:", flush=True)
         for col in ev_cols:
-            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
+            print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
     if FEATSET == "v6":
         # issue #16: 财报特征非空率必须显式输出, 禁止静默全空
         print("财报特征覆盖率（非空率, 全空即财报链路未通）:", flush=True)
         for col in FEATURES_V6_EXTRA:
-            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
+            print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
     if FEATSET == "v7_dyn":
         # issue #18: 动态因子非空率显式输出, 禁止静默全空
         print("v7 动态因子覆盖率（非空率, 全空即链路未通）:", flush=True)
         for col in FEATURES_V7_EXTRA:
-            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
+            print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
     if FEATSET == "v8_rel":
         # issue #24 Step 1: 行业相对强弱非空率显式输出, 禁止静默全空
         print("v8_rel 行业相对强弱覆盖率（非空率, 全空即链路未通）:", flush=True)
         for col in FEATURES_V8_EXTRA:
-            print(f"  {col}: {float(out[col].notna().mean()):.2%}", flush=True)
-    if FIN_RISK and "fin_risk_flag" in out.columns:
-        print(f"fin_risk 标记行占比: {float((out['fin_risk_flag'] == 1).mean()):.2%}",
+            print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
+    if FIN_RISK and "fin_risk_flag" in df.columns:
+        print(f"fin_risk 标记行占比: "
+              f"{float((df.loc[mask, 'fin_risk_flag'] == 1).mean()):.2%}",
               flush=True)
     out = out.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
-    out.to_parquet(DATA_PARQ, index=False)
-    with open(DATA_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
-        json.dump(dict(tag=TAG, window=config.WINDOW, label=LABEL_MODE, featset=FEATSET,
+    out.to_parquet(LBL_PARQ, index=False)
+    with open(LBL_PARQ.replace(".parquet", ".meta.json"), "w", encoding="utf-8") as f:
+        json.dump(dict(kind="label", tag=TAG, base=os.path.basename(FEAT_PARQ),
+                       feature_cols=list(FEATURES),
+                       window=config.WINDOW, label=LABEL_MODE, featset=FEATSET,
                        up=UP_PCT, dn=DN_PCT, purge=_purge_days(),
                        embargo=config.EMBARGO_DAYS, target_mode=TARGET_MODE,
                        compound_ret=(config.COMPOUND_RET if config.LABEL_MODE == "compound"
@@ -953,7 +1137,10 @@ def _build_impl():
                        start=str(out["date"].min()), end=str(out["date"].max())),
                   f, ensure_ascii=False, indent=1)
 
-    print(f"ml_tb_dataset.parquet: {len(out)} 行 x {out.shape[1]} 列", flush=True)
+    print(f"{os.path.basename(LBL_PARQ)}（窄标签, issue #30 拆层）: "
+          f"{len(out)} 行 x {out.shape[1]} 列", flush=True)
+    print(f"  底座 {os.path.basename(FEAT_PARQ)} + 指纹 {json.dumps(_db_fingerprint())}",
+          flush=True)
     print(f"  日期 {out['date'].min()} ~ {out['date'].max()}, "
           f"标的 {out['symbol'].nunique()}", flush=True)
     print(f"  正收益 {float((out['ret_tb'] > 0).mean()):.2%}, "
@@ -964,7 +1151,7 @@ def _build_impl():
     print(f"  未来{config.WINDOW + 1}日出现涨停 {float(out['fut_limit'].mean()):.2%}", flush=True)
     print(f"完成, 用时 {time.time()-t0:.0f}s", flush=True)
     _status(running=False, stage="build_done", progress=100,
-            message=f"数据集 {len(out)} 行 / {out['symbol'].nunique()} 标的",
+            message=f"窄标签 {len(out)} 行 / 底座 featset={FEATSET}",
             mode=dict(tag=TAG, window=config.WINDOW, label=LABEL_MODE,
                       up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS),
             dataset=dict(rows=int(len(out)), start=str(out["date"].min()),

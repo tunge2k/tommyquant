@@ -21,7 +21,7 @@ from .config import (OOS_PARQ, RESULT, ROLL_RESULT, CV_RESULT, EQUITY,
                      MIN_HOLD)
 from . import config
 from .build import (_status, _lgb_train_valid, _purge_days, _train_cutoff,
-                    _label_weights)
+                    _label_weights, load_out)
 from ..env_probe import lgb_threads
 
 # issue #22 T1: 线程数由 env_probe 自适应（ZT_ML_THREADS/ZT_ML_AUTO_ENV 可覆盖）,
@@ -374,7 +374,7 @@ def _wf_test_years(df) -> tuple[list, dict]:
 
 
 def train():
-    df = pd.read_parquet(DATA_PARQ)
+    df = load_out()
     df["year"] = df["date"].str[:4].astype(int)
     # 排序目标（issue #18 3.1）: 默认 demean = 当日截面超额收益（与改前一致）;
     # TARGET_MODE 变体见 _make_target, 只影响训练 target。
@@ -515,7 +515,7 @@ def holdout():
     """
     import lightgbm as lgb
     _status(running=True, stage="holdout", progress=5, message="加载数据集")
-    df = pd.read_parquet(DATA_PARQ)
+    df = load_out()
     # 目标在切段前于全量 df 上计算（逐日截面, 与在 tr 上计算等值）; 样本不足日
     # 的 NaN 目标行仅在训练侧剔除, 不影响回测评估
     df["target"], target_info = _make_target(df)
@@ -653,7 +653,7 @@ def feat():
     check = ([x.strip() for x in
               os.environ.get("ZT_ML_FEAT_CHECK", "").split(",") if x.strip()]
              or FEAT_CHECK)
-    df = pd.read_parquet(DATA_PARQ)
+    df = load_out()
     print(f"载入 {len(df)} 行 / {df['date'].min()} ~ {df['date'].max()}", flush=True)
     if "vp_state" in df.columns:
         vc = df["vp_state"].value_counts().sort_index()

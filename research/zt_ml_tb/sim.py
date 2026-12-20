@@ -15,7 +15,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from .build import conn
+from .build import conn, load_out
 from .train import (_alpha_metrics, _lgb_params, _THREADS,
                      _lgb_train_valid, _purge_days, _status, _year_metrics)
 from . import config
@@ -110,10 +110,13 @@ def _load_bars(dmin: str, dmax: str) -> dict:
 
 
 def _read_any(src, default_path):
-    """src 可为 DataFrame(测试注入)/路径 str/None(默认路径)"""
+    """src 可为 DataFrame(测试注入)/路径 str/None(默认源);
+    default_path 可传路径 str 或可调用(issue #30: load_out 底座+窄标签拼接)"""
     if isinstance(src, pd.DataFrame):
         return src
-    return pd.read_parquet(src if src else default_path)
+    if src:
+        return pd.read_parquet(src)
+    return default_path() if callable(default_path) else pd.read_parquet(default_path)
 
 
 def _exit_breakdown(tr):
@@ -135,8 +138,9 @@ def _load_ctx(data=None, oos=None, bars=None):
 
     P13: sweep 进程内只调一次, 所有配置共用同一个 ctx——2GB 数据集 parquet
     与 DB 日线（_load_bars 模块级缓存）都不重复读。data/oos 可传 DataFrame
-    （测试注入）或路径 str; 缺省用 config.DATA_PARQ / OOS_PARQ。"""
-    df = _read_any(data, config.DATA_PARQ)
+    （测试注入）或路径 str; 缺省经 _read_any 用 load_out()（底座+窄标签拼接,
+    回退旧宽表）。"""
+    df = _read_any(data, load_out)
     oosdf = _read_any(oos, OOS_PARQ)
     df = df.merge(oosdf, on=["date", "symbol"], how="inner")
     if not len(df):
@@ -817,7 +821,7 @@ def roll(step_months: int = 6):
     逐段写状态, 容器界面可看到进度与每段成绩。新数据入库后重跑本命令即可。
     """
     _status(running=True, stage="roll", progress=2, message="加载数据集")
-    df = pd.read_parquet(config.DATA_PARQ)
+    df = load_out()
     df["ym"] = df["date"].str[:7]
     dates = np.sort(df["date"].unique())
     i0 = int(len(dates) * TRAIN_RATIO)
@@ -878,7 +882,7 @@ def cv(k: int = CV_FOLDS):
     结果写 ml_cv_result.json, 不覆盖 75/25 主结果与 OOS 打分。
     """
     _status(running=True, stage="cv", progress=2, message="加载数据集")
-    df = pd.read_parquet(config.DATA_PARQ)
+    df = load_out()
     dates = np.sort(df["date"].unique())
     i_cut = int(len(dates) * TRAIN_RATIO)
     cut = dates[i_cut]                       # 25% 留出起点, CV 阶段完全不碰

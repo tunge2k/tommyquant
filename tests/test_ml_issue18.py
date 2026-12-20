@@ -568,7 +568,7 @@ class TestTargetValidRowsGuard(unittest.TestCase):
         pd.DataFrame(rows).to_parquet(pq)
         buf = io.StringIO()
         with mock.patch.object(train_mod.config, "TARGET_MODE", "industry_rank"), \
-             mock.patch.object(train_mod, "DATA_PARQ", pq), \
+             mock.patch.object(train_mod.config, "DATA_PARQ", pq), \
              mock.patch.object(train_mod, "MIN_TEST_ROWS", 0), \
              mock.patch.object(train_mod, "MIN_TRAIN_ROWS", 0), \
              mock.patch.object(train_mod, "_lgb_train_valid",

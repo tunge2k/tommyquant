@@ -159,9 +159,121 @@ def _dataset_path(lb: dict) -> str:
     return os.path.join(OUT_DIR, f"ml_tb_dataset_{_data_tag(lb)}.parquet")
 
 
+# ---- issue #30: 特征底座与标签窄表拆层 ----
+# 底座 ml_tb_feat_<featset>.parquet 只随 featset/源库变化, 各标签配置共享;
+# 窄标签 ml_tb_lbl_<tag>.parquet 只存 ~15 列标签。旧宽表不再新建, 已有的
+# 旧宽表经 load_out() 回退兼容读取。
+
+def _feat_path(fs: str) -> str:
+    return os.path.join(OUT_DIR, f"ml_tb_feat_{fs}.parquet")
+
+
+def _lbl_path(lb: dict) -> str:
+    """窄标签落盘路径: 与 build 侧 config.LBL_PARQ 命名一致(triple/compound 用
+    _tag; cont 用 _data_tag 无 up/dn, 与宽表去重口径相同)"""
+    if lb["label"] == "cont":
+        return os.path.join(OUT_DIR, f"ml_tb_lbl_{_data_tag(lb)}.parquet")
+    return os.path.join(OUT_DIR, f"ml_tb_lbl_{_tag(lb)}.parquet")
+
+
+def _db_fingerprint() -> dict:
+    """源库指纹(issue #30): bars 行数 / 最大日期 / DB 文件字节数。
+    任一变化 → 底座失效重建; 探测失败返回空 dict(视为失效, 宁重建不误用)。"""
+    try:
+        import sqlite3
+        c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=60)
+        try:
+            n, mx = c.execute(
+                "SELECT COUNT(*), MAX(date) FROM zt_daily_bar").fetchone()
+        finally:
+            c.close()
+        return dict(bars_rows=int(n or 0), bars_max_date=str(mx),
+                    db_bytes=(os.path.getsize(DB) if os.path.exists(DB) else -1))
+    except Exception:
+        return {}
+
+
+def _expected_features(fs: str) -> list:
+    """当前代码下某 featset 的特征列清单: 临时切 ZT_ML_FEATSET + reload
+    research 配置取 FEATURES, 用完立即还原(编排进程自身不长期依赖该模块状态)"""
+    import importlib
+    from research.zt_ml_tb import config as _tc
+    old = os.environ.get("ZT_ML_FEATSET")
+    os.environ["ZT_ML_FEATSET"] = fs
+    try:
+        importlib.reload(_tc)
+        return list(_tc.FEATURES)
+    finally:
+        if old is None:
+            os.environ.pop("ZT_ML_FEATSET", None)
+        else:
+            os.environ["ZT_ML_FEATSET"] = old
+        importlib.reload(_tc)
+
+
+def _base_ok(base: str, fs: str) -> bool:
+    """底座 meta 校验(issue #30): featset 一致 + 特征列清单与当前代码一致 +
+    源库指纹一致, 任一不满足即失效"""
+    try:
+        with open(base.replace(".parquet", ".meta.json"), encoding="utf-8") as f:
+            bm = json.load(f)
+    except Exception:
+        return False
+    if str(bm.get("featset")) != fs:
+        return False
+    if list(bm.get("feature_cols") or []) != _expected_features(fs):
+        return False
+    fp = _db_fingerprint()
+    if not fp or bm.get("fingerprint") != fp:
+        return False
+    return int(bm.get("rows", 0)) > 0
+
+
+def _lbl_ok(lbl: str, base: str, lb: dict) -> bool:
+    """窄标签 meta 双校验(issue #30): 沿用 _meta_ok 的 _data_tag/purge/logic_ver
+    规则 + 引用的底座文件与特征列清单一致"""
+    try:
+        with open(lbl.replace(".parquet", ".meta.json"), encoding="utf-8") as f:
+            m = json.load(f)
+    except Exception:
+        return False
+    meta_lb = dict(window=int(m.get("window", -1)),
+                   label=m.get("label", ""),
+                   featset=m.get("featset", "v1"),
+                   up=float(m.get("up", -1)), dn=float(m.get("dn", -1)))
+    if _data_tag(meta_lb) != _data_tag(lb):
+        return False
+    if m.get("purge") is None or int(m["purge"]) != max(12, lb["window"] + 1):
+        return False
+    if int(m.get("logic_ver", 1)) < 4:
+        return False
+    if str(m.get("base", "")) != os.path.basename(base):
+        return False
+    try:
+        with open(base.replace(".parquet", ".meta.json"), encoding="utf-8") as f:
+            bm = json.load(f)
+        if list(m.get("feature_cols") or []) != list(bm.get("feature_cols") or []):
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def _dataset_ok(lb: dict) -> bool:
-    """数据集与标签/特征参数一致才复用（build 会写 sidecar meta）"""
-    return _meta_ok(_dataset_path(lb).replace(".parquet", ".meta.json"), lb)
+    """数据集可用性判定(issue #30 双路径):
+    - 拆层路径: 底座(_base_ok: featset/特征列/源库指纹) + 窄标签(_lbl_ok:
+      _data_tag/purge/logic_ver/引用一致) 双校验通过才复用;
+    - 过渡兼容: 拆层文件不存在但旧宽表 + meta 合规 → 沿用旧宽表;
+    - 拆层文件残缺(只有一半) → 视为失效重建"""
+    lbl, base = _lbl_path(lb), _feat_path(lb["featset"])
+    if os.path.exists(lbl) and os.path.exists(base):
+        # 双校验: 底座(featset/特征列/源库指纹) + 窄标签(_data_tag/purge/logic_ver)
+        return _lbl_ok(lbl, base, lb) and _base_ok(base, lb["featset"])
+    if os.path.exists(lbl) or os.path.exists(base):
+        return False
+    wide = _dataset_path(lb)
+    return os.path.exists(wide) and _meta_ok(
+        wide.replace(".parquet", ".meta.json"), lb)
 
 
 def _meta_ok(meta: str, lb: dict) -> bool:
@@ -319,24 +431,36 @@ def _disk_gate(needs_build: bool, free_gb: float = None) -> bool:
 def _plan_steps(lb: dict, tag: str, rebuild: bool, tried: set):
     """为单个标签配置规划子进程步骤序列: build(如需) → train(如需) → sim×未试。
     配置级串行、批内并发由 _pool_run 调度; 判定逻辑与旧串行循环一致
-    （issue #22 T2 仅搬移, 不改任何口径）。返回 (steps, data, needs_build)。"""
+    （issue #22 T2 仅搬移, 不改任何口径）。
+    issue #30 拆层: 需要重建时按底座是否有效插 build --stage=feat / --stage=label,
+    命中有效底座只跑 label 阶段(不再触发 read_sql 与特征计算); 旧宽表有效则沿用。"""
     data = _dataset_path(lb)
+    lbl = _lbl_path(lb)
     env = _env_for(lb)
     if lb["label"] == "cont":
         env["ZT_ML_DATA"] = data   # cont 数据集按 (窗口,特征) 唯一, up/dn 共用
+        env["ZT_ML_LBL"] = lbl
     reuse = ""
     tagged_ok = _dataset_ok(lb)
     if not (rebuild or tagged_ok):
         reuse = "" if lb["label"] == "cont" else _untagged_dataset(lb)
     needs_build = bool(rebuild or not (tagged_ok or reuse))
     steps = []
+    base = _feat_path(lb["featset"])
+    base_ok = os.path.exists(base) and _base_ok(base, lb["featset"])
     if needs_build:
-        steps.append(dict(args=["build"], env=dict(env), kind="build",
-                          label=f"build {tag}"))
+        if not base_ok:
+            steps.append(dict(args=["build", "--stage=feat"], env=dict(env),
+                              kind="build", label=f"build-feat {tag} (底座)"))
+        steps.append(dict(args=["build", "--stage=label"], env=dict(env),
+                          kind="build", label=f"build-label {tag} (窄标签)"))
+        data = lbl
     elif reuse:
         env["ZT_ML_DATA"] = reuse
         data = reuse
         print(f"[reuse] {tag} ← {os.path.basename(reuse)}", flush=True)
+    elif os.path.exists(lbl):
+        data = lbl              # 拆层命中: 主评估完成判定按窄标签 mtime
     if not _val_done(tag, data):
         steps.append(dict(args=["train"], env=dict(env), kind="train",
                           label=f"wf {tag} (12 个年度 OOS 段)"))
@@ -998,7 +1122,34 @@ def _dataset_files() -> list:
     except OSError:
         return []
     return [os.path.join(OUT_DIR, n) for n in names
-            if n.startswith("ml_tb_dataset") and n.endswith(".parquet")]
+            if n.startswith(("ml_tb_dataset", "ml_tb_lbl"))
+            and n.endswith(".parquet")]
+
+
+def _feat_files() -> list:
+    """特征底座文件(issue #30): ml_tb_feat_<featset>.parquet"""
+    try:
+        names = os.listdir(OUT_DIR)
+    except OSError:
+        return []
+    return [os.path.join(OUT_DIR, n) for n in names
+            if n.startswith("ml_tb_feat_") and n.endswith(".parquet")]
+
+
+def _referenced_bases() -> set:
+    """仍被任一窄标签 meta 引用的底座路径集合(issue #30 引用计数保护)"""
+    refs = set()
+    for p in _dataset_files():
+        if not os.path.basename(p).startswith("ml_tb_lbl_"):
+            continue
+        try:
+            with open(p.replace(".parquet", ".meta.json"), encoding="utf-8") as f:
+                base = json.load(f).get("base") or ""
+        except Exception:
+            continue          # meta 缺失的窄标签不构成引用, 清理时可删
+        if base:
+            refs.add(os.path.join(OUT_DIR, base))
+    return refs
 
 
 def _is_cont_redundant(path: str) -> bool:
@@ -1012,6 +1163,8 @@ def _cleanup_datasets(keep_paths: set, low_gb: float = None, target_gb: float = 
     """磁盘紧张时清理旧数据集(只删 parquet + meta), 返回 (删除文件数, 释放GB)。
     顺序: ① keep_paths 与最新 2 个永不删; ② 优先删 cont 模式的 up/dn 冗余副本
     (内容与 canonical 相同, 删了零损失); ③ 其余按修改时间从旧到新删, 够 target_gb 即停。
+    issue #30 拆层: 清理对象扩展到窄标签; 底座按引用计数保护——仍被任一窄标签
+    meta 或冠军依赖引用的底座不删; 无引用的底座在窄标签/宽表清完后才可删。
     阈值可由 ZT_ML_DISK_LOW_GB / ZT_ML_DISK_TARGET_GB 覆盖(默认 6/8 GB)"""
     low_gb = DISK_LOW_GB if low_gb is None else low_gb
     target_gb = DISK_TARGET_GB if target_gb is None else target_gb
@@ -1022,10 +1175,19 @@ def _cleanup_datasets(keep_paths: set, low_gb: float = None, target_gb: float = 
     if free >= low_gb:
         return 0, 0.0
     files = sorted(_dataset_files(), key=os.path.getmtime)
-    protected = set(keep_paths) | set(files[-2:])
-    # 冗余副本优先(组内仍按时间旧→新), 其余其次
+    bases = sorted(_feat_files(), key=os.path.getmtime)
+    # 冠军依赖: 宽表路径(旧口径) + 拆层路径(窄标签及其引用的底座经 _referenced_bases 保护)
+    champ = _champ_dataset(_load_champion_safe())
+    protected = set(keep_paths) | set(files[-2:]) | _referenced_bases()
+    if champ:
+        protected.add(champ)
+        champ_lbl = champ.replace("ml_tb_dataset", "ml_tb_lbl")
+        if os.path.exists(champ_lbl):
+            protected.add(champ_lbl)
+    # 冗余副本优先(组内仍按时间旧→新), 其余其次; 底座最后(无引用才可删)
     order = ([p for p in files if _is_cont_redundant(p)]
-             + [p for p in files if not _is_cont_redundant(p)])
+             + [p for p in files if not _is_cont_redundant(p)]
+             + [p for p in bases if p not in protected])
     deleted, freed = 0, 0.0
     for p in order:
         if p in protected or not os.path.exists(p):
@@ -1038,7 +1200,9 @@ def _cleanup_datasets(keep_paths: set, low_gb: float = None, target_gb: float = 
                 os.remove(meta)
             deleted += 1
             freed += size / 1024 ** 3
-            print(f"[cleanup] 删除{'冗余' if _is_cont_redundant(p) else '旧'}数据集 "
+            kind = ("冗余" if _is_cont_redundant(p) else
+                    "底座" if p in bases else "旧")
+            print(f"[cleanup] 删除{kind}数据集 "
                   f"{os.path.basename(p)} ({size / 1024 ** 3:.2f}GB)", flush=True)
         except OSError:
             continue
@@ -1047,6 +1211,14 @@ def _cleanup_datasets(keep_paths: set, low_gb: float = None, target_gb: float = 
     if deleted:
         print(f"[cleanup] 共删 {deleted} 个文件, 释放 {freed:.2f}GB", flush=True)
     return deleted, round(freed, 2)
+
+
+def _load_champion_safe() -> dict:
+    try:
+        with open(CHAMPION, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 
 def _champ_dataset(champ: dict) -> str:

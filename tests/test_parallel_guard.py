@@ -151,7 +151,7 @@ class TestBuildLock(unittest.TestCase):
                  tb_build.BUILD_LOCK_POLL_S, tb_build.BUILD_LOCK_WAIT_S,
                  tb_build.BUILD_LOCK_STALE_S)
         tb_build.DATA_PARQ = parq
-        tb_build._build_impl = lambda: calls.append(1)
+        tb_build._build_impl = lambda *a, **k: calls.append(1)
         tb_build.BUILD_LOCK_POLL_S = 0.05
         tb_build.BUILD_LOCK_WAIT_S = 0.3
         tb_build.BUILD_LOCK_STALE_S = 60.0
