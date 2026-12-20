@@ -796,8 +796,11 @@ def _join_base_label(base, lbl):
         raise RuntimeError(f"窄标签含底座缺失键 {len(lkeys - bkeys)} 条, 拒绝拼接")
     b = base.sort_values(["symbol", "date"], kind="stable")
     b = b.assign(_entry_chk=b.groupby("symbol", sort=False)["open"].shift(-1))
-    merged = lbl.merge(b[["symbol", "date", "_entry_chk"]],
-                       on=["symbol", "date"], how="left", validate="many_to_one")
+    # 与「完整底座」合并(保留全部特征/sim 列), 而非只取校验用的 3 列切片;
+    # 窄标签只含标签列, 与底座除键外无重名, dup 兜底防呆。
+    dup = [c for c in lbl.columns if c in b.columns and c not in ("symbol", "date")]
+    merged = lbl.drop(columns=dup).merge(
+        b, on=["symbol", "date"], how="inner", validate="one_to_one")
     if len(merged) != len(lbl):
         raise RuntimeError("拼接后行数与窄标签不一致, 拒绝拼接")
     ok = merged["_entry_chk"].notna()
