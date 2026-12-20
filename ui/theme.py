@@ -256,6 +256,8 @@ def inject_css():
             color: var(--text-primary) !important;
             font-weight: 700;
             font-variant-numeric: tabular-nums;
+            /* issue #31 P0: 桌面端补数值字号(原生默认过大), 18px 介于正文 14px 与 h2 19.2px */
+            font-size: 1.125rem !important;
         }
         div[data-testid="stMetric"] [data-testid="stMetricDelta"] {
             font-weight: 600;
@@ -735,10 +737,11 @@ def inject_css():
                 border-radius: var(--radius-md) !important;
             }
             div[data-testid="stMetric"] [data-testid="stMetricValue"] {
-                font-size: 1.125rem !important;
+                /* issue #31 P2: 与 :1306 窄屏块统一为 1rem, 避免两套响应式规则互相覆盖 */
+                font-size: 1rem !important;
             }
             div[data-testid="stMetric"] label {
-                font-size: 0.6875rem !important;
+                font-size: 0.7rem !important;
             }
 
             /* 按钮全宽 + touch target */
@@ -952,16 +955,13 @@ def inject_css():
         div[data-testid="stMetric"]:hover {
             border-color: var(--cp-border-strong) !important;
         }
-        /* Metric 标签 (覆盖所有可能结构, 高优先级强制亮色) */
+        /* Metric 标签 (issue #31 P1: 收敛选择器, 仅保留 testid 与 label 维持颜色强制亮色) */
         div[data-testid="stMetric"] [data-testid="stMetricLabel"],
         div[data-testid="stMetric"] [data-testid="stMetricLabel"] *,
-        div[data-testid="stMetric"] label,
-        div[data-testid="stMetric"] > div:first-child,
-        div[data-testid="stMetric"] div[class*="label"],
-        div[data-testid="stMetric"] div[class*="Label"] {
+        div[data-testid="stMetric"] label {
             color: var(--cp-text-dim) !important;
             opacity: 1 !important;
-            font-size: 0.85rem !important;
+            font-size: 0.75rem !important;
         }
         /* Metric 数值 */
         div[data-testid="stMetric"] [data-testid="stMetricValue"],
