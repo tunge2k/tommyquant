@@ -400,6 +400,11 @@ def _run(args: list, env_extra: dict) -> int:
     env = dict(os.environ)
     env.update({k: str(v) for k, v in env_extra.items()})
     cmd = [sys.executable, "-X", "utf8", "-m", "research.zt_ml_tb"] + args
+    # issue #30 验收5: 批次边界轮转不够——单批次几十个步骤连续追加可把
+    # ml_auto.log 顶到 374MB(实测)。改为每次子进程启动前按大小轮转,
+    # 本 worker 此刻无句柄; 并行 worker 在途子进程只会写进已改名的旧文件,
+    # 主日志仍回到阈值内, 单文件不再无上限增长。
+    _rotate_log()
     with open(AUTO_STDOUT, "a", encoding="utf-8") as f:
         f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {' '.join(cmd)}\n")
         f.flush()
@@ -1282,7 +1287,7 @@ def _paused() -> bool:
 
 def _rotate_log(path: str = None, max_bytes: int = None, keep: int = None) -> int:
     """issue #23 P2.3: 按大小轮转日志 ml_auto.log → .1 → … → .keep(最旧删除)。
-    仅在批次边界调用(无子进程持有句柄); 返回是否执行了轮转(1/0)。"""
+    批次边界与每次子进程启动前调用(issue #30 加强); 返回是否执行了轮转(1/0)。"""
     path = path or AUTO_STDOUT
     max_bytes = LOG_MAX_BYTES if max_bytes is None else max_bytes
     keep = LOG_KEEP if keep is None else keep
