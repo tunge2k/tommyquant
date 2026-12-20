@@ -92,6 +92,20 @@ def _make_target(df):
     #18 截面目标, 见 _make_variant_target）。
     """
     mode = config.TARGET_MODE
+    # issue #29: compound 复合二分类目标（LightGBM binary, 概率→TopK 排序映射）
+    if config.LABEL_MODE == "compound":
+        if "y_comp" not in df.columns:
+            raise RuntimeError(
+                "LABEL_MODE=compound 需要数据集含 y_comp 列 "
+                "(以同 LABEL_MODE 重建数据集)")
+        t = df["y_comp"].astype("float64")
+        n_nan = int(t.isna().sum())
+        print(f"target=ret5_dd6_compound(binary): NaN {n_nan} 行 "
+              f"({n_nan / max(len(df), 1):.2%}, 未来数据不足, 训练时剔除)", flush=True)
+        return t, {"target_mode": "binary", "label": config.LABEL_NAME,
+                   "rows_nan_target": n_nan,
+                   "compound_ret": config.COMPOUND_RET,
+                   "compound_dd": config.COMPOUND_DD}
     if config.LABEL_VARIANT != "none":
         return _make_variant_target(df, config.LABEL_VARIANT)
     if mode == "demean":
@@ -199,6 +213,9 @@ def _lgb_params():
              bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
              max_bin=127, num_threads=_THREADS, seed=42,
              force_row_wise=True, deterministic=True, verbose=-1)
+    if config.LABEL_MODE == "compound":        # issue #29: 二分类概率目标
+        p["objective"] = "binary"
+        p["metric"] = "auc"
     if MONO:
         p["monotone_constraints"] = [-1 if f in MONO_DOWN else 0 for f in FEATURES]
         p["monotone_constraints_method"] = "advanced"
@@ -227,9 +244,19 @@ def _year_metrics(te, p):
             t10.append(g_.nlargest(10, "score")["ret_tb"].mean())
     auc = float(roc_auc_score((te["ret_tb"] > 0).astype("int8"), te["score"])) \
         if te["ret_tb"].gt(0).nunique() > 1 else float("nan")
+    # issue #29: compound 臂的 AUC 对 y_comp（与训练目标同源, 验收「或 AUC」口径）
+    auc_lbl = float("nan")
+    if config.LABEL_MODE == "compound" and "y_comp" in te.columns:
+        yb = te["y_comp"]
+        ok = yb.notna().to_numpy()
+        if ok.sum() > 1 and len(np.unique(yb[ok].astype("int8"))) > 1:
+            auc_lbl = float(roc_auc_score(yb[ok].astype("int8"),
+                                          te.loc[ok, "score"]))
     return dict(rows=int(len(te)), days=len(ics),
                 ic=round(float(np.nanmean(ics)) if ics else float("nan"), 4),
                 auc_win=round(auc, 4),
+                auc_label=(round(auc_lbl, 4) if config.LABEL_MODE == "compound"
+                           else None),
                 top5=round(float(np.nanmean(t5)) if t5 else float("nan"), 5),
                 top10=round(float(np.nanmean(t10)) if t10 else float("nan"), 5),
                 univ=round(float(np.nanmean(univ)) if univ else float("nan"), 5),
@@ -397,7 +424,8 @@ def train():
         # issue #18 3.1: 截面目标模式(cs_rank/cs_sign/industry_rank)在行业覆盖
         # 不足的年份训练集目标大面积 NaN（industry 数据 2014 年起才密集）——
         # 有效行不足则跳过该年度, 避免 LightGBM 空数据崩溃; 其余年度正常训练。
-        if (config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none") \
+        if (config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none"
+                or config.LABEL_MODE == "compound") \
                 and int(tr["target"].notna().sum()) < MIN_TARGET_ROWS:
             print(f"{ty}: 截面目标有效行不足 "
                   f"({int(tr['target'].notna().sum())}), 跳过", flush=True)
@@ -452,10 +480,10 @@ def train():
                label_logic_ver=config.LABEL_LOGIC_VER, fill_mode=config.FILL_MODE,
                saved_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                min_amount=MIN_AMOUNT,
-               tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
+               tag=TAG, window=WINDOW, label=config.LABEL_NAME, up=UP_PCT, dn=DN_PCT,
                first_test_year=FIRST_TEST_YEAR,
                featset=config.FEATSET,
-               target_mode=config.TARGET_MODE, label_weight=bool(config.LABEL_WEIGHT),
+               target_mode=config.TARGET_MODE_OUT, label_weight=bool(config.LABEL_WEIGHT),
                label_variant=config.LABEL_VARIANT,
                neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
                embargo=dict(purge_days=int(config.WINDOW) + 1,
@@ -529,7 +557,8 @@ def holdout():
     vcut = vd[int(len(vd) * 0.92)]
     fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
     # 目标变体在样本不足日产生 NaN 目标 → 训练侧剔除（回测评估不受影响）
-    if config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none":
+    if (config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none"
+            or config.LABEL_MODE == "compound"):
         fit = fit[fit["target"].notna()]
         val = val[val["target"].notna()]
     params = _lgb_params()
@@ -565,9 +594,9 @@ def holdout():
         json.dump(dict(features=FEATURES, params=params,
                        best_iter=model.best_iteration, train_end=purge, test_start=cut,
                        train_rows=int(len(tr)), cost=COST, top_n=TOP_N,
-                       tag=TAG, window=WINDOW, label=LABEL_MODE,
+                       tag=TAG, window=WINDOW, label=config.LABEL_NAME,
                        up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS,
-                       purge=purge_n, target_mode=config.TARGET_MODE,
+                       purge=purge_n, target_mode=config.TARGET_MODE_OUT,
                        label_variant=config.LABEL_VARIANT,
                        neutral=config.NEUTRAL, data_path=DATA_PARQ), f,
                   ensure_ascii=False, indent=1)
@@ -578,10 +607,10 @@ def holdout():
                label_logic_ver=config.LABEL_LOGIC_VER, fill_mode=config.FILL_MODE,
                saved_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                min_amount=MIN_AMOUNT,
-               tag=TAG, window=WINDOW, label=LABEL_MODE, up=UP_PCT, dn=DN_PCT,
+               tag=TAG, window=WINDOW, label=config.LABEL_NAME, up=UP_PCT, dn=DN_PCT,
                target_pos=TARGET_POS, min_hold=MIN_HOLD, rank_buffer=RANK_BUFFER,
                featset=config.FEATSET,
-               target_mode=config.TARGET_MODE, label_weight=bool(config.LABEL_WEIGHT),
+               target_mode=config.TARGET_MODE_OUT, label_weight=bool(config.LABEL_WEIGHT),
                label_variant=config.LABEL_VARIANT,
                neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
                target_info=target_info, neutral_ic=neutral_ic,

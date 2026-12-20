@@ -1,0 +1,18 @@
+issue #29: 新增 ret5_dd6_compound 复合二分类目标（单变量 A/B 用, 不进自动循环）
+
+- config: COMPOUND_RET=0.05 / COMPOUND_DD=0.06; LABEL_NAME=ret5_dd6_compound,
+  TARGET_MODE_OUT=binary 落结果 JSON 供 UI 徽标区分
+- build: compound 模式无止盈障碍(up_px=+inf)、止损阈值用 COMPOUND_DD;
+  新增 y_comp = 1{CL/E-1>=0.05 且 min(low_{k=2..H})/E-1 > -0.06} 与抽检列
+  min_lo_dd; meta 落 compound_ret/compound_dd
+- train: _make_target 支持 compound 二分类(LightGBM objective=binary/metric=auc,
+  概率输出); 三处 NaN 目标过滤条件纳入 compound; _year_metrics 增 auc_label
+  (对 y_comp, 验收「或 AUC」口径); 结果/模型 meta 的 label/target_mode 用展示名
+- sim: compound 无止盈, 出场归因只分止损/到期(到期收益可≥UP_PCT, 不能按 UP 归类);
+  out label/target_mode 同步展示名
+
+执行层概率→选股映射沿用现有 TopK 排名(T+1 开盘买、T+2~T+6 可卖、COST=0.00216、
+barrier 触发价即成交), 结算口径与 y_comp 同源: 无买日顺延时 ret_tb>=0.05 ⟺ y_comp=1。
+
+不改范围: #24 结论、A1 冠军与 ml_tb_champion.json、#28 LABEL_MODES 冻结、
+VER=4 既有标签字段与历史结果全部不动; zt_ml_auto 配置池不加入 compound。

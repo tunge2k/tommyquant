@@ -23,7 +23,7 @@ from .config import (RESULT, ROLL_RESULT, CV_RESULT, EQUITY, TRADES,
                      FEATURES, TAG, _SFX, TARGET_POS, LADDER_ARM, LADDER_SLOPE,
                      LADDER_BASE, COST_DIAG, TRAIN_RATIO, FIRST_TEST_YEAR,
                      START_DATE, CV_FOLDS, CV_PURGE, OOS_PARQ, MONO,
-                     COST, COST_SENS, COST_SOURCE, LABEL_MODE, MIN_AMOUNT, TARGET_DAILY)
+                     COST, COST_SENS, COST_SOURCE, MIN_AMOUNT, TARGET_DAILY)
 
 def _max_dd(equity: np.ndarray) -> float:
     peak = np.maximum.accumulate(equity)
@@ -475,8 +475,13 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
                 if not np.isfinite(xpx):
                     xpx = p["entry_px"] * (1 - config.DN_PCT)
                 r = xpx / p["entry_px"] - 1
-                why = ("止盈" if r >= config.UP_PCT - 0.001
-                       else ("止损" if r <= -config.DN_PCT + 0.001 else "到期"))
+                if config.LABEL_MODE == "compound":
+                    # issue #29: compound 无止盈障碍, 到期收益可能 ≥ UP_PCT,
+                    # 不能按 UP_PCT 归类「止盈」; 只有止损/到期两种出场。
+                    why = "止损" if r <= -config.DN_PCT + 0.001 else "到期"
+                else:
+                    why = ("止盈" if r >= config.UP_PCT - 0.001
+                           else ("止损" if r <= -config.DN_PCT + 0.001 else "到期"))
                 # 止盈放开: 预计算止盈离场不兑现, 改挂单跟踪 entry*(1+config.TP_PCT),
                 # 宽限期 = 进场日 + config.WINDOW 个交易日（与标签 horizon 同窗口）
                 if tp_pct > 0 and why == "止盈" and tp_pct > config.UP_PCT:
@@ -680,7 +685,7 @@ def sim(gate: bool = True):
     out["gross_trades"] = gross["trades"]
     out["gross_daily_mean_ret"] = gross["daily_mean_ret"]
     out["window"] = config.WINDOW
-    out["label"] = LABEL_MODE
+    out["label"] = config.LABEL_NAME
     out["up"] = config.UP_PCT
     out["dn"] = config.DN_PCT
     out["target_pos"] = TARGET_POS
@@ -692,7 +697,7 @@ def sim(gate: bool = True):
     out["tag"] = TAG
     # issue #18: 报告口径补全（成本来源/目标变体/中性化/排雷）
     out["cost_source"] = config.COST_SOURCE
-    out["target_mode"] = config.TARGET_MODE
+    out["target_mode"] = config.TARGET_MODE_OUT
     out["neutral"] = config.NEUTRAL
     if ctx.get("fin_risk"):
         out["fin_risk"] = ctx["fin_risk"]
@@ -705,7 +710,7 @@ def sim(gate: bool = True):
         out["pos_cap"] = ctx["pos_cap"]
 
     print("\n=== 组合模拟（Top%d, %s, 窗口%d日, 止盈%.0f%%/止损%.0f%%, 仓位%.0f%%%s）==="
-          % (config.TOP_N, LABEL_MODE, config.WINDOW, config.UP_PCT * 100, config.DN_PCT * 100, TARGET_POS * 100,
+          % (config.TOP_N, config.LABEL_NAME, config.WINDOW, config.UP_PCT * 100, config.DN_PCT * 100, TARGET_POS * 100,
              ", 宽度门控" if gate else ""))
     for k, v in out.items():
         if k not in ("per_year", "cost_sensitivity"):

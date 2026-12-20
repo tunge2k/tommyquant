@@ -79,7 +79,8 @@ def _lgb_train_valid(params, tr):
     vcut = tdates[int(len(tdates) * 0.92)]
     fit, val = tr[tr["date"] < vcut], tr[tr["date"] >= vcut]
     w = _label_weights(tr)          # 与 tr 同长、同索引的权重 Series
-    if config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none":
+    if config.TARGET_MODE != "demean" or config.LABEL_VARIANT != "none" \
+            or config.LABEL_MODE == "compound":
         fit = fit[fit["target"].notna()]
         val = val[val["target"].notna()]
     dtr = lgb.Dataset(fit[FEATURES], label=fit["target"],
@@ -160,8 +161,14 @@ def _compute_labels(df):
     g = df.groupby("symbol", sort=False)
     entry = g["open"].shift(-1)
     E = entry.to_numpy(dtype="float64")
-    up_px = entry.to_numpy(dtype="float64") * (1 + UP_PCT)
-    dn_px = entry.to_numpy(dtype="float64") * (1 - DN_PCT)
+    # issue #29: compound 无止盈障碍（up_px=+inf 永不触发）, 止损阈值用 COMPOUND_DD;
+    # 其余模式保持 UP_PCT/DN_PCT 障碍不变。
+    no_tp = (config.LABEL_MODE == "compound")
+    dd_pct = config.COMPOUND_DD if no_tp else DN_PCT
+    ev = entry.to_numpy(dtype="float64")
+    up_px = (np.full(ev.shape, np.inf, dtype="float64") if no_tp
+             else ev * (1 + UP_PCT))
+    dn_px = ev * (1 - dd_pct)
     n = len(df)
     UP = np.full(n, 9, dtype="int8")
     DN = np.full(n, 9, dtype="int8")
@@ -203,6 +210,24 @@ def _compute_labels(df):
         BAD |= (np.abs(g["pct"].shift(-k).to_numpy(dtype="float64")) > 11.5)
     CL = g["close"].shift(-H).to_numpy(dtype="float64")   # 到期收盘（T+W+1）
 
+    # issue #29: compound 复合二分类标签与抽检列（只在 compound 模式产出）
+    #   min_lo_dd = min(low_{k=2..H})/E - 1  可卖日窗口相对 E 的最大浮亏（一票否决项）
+    #   y_comp    = 1{ CL/E-1 >= COMPOUND_RET 且 min_lo_dd > -COMPOUND_DD }
+    #   未来数据不足（E/mlo/CL 任一缺失）→ NaN, 训练侧剔除; 抽检用 min_lo_dd+cl_ret。
+    if no_tp:
+        mlo = np.full(n, np.nan, dtype="float64")
+        for k in range(2, H + 1):
+            lo_k = g["low"].shift(-k).to_numpy(dtype="float64")
+            mlo = np.where(np.isnan(mlo), lo_k, np.minimum(mlo, lo_k))
+        mlo_dd = mlo / E - 1
+        y_ok = ((CL / E - 1 >= config.COMPOUND_RET)
+                & (mlo_dd > -config.COMPOUND_DD))
+        y_comp = np.where(np.isnan(E) | np.isnan(mlo) | np.isnan(CL),
+                          np.nan, y_ok.astype("float64"))
+        min_lo_dd = mlo_dd.astype("float32")
+    else:
+        y_comp = min_lo_dd = None
+
     # 三重障碍结算（止盈跳空高开按开盘价 / 止损跳空低开按开盘价）
     ret_tb, exit_price = _label_prices(E, UP, DN, UPO, OP, CL, UP_PCT, DN_PCT)
     max_ret = hi_max / E - 1
@@ -227,6 +252,9 @@ def _compute_labels(df):
         t1_limit_up=g["limit_up"].shift(-2),   # 阶段三变体: T+2（首个可卖日）是否涨停
         cl_ret=CL / E - 1,                     # 阶段三变体: 到期收盘原始收益
     )
+    if no_tp:                                  # issue #29: compound 附加列
+        lab["min_lo_dd"] = min_lo_dd
+        lab["y_comp"] = y_comp
     stats = dict(deferred=defer_n,
                  deferred_ratio=(defer_n / valid_n if valid_n else 0.0))
     return lab, stats
@@ -867,6 +895,8 @@ def _build_impl():
         extra_keep.append("t1_limit_up")
     elif LABEL_VARIANT == "ret5_net_close":
         extra_keep.append("cl_ret")
+    if config.LABEL_MODE == "compound":        # issue #29: 复合二分类标签列
+        extra_keep += ["y_comp", "min_lo_dd"]
     keep = (["symbol", "date", "entry_date", "exit_date", "entry_open", "exit_price",
              "days_held", "ret_tb", "max_ret", "label_ret", "fut_limit", "close",
              "amount_ma20", "limit_up", "env_up_ma5", "env_up_ratio", "t1_gap"]
@@ -911,6 +941,10 @@ def _build_impl():
         json.dump(dict(tag=TAG, window=config.WINDOW, label=LABEL_MODE, featset=FEATSET,
                        up=UP_PCT, dn=DN_PCT, purge=_purge_days(),
                        embargo=config.EMBARGO_DAYS, target_mode=TARGET_MODE,
+                       compound_ret=(config.COMPOUND_RET if config.LABEL_MODE == "compound"
+                                     else None),
+                       compound_dd=(config.COMPOUND_DD if config.LABEL_MODE == "compound"
+                                    else None),
                        fin_risk=bool(FIN_RISK), logic_ver=LABEL_LOGIC_VER,
                        label_variant=LABEL_VARIANT,
                        label_deferred=lab_stats["deferred"],

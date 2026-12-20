@@ -368,3 +368,15 @@ if LABEL_VARIANT not in _LABEL_VARIANTS:
 LABEL_NET_RET = float(os.environ.get("ZT_ML_LABEL_NET_RET", "0.05"))
 # pos_bucket_rank 的 pos60 分桶数
 LABEL_POS_BUCKETS = int(os.environ.get("ZT_ML_LABEL_POS_BUCKETS", "5"))
+
+# ---- issue #29: 复合二分类目标（LABEL_MODE=compound, 独立 tag 手动 A/B, 不进自动循环）----
+#   y_comp = 1{ CL/E - 1 >= COMPOUND_RET 且 min(low_{k=2..H})/E - 1 > -COMPOUND_DD }
+#   E = T+1 开盘成交价（唯一基准）; CL = T+W+1 收盘（到期价）; 可卖日 k=2..H。
+#   执行结算 = 无止盈障碍 + COMPOUND_DD 止损（E 基准, ver=4 障碍机器的退化形式,
+#   触发价即成交）+ 到期收盘, 与 y_comp 同源: 无买日顺延时 ret_tb >= COMPOUND_RET
+#   ⟺ y_comp = 1。涨幅取到期净收盘（非 max 类, 已两次证伪）, 回撤以 E 为基准
+#   （非路径回撤）。LABEL_NAME/TARGET_MODE_OUT 落结果 JSON 供 UI 徽标区分。
+COMPOUND_RET = float(os.environ.get("ZT_ML_COMPOUND_RET", "0.05"))
+COMPOUND_DD = float(os.environ.get("ZT_ML_COMPOUND_DD", "0.06"))
+LABEL_NAME = ("ret5_dd6_compound" if LABEL_MODE == "compound" else LABEL_MODE)
+TARGET_MODE_OUT = ("binary" if LABEL_MODE == "compound" else TARGET_MODE)
