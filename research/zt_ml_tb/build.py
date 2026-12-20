@@ -711,14 +711,19 @@ def _write_base(df):
     for col in ("amount_ma20", "env_up_ma5", "env_up_ratio"):
         base[col] = base[col].astype("float32")
     base = base.sort_values(["symbol", "date"], kind="stable").reset_index(drop=True)
-    base.to_parquet(FEAT_PARQ, index=False)
+    # 原子落盘: 底座跨 tag 共享, 并发 stage=all 或崩溃重启时读者只会看到
+    # 完整旧版或完整新版, 不会读到半截 parquet(issue #30)
+    tmp = FEAT_PARQ + ".tmp"
+    base.to_parquet(tmp, index=False)
+    os.replace(tmp, FEAT_PARQ)
     meta = dict(kind="feat", featset=FEATSET, feature_cols=list(FEATURES),
                 fingerprint=_db_fingerprint(), rows=int(len(base)),
                 start=str(base["date"].min()), end=str(base["date"].max()),
                 symbols=int(base["symbol"].nunique()), start_date=START_DATE)
-    with open(FEAT_PARQ.replace(".parquet", ".meta.json"), "w",
-              encoding="utf-8") as f:
+    meta_p = FEAT_PARQ.replace(".parquet", ".meta.json")
+    with open(meta_p + ".tmp", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
+    os.replace(meta_p + ".tmp", meta_p)
     print(f"ml_tb_feat_{FEATSET}.parquet（底座）: {len(base)} 行 x {base.shape[1]} 列",
           flush=True)
 
@@ -802,7 +807,11 @@ def build(stage="all"):
     等待期间锁被释放且数据集已生成 → 同样跳过, 避免重复构建。
     issue #30: stage ∈ feat|label|all —— feat 只建底座, label 只建窄标签(读底座),
     all = feat+label 一气呵成(内存直续, 不落临时宽表)。"""
-    lock = DATA_PARQ + ".lock"
+    # issue #30: 底座 FEAT_PARQ 按 featset 跨 tag 共享——自动循环同 featset 的
+    # 多个配置会并行 build --stage=feat, 必须按底座文件加锁(而非按 tag 的
+    # DATA_PARQ 锁), 否则并发写同一份 parquet 互相踩坏; label 阶段只写本 tag
+    # 窄标签, 沿用 DATA_PARQ(tag) 锁, 底座读取一致性由 _write_base 原子落盘保证。
+    lock = (FEAT_PARQ if stage == "feat" else DATA_PARQ) + ".lock"
     acquired, contended_at = _acquire_build_lock(lock)
     if not acquired:
         print(f"[build] {os.path.basename(DATA_PARQ)} 构建锁被占用超过 "
@@ -811,9 +820,10 @@ def build(stage="all"):
         return
     try:
         done = FEAT_PARQ if stage == "feat" else LBL_PARQ
+        checks = (done,) if stage == "feat" else (DATA_PARQ, done)
         if contended_at is not None and any(
                 os.path.exists(p) and os.path.getmtime(p) >= contended_at
-                for p in (DATA_PARQ, done)):
+                for p in checks):
             print(f"[build] 在等锁期间已由并发进程构建完成, 跳过重建",
                   flush=True)
             return
