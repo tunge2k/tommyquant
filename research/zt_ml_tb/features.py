@@ -232,6 +232,92 @@ def _add_v7_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _add_v9_ta_features(df: pd.DataFrame) -> pd.DataFrame:
+    """v9_ta（issue #37 P0）: talib 6 指标的纯 pandas/numpy 等价实现。
+
+    契约（issue #37 硬约束）:
+    - 零新依赖, 不引入 TA-Lib C 库;
+    - 全部指标按 ``groupby("symbol", sort=False)`` 逐股计算, 禁止跨股票连续
+      （否则相邻股票拼接处会产生伪值: 不同标的的价格/量能不可比）;
+    - 只用 T 日及之前的 H/L/C/volume, 不含 shift(-N), 无未来函数;
+    - Wilder 平滑用 ``ewm(alpha=1/n, adjust=False, min_periods=n)`` —— 与 talib
+      的递归定义等价（种子值 talib 用 SMA 起算, 冷启动前 n 行一律 NaN, 不入模）。
+
+    6 列: ta_rsi14 / ta_adx14 / ta_cci14 / ta_macd_norm / ta_atr14_ratio /
+    ta_obv_ratio, 量纲见 config.FEATURES_V9_EXTRA 注释。
+    """
+    n = 14
+    alpha = 1.0 / n
+    sym = df["symbol"]
+    close = pd.to_numeric(df["close"], errors="coerce").astype("float64")
+    high = pd.to_numeric(df["high"], errors="coerce").astype("float64")
+    low = pd.to_numeric(df["low"], errors="coerce").astype("float64")
+    vol = pd.to_numeric(df["volume"], errors="coerce").astype("float64")
+
+    def _wilder(s: pd.Series) -> pd.Series:
+        """Wilder 平滑（逐股切片内调用, 不跨股票）"""
+        return s.ewm(alpha=alpha, adjust=False, min_periods=n).mean()
+
+    # ---- ta_rsi14: Wilder RSI ----
+    d = close.groupby(sym, sort=False).diff()
+    gain = d.clip(lower=0.0)
+    loss = (-d).clip(lower=0.0)
+    au = gain.groupby(sym, sort=False).transform(_wilder)
+    ad = loss.groupby(sym, sort=False).transform(_wilder)
+    ratio = au / ad.replace(0.0, np.nan)
+    rsi = 100.0 - 100.0 / (1.0 + ratio)
+    rsi = rsi.mask((ad == 0) & (au > 0), 100.0)     # 全涨: RSI 上界
+    rsi = rsi.mask((au == 0) & (ad > 0), 0.0)       # 全跌: RSI 下界
+    rsi = rsi.mask((au == 0) & (ad == 0), 50.0)     # 横盘: 中性
+    df["ta_rsi14"] = rsi.mask(au.isna() | ad.isna(), np.nan).astype("float32")
+
+    # ---- TR / ±DM（ADX 与 ATR 共用, 逐股 prev_close）----
+    prev_close = close.groupby(sym, sort=False).shift(1)
+    tr = pd.concat([high - low,
+                    (high - prev_close).abs(),
+                    (low - prev_close).abs()], axis=1).max(axis=1)
+    up_move = high - high.groupby(sym, sort=False).shift(1)
+    dn_move = low.groupby(sym, sort=False).shift(1) - low
+    plus_dm = up_move.where((up_move > dn_move) & (up_move > 0), 0.0)
+    minus_dm = dn_move.where((dn_move > up_move) & (dn_move > 0), 0.0)
+    atr = tr.groupby(sym, sort=False).transform(_wilder)
+    pdi = 100.0 * plus_dm.groupby(sym, sort=False).transform(_wilder) \
+        / atr.replace(0.0, np.nan)
+    mdi = 100.0 * minus_dm.groupby(sym, sort=False).transform(_wilder) \
+        / atr.replace(0.0, np.nan)
+    dx = 100.0 * (pdi - mdi).abs() / (pdi + mdi).replace(0.0, np.nan)
+    df["ta_adx14"] = dx.groupby(sym, sort=False).transform(_wilder) \
+        .clip(lower=0.0, upper=100.0).astype("float32")
+    df["ta_atr14_ratio"] = (atr / close.replace(0.0, np.nan)).astype("float32")
+
+    # ---- ta_cci14: (TP − SMA14(TP)) / (0.015 × MeanDev14(TP)) ----
+    tp = (high + low + close) / 3.0
+    sma = tp.groupby(sym, sort=False).transform(
+        lambda s: s.rolling(n, min_periods=n).mean())
+    mdev = tp.groupby(sym, sort=False).transform(
+        lambda s: s.rolling(n, min_periods=n).apply(
+            lambda x: float(np.abs(x - x.mean()).mean()), raw=True))
+    df["ta_cci14"] = ((tp - sma) / (0.015 * mdev.replace(0.0, np.nan))) \
+        .astype("float32")
+
+    # ---- ta_macd_norm: MACD(12,26) DIF / close（信号线 9 日不参与, 只取 DIF）----
+    ema12 = close.groupby(sym, sort=False).transform(
+        lambda s: s.ewm(span=12, adjust=False).mean())
+    ema26 = close.groupby(sym, sort=False).transform(
+        lambda s: s.ewm(span=26, adjust=False).mean())
+    df["ta_macd_norm"] = ((ema12 - ema26) / close.replace(0.0, np.nan)) \
+        .astype("float32")
+
+    # ---- ta_obv_ratio: OBV 20 日变化 / 20 日成交量合计（归一, 跨股可比）----
+    sgn = np.sign(close.groupby(sym, sort=False).diff().fillna(0.0))
+    obv = (sgn * vol).groupby(sym, sort=False).cumsum()
+    obv_chg20 = obv - obv.groupby(sym, sort=False).shift(20)
+    vsum20 = vol.groupby(sym, sort=False).transform(
+        lambda s: s.rolling(20, min_periods=20).sum())
+    df["ta_obv_ratio"] = (obv_chg20 / (vsum20 + 1.0)).astype("float32")
+    return df
+
+
 def _add_v8_features(df: pd.DataFrame) -> pd.DataFrame:
     """v8_rel（issue #24 Step 1）: 行业相对强弱。
 

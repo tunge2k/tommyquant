@@ -16,6 +16,8 @@
   python zt_ml_auto.py --once     # 只跑一轮配置池（调试用）
   python zt_ml_auto.py --plan     # 只打印配置池
   python zt_ml_auto.py --rebuild  # 强制重建数据集
+  python zt_ml_auto.py --optuna   # issue #37 P1: 超参搜索臂（需 optuna; 预算取
+                                  # ZT_ML_OPTUNA_TRIALS 或满额 50）, 跑完即退出
 """
 from __future__ import annotations
 
@@ -976,6 +978,140 @@ def _dsr_pbo_report(log: dict) -> dict:
     return rep
 
 
+# =====================================================================
+# issue #37 P1: Optuna val 段超参搜索臂（独立实验臂, 默认关闭）
+# 纪律: 固定标签配置与非模型口径, 只动 6 个 LGB 超参; 每个 trial 的结果行写入
+# log["experiments"] 并刷新 DSR（n_trials 如实计入分母）; 产物写
+# ml_tb_result_<tag>__opt<k>.json, 不覆盖 ml_tb_champion.json / 生产模型;
+# 不改 log["best"]、不写 holdout_consumed（只有最终选中的配置另行终判时才消耗）。
+# =====================================================================
+OPTUNA_TRIALS_ENV = "ZT_ML_OPTUNA_TRIALS"
+
+
+def _optuna_trials(flag: bool) -> int:
+    """搜索预算: 环境变量 ZT_ML_OPTUNA_TRIALS 优先(默认 0=关闭), --optuna 单独
+    使用时取满额 50; 上限 50（issue #37 预算约束）。"""
+    raw = os.environ.get(OPTUNA_TRIALS_ENV, "").strip()
+    try:
+        n = int(raw) if raw else (50 if flag else 0)
+    except ValueError:
+        n = 50 if flag else 0
+    return max(0, min(n, 50))
+
+
+def _optuna_base_lb(champ: dict, log: dict) -> dict:
+    """超参搜索固定的标签配置: 现行冠军 > log.best > triple 基线。
+    一次只动模型超参, 保证单变量归因（issue #37 执行纪律 1）。"""
+    for tag in ((champ or {}).get("label"), (log.get("best") or {}).get("label")):
+        if not tag:
+            continue
+        try:
+            return _lb_from_tag(tag)
+        except (ValueError, IndexError):
+            continue
+    return dict(window=5, up=0.10, dn=0.06, label="triple", featset="v3")
+
+
+def _optuna_exec(log: dict) -> dict:
+    """超参搜索固定的执行口径: 现行 best > EXEC_GRID 首档（只动模型超参,
+    执行参数一律沿用现行组合, 保证单变量归因）。"""
+    b = log.get("best") or {}
+    if all(k in b for k in ("topn", "gate", "minhold", "buffer", "tp", "pos")):
+        return {k: b[k] for k in ("topn", "gate", "minhold", "buffer", "tp", "pos")}
+    return dict(EXEC_GRID[0])
+
+
+def _optuna_ensure_data(lb: dict) -> str:
+    """确保基础标签数据集存在（与主循环同口径拆层）, 返回数据路径。
+    已落盘则直接复用, 不在 trial 内重复构建底座。"""
+    base = _feat_path(lb["featset"])
+    if not (os.path.exists(base) and _base_ok(base, lb["featset"])):
+        if _run(["build", "--stage=feat"], _env_for(lb)) != 0:
+            return ""
+    lbl = _lbl_path(lb)
+    if not os.path.exists(lbl) and _run(["build", "--stage=label"], _env_for(lb)) != 0:
+        return ""
+    return lbl if os.path.exists(lbl) else _dataset_path(lb)
+
+
+def _optuna_arm(log: dict, lb: dict, n_trials: int, cfg: dict = None,
+                logger=print) -> dict:
+    """执行超参搜索臂（walk-forward 主评估段评分, 完全不碰留出段）。
+
+    每个 trial: train(wf) → sim → 实验行 → DSR 刷新 → 落盘。返回 search 汇总。
+    """
+    from research.zt_ml_tb import optuna_tune
+    n = optuna_tune.clip_trials(n_trials)
+    base_tag = _tag(lb)
+    if n <= 0:
+        return {}
+    cfg = cfg or _optuna_exec(log)
+    log.setdefault("experiments", [])
+    if not optuna_tune.available():
+        logger("[optuna] 未安装 optuna, 跳过超参搜索（主循环不受影响）")
+        log["optuna"] = dict(skipped=True, reason="optuna not installed",
+                             label=base_tag)
+        _save(log)
+        return {}
+    data = _optuna_ensure_data(lb)
+    if not data:
+        logger(f"[optuna] 基础数据集构建失败, 跳过超参搜索: {base_tag}")
+        log["optuna"] = dict(skipped=True, reason="dataset build failed",
+                             label=base_tag)
+        _save(log)
+        return {}
+    done = []
+
+    def _score(params: dict):
+        k = len(done) + 1
+        tag = f"{base_tag}__opt{k}"
+        env = _env_for(lb, ZT_ML_TAG=tag, ZT_ML_DATA=data,
+                       ZT_ML_LGB_PARAMS=json.dumps(params, ensure_ascii=False))
+        logger(f"[optuna] trial {k}/{n} {tag}: "
+               f"{json.dumps(params, ensure_ascii=False)}")
+        done.append(tag)
+        if _run(["train"], dict(env)) != 0:
+            logger(f"[optuna] trial {k} 训练失败, 记无效")
+            return None
+        env.update(ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
+                   ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
+                   ZT_ML_POS=cfg["pos"], ZT_ML_EXIT=EXIT_MODE,
+                   ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
+                   ZT_ML_FILL_MODE=FILL_MODE,
+                   ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
+        if _run(["sim"], dict(env)) != 0:
+            logger(f"[optuna] trial {k} 模拟失败, 记无效")
+            return None
+        r = _read(tag)
+        m = _metrics(r)
+        row = dict(**m, round=len(log["experiments"]) + 1, label=tag, cycle=0,
+                   arm="optuna", trial=k, params=dict(params), kept=False,
+                   featset=lb["featset"], window=lb["window"], mode=lb["label"],
+                   up=lb["up"], dn=lb["dn"], data=os.path.basename(data),
+                   exit_mode=EXIT_MODE, rotate=int(ROTATE), gate=cfg["gate"],
+                   topn=cfg["topn"], minhold=cfg["minhold"],
+                   buffer=cfg["buffer"], tp=cfg["tp"], pos=cfg["pos"],
+                   cost=r.get("cost"), cost_source=r.get("cost_source"),
+                   fill_mode=FILL_MODE, target_mode=TARGET_MODE,
+                   file=f"ml_tb_result_{tag}.json")
+        log["experiments"].append(row)
+        _dsr_pbo_report(log)          # 试验数如实计入 DSR 分母
+        _save(log)
+        a = m.get("alpha_score")
+        logger(f"[optuna] trial {k} alpha_score={a} "
+               f"回撤={m.get('max_drawdown')} 超额={m.get('excess_annual')}")
+        return a
+
+    res = optuna_tune.search(n, _score, logger=logger)
+    log["optuna"] = dict(label=base_tag, n_trials=len(res.get("trials") or []),
+                         best_params=res.get("best_params"),
+                         best_score=res.get("best_score"),
+                         skipped=res.get("skipped"),
+                         updated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    _save(log)
+    return res
+
+
 def _judge(m: dict) -> tuple:
     """达标判定: 多指标同时达标才算 passed, 返回 (passed, 未达标原因列表)。
     daily 模式仅按旧口径(日均)判定, 保证旧行为可复现;
@@ -1403,7 +1539,7 @@ def _ensure_data() -> dict:
 
 
 def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
-         max_configs: int = 0):
+         max_configs: int = 0, optuna: bool = False):
     if plan_only:
         print(f"目标模式 {TARGET_MODE}: "
               + (f"日均净收益 >= {TARGET_DAILY * 100:.2f}%/日"
@@ -1450,6 +1586,15 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             print(f"[champion] 保留 {champ.get('file')} · 年化 "
                   f"{champ.get('annual_return', 0):+.2%} · 回撤 "
                   f"{champ.get('max_drawdown', 0):+.2%}", flush=True)
+
+        # issue #37 P1: 超参搜索臂（默认关闭; 独立实验, 不参与 best/冠军/终判）
+        n_opt = _optuna_trials(optuna)
+        if n_opt:
+            print(f"[optuna] 超参搜索臂启动: {n_opt} trials · "
+                  f"配置 {_tag(_optuna_base_lb(champ, log))}", flush=True)
+            _optuna_arm(log, _optuna_base_lb(champ, log), n_opt)
+            print("[optuna] 超参搜索臂结束", flush=True)
+            return
 
         # issue #13 改动一: 判断必须在特征构建之前 —— 启动前按策略声明查库,
         # 事件表缺失先补齐再进入配置循环（失败不阻塞, 结果落 log 界面可见）
@@ -1714,4 +1859,5 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
 if __name__ == "__main__":
     main(plan_only="--plan" in sys.argv,
          rebuild="--rebuild" in sys.argv,
-         once="--once" in sys.argv)
+         once="--once" in sys.argv,
+         optuna="--optuna" in sys.argv)

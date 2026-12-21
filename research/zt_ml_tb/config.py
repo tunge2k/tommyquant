@@ -290,6 +290,21 @@ FEATURES_V8_EXTRA = [
 ]
 FEATURES_V8 = FEATURES_V1 + FEATURES_V8_EXTRA
 
+# ---- issue #37 P0: v9_ta TA 指标候选集（talib 6 指标纯 pandas/numpy 等价实现）----
+# 独立枚举, 不进 FEATSETS 自动循环、不进 PROD_FEATURES; 先出单因子 IC 报告
+# (data/zt_research/ta_features_ic.json) 再决定是否另立 A/B 臂。
+# 不做归一的有: ta_rsi14 / ta_adx14 (0~100) / ta_cci14 (无量纲);
+# 除以 close 或滚动量能归一的有: ta_macd_norm / ta_atr14_ratio / ta_obv_ratio。
+FEATURES_V9_EXTRA = [
+    "ta_rsi14",         # Wilder RSI(14)
+    "ta_adx14",         # Wilder ADX(14), 趋势强度(不区分方向)
+    "ta_cci14",         # (TP − SMA(TP,14)) / (0.015 × MeanDev(TP,14)), TP=(H+L+C)/3
+    "ta_macd_norm",     # MACD(12,26,9) 的 DIF / close
+    "ta_atr14_ratio",   # Wilder ATR(14) / close（含跳空）
+    "ta_obv_ratio",     # (OBV − OBV.shift(20)) / (volume.rolling(20).sum() + 1)
+]
+FEATURES_V9 = FEATURES_V1 + FEATURES_V9_EXTRA
+
 FEATURES = (FEATURES_V1
             + (FEATURES_V2 if FEATSET in _V2_SETS else [])
             + (FEATURES_V3 if FEATSET == "v3" else [])
@@ -297,7 +312,14 @@ FEATURES = (FEATURES_V1
             + (FEATURES_V5_EXTRA if FEATSET == "v5" else [])
             + (FEATURES_V6_EXTRA if FEATSET == "v6" else [])
             + (FEATURES_V7_EXTRA if FEATSET == "v7_dyn" else [])
-            + (FEATURES_V8_EXTRA if FEATSET == "v8_rel" else []))
+            + (FEATURES_V8_EXTRA if FEATSET == "v8_rel" else [])
+            + (FEATURES_V9_EXTRA if FEATSET == "v9_ta" else []))
+
+# ---- issue #37 P1: Optuna val 段超参搜索（独立实验臂, 默认 0=关闭）----
+# 只搜模型超参, 固定 objective/metric/max_bin/seed/deterministic 与标签配置;
+# 上限 50 trials, 计入 DSR 分母（每个 trial 都写一行实验记录）。
+OPTUNA_MAX_TRIALS = 50
+OPTUNA_SEED = 42
 
 # 「位置越高越不该买」的因子: 可选单调约束 -1（ZT_ML_MONO=1 时强制分数随位置升高而下降）
 MONO_DOWN = [

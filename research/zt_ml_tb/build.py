@@ -22,10 +22,12 @@ from . import config
 from .config import (CV_PURGE, FEATSET, LABEL_LOGIC_VER, TARGET_POS,
                      VOL_SPIKE_ALL, _V2_SETS, FEATURES_V1, FEATURES_V5,
                      FEATURES_V6_EXTRA, FEATURES_V7_EXTRA, FEATURES_V8_EXTRA,
+                     FEATURES_V9_EXTRA,
                      FIN_RISK, TARGET_MODE, NEUTRAL, LABEL_VARIANT)
 from .features import (_add_v2_features, _add_v3_features,
                         _add_v4_features, _add_v5_features, _add_v7_features,
-                        _add_v8_features, _board_limit, _is_main)
+                        _add_v8_features, _add_v9_ta_features, _board_limit,
+                        _is_main)
 
 def _purge_days() -> int:
     """purge 交易日数：必须 >= 标签 horizon（issue #19: ver=4 起为 config.WINDOW+1,
@@ -1069,6 +1071,11 @@ def _compute_features():
         print("计算 v8_rel 行业相对强弱（issue #24 Step 1, PIT ann_date）...", flush=True)
         df = _add_v8_features(df)
         g = df.groupby("symbol", sort=False)
+    if FEATSET == "v9_ta":
+        print("计算 v9_ta TA 指标（issue #37, 纯 pandas/numpy 逐股 PIT）...",
+              flush=True)
+        df = _add_v9_ta_features(df)
+        g = df.groupby("symbol", sort=False)
 
     if FIN_RISK:
         print("计算财务排雷标记（issue #18 改动二, 只标记不删行, 剔除在 sim 侧）...",
@@ -1150,6 +1157,13 @@ def _build_impl(stage="all"):
         print("v8_rel 行业相对强弱覆盖率（非空率, 全空即链路未通）:", flush=True)
         for col in FEATURES_V8_EXTRA:
             print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
+    if FEATSET == "v9_ta":
+        # issue #37 验收1: 6 个 ta_* 覆盖率必须 >=99% 且无 inf, 显式输出不静默
+        print("v9_ta TA 指标覆盖率（非空率 / inf 数）:", flush=True)
+        for col in FEATURES_V9_EXTRA:
+            s = df.loc[mask, col]
+            n_inf = int(np.isinf(s.to_numpy(dtype="float64")).sum())
+            print(f"  {col}: {float(s.notna().mean()):.2%}  inf={n_inf}", flush=True)
     if FIN_RISK and "fin_risk_flag" in df.columns:
         print(f"fin_risk 标记行占比: "
               f"{float((df.loc[mask, 'fin_risk_flag'] == 1).mean()):.2%}",

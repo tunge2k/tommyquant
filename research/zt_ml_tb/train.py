@@ -36,6 +36,9 @@ FEAT_CHECK = ["vr5", "turn", "turn_accel", "vp_state", "low_pos",
 MIN_TEST_ROWS = 5000
 MIN_TRAIN_ROWS = 200000
 MIN_TARGET_ROWS = 200000          # issue #18: 截面目标模式训练集有效行门槛
+# issue #37 P1: Optuna 搜索空间内的 6 个可调键（其余 LGB 参数一律钉死）
+_LGB_TUNABLE = ("num_leaves", "min_data_in_leaf", "feature_fraction",
+                "bagging_fraction", "lambda_l2", "learning_rate")
 
 
 def _make_variant_target(df, variant):
@@ -198,6 +201,26 @@ def _neutral_ic_compare(df0, df1):
                       ic_after=round(float(c1.mean()), 4))
     return out
 
+def _lgb_overrides() -> dict:
+    """issue #37 P1: 模型超参外部覆盖（Optuna 实验臂注入）。
+
+    ZT_ML_LGB_PARAMS = JSON, 只接受 6 个可调键（搜索空间见 optuna_tune.SPACE）;
+    未设置/非法 JSON/未知键 → 不覆盖, 与改前行为完全一致。默认关闭时该函数
+    恒返回 {}, ``_lgb_params()`` 的现值一字不改。
+    """
+    raw = os.environ.get("ZT_ML_LGB_PARAMS", "").strip()
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        print(f"[lgb] ZT_ML_LGB_PARAMS 非法 JSON, 忽略覆盖: {raw[:120]}", flush=True)
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    return {k: obj[k] for k in _LGB_TUNABLE if k in obj}
+
+
 def _lgb_params():
     # seed 固定: feature_fraction/bagging 的行列采样默认 seed=0=按时间随机,
     # 不钉 seed 则同数据同线程两次训练结果也不可复现（issue #22 T3 前置修复）。
@@ -213,6 +236,7 @@ def _lgb_params():
              bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
              max_bin=127, num_threads=_THREADS, seed=42,
              force_row_wise=True, deterministic=True, verbose=-1)
+    p.update(_lgb_overrides())      # issue #37 P1: Optuna 臂注入; 默认空=现值不变
     if config.LABEL_MODE == "compound":        # issue #29: 二分类概率目标
         p["objective"] = "binary"
         p["metric"] = "auc"
@@ -486,6 +510,7 @@ def train():
                target_mode=config.TARGET_MODE_OUT, label_weight=bool(config.LABEL_WEIGHT),
                label_variant=config.LABEL_VARIANT,
                neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
+               lgb_overrides=_lgb_overrides(),   # issue #37: 超参搜索臂溯源
                embargo=dict(purge_days=int(config.WINDOW) + 1,
                             embargo_days=int(config.EMBARGO_DAYS)),
                target_info=target_info, neutral_ic=neutral_ic,
@@ -598,7 +623,8 @@ def holdout():
                        up=UP_PCT, dn=DN_PCT, target_pos=TARGET_POS,
                        purge=purge_n, target_mode=config.TARGET_MODE_OUT,
                        label_variant=config.LABEL_VARIANT,
-                       neutral=config.NEUTRAL, data_path=DATA_PARQ), f,
+                       neutral=config.NEUTRAL, data_path=DATA_PARQ,
+                       lgb_overrides=_lgb_overrides()), f,
                   ensure_ascii=False, indent=1)
 
     res = dict(mode="holdout_75_25", phase=PHASE, cost=COST,
@@ -613,6 +639,7 @@ def holdout():
                target_mode=config.TARGET_MODE_OUT, label_weight=bool(config.LABEL_WEIGHT),
                label_variant=config.LABEL_VARIANT,
                neutral=config.NEUTRAL, fin_risk=bool(config.FIN_RISK),
+               lgb_overrides=_lgb_overrides(),   # issue #37: 超参搜索臂溯源
                target_info=target_info, neutral_ic=neutral_ic,
                data_path=DATA_PARQ, oos_path=OOS_PARQ,
                dataset=dict(rows=int(len(df)), start=str(df["date"].min()),
