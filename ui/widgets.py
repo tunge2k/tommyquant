@@ -938,7 +938,8 @@ function cls(v){ return v>0?'pos':(v<0?'neg':'flat'); }
 function build(){
   const hdr = '<thead><tr><th>代码</th><th>选股价</th><th>现价</th><th>涨跌%</th>'+
               '<th>5日%</th><th>20日%</th><th>换手%</th><th>流通市值(亿)</th>'+
-              '<th>PE</th><th>ROE%</th><th>行业</th><th>信号</th></tr></thead>';
+              '<th title="季报 EPS 估算，亏损股为空">PE</th>'+
+              '<th>ROE%</th><th>行业</th><th>信号</th></tr></thead>';
   let rt = 0;
   const body = ROWS.map(function(r){
     const q = RT[r.q];
