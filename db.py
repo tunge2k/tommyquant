@@ -14,14 +14,132 @@ CSV_DIR = os.path.join(BASE_DIR, "cache")
 os.makedirs(DATA_DIR, exist_ok=True)
 
 
+def _apply_perf_pragmas(conn) -> None:
+    """issue #35: 库已到 1,959 MB / 1,180 万行, 加大页缓存与 mmap 降低切页冷读"""
+    try:
+        conn.execute("PRAGMA cache_size=-262144")      # 256 MB
+        conn.execute("PRAGMA mmap_size=268435456")     # 256 MB
+        # INSERT OR REPLACE 的隐式删除默认不触发 DELETE 触发器, 会让统计计数只增不减
+        conn.execute("PRAGMA recursive_triggers=ON")
+    except sqlite3.Error:
+        pass
+
+
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL")
+    _apply_perf_pragmas(conn)
     return conn
 
 
-# ==================== 建表 SQL (从 init_db 外置, 顺序: 核心表 → ETF 表 → 模拟盘表) ====================
+def get_ro_conn() -> sqlite3.Connection:
+    """只读连接 (issue #35): 不探测写锁 / 不设 journal_mode, 供页面统计类查询
 
+    PRAGMA journal_mode=WAL 需要拿写锁探测, 页面每次 rerun 都执行一次属无谓开销;
+    统计查询全部走只读连接, 库文件缺失时退回普通连接 (首次启动建表前的调用方)。
+    """
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return get_conn()
+    _apply_perf_pragmas(conn)
+    return conn
+
+
+# ==================== issue #35: 库统计增量计数 ====================
+# 背景: daily_bar 已 1,180 万行, db_stats 的 COUNT(*) 冷读 28.6 s; 页面每次切换
+# 标签都 rerun 一次, 叠加 30 s TTL 过期就卡死。改为单行/小表计数 + 触发器同步:
+#   data_count  : ('bars', N) 与 daily_bar 行数严格相等 (INSERT/DELETE 触发器维护)
+#   data_symbol : 已登记标的集合, 行数 = COUNT(DISTINCT symbol)
+# 触发器写在写库事务内, 断电 / 回滚随事务一起恢复, 不需要额外的对账任务。
+SCHEMA_SQL_STATS = """
+    CREATE TABLE IF NOT EXISTS data_count (
+        name TEXT PRIMARY KEY,
+        n    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS data_symbol (
+        symbol TEXT PRIMARY KEY
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_daily_bar_ins AFTER INSERT ON daily_bar
+    BEGIN
+        INSERT INTO data_count(name, n) VALUES ('bars', 1)
+            ON CONFLICT(name) DO UPDATE SET n = n + 1;
+        INSERT OR IGNORE INTO data_symbol(symbol) VALUES (NEW.symbol);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_daily_bar_del AFTER DELETE ON daily_bar
+    BEGIN
+        UPDATE data_count SET n = n - 1 WHERE name = 'bars';
+    END;
+"""
+
+
+def seed_data_stats(conn=None) -> bool:
+    """精确统计一次 daily_bar 行数/标的并落 data_count / data_symbol。
+
+    幂等: 已有 bars 计数时直接返回 False。BEGIN IMMEDIATE 先拿写锁, 保证
+    「COUNT 快照」与「触发器接管计数」之间没有并发插入的空档。
+    返回是否真的做了一次种子统计。
+    """
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        if conn.execute("SELECT 1 FROM data_count WHERE name='bars'").fetchone():
+            # 计数已在, 只补可能缺失的标的集合 (老库升级 / 手工清理)
+            if (not conn.execute("SELECT 1 FROM data_symbol LIMIT 1").fetchone()
+                    and conn.execute("SELECT 1 FROM daily_bar LIMIT 1").fetchone()):
+                conn.execute("INSERT OR IGNORE INTO data_symbol(symbol) "
+                             "SELECT DISTINCT symbol FROM daily_bar")
+                conn.commit()
+            return False
+        conn.commit()                     # 结束可能的隐式事务, 才能显式 BEGIN IMMEDIATE
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if conn.execute("SELECT 1 FROM data_count WHERE name='bars'").fetchone():
+                conn.rollback()
+                return False
+            n = conn.execute("SELECT COUNT(*) FROM daily_bar").fetchone()[0]
+            conn.execute("INSERT OR REPLACE INTO data_count(name, n) VALUES ('bars', ?)", (n,))
+            conn.execute("INSERT OR IGNORE INTO data_symbol(symbol) "
+                         "SELECT DISTINCT symbol FROM daily_bar")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        if own:
+            conn.close()
+
+
+def rebuild_data_stats(conn=None) -> dict:
+    """精确重算并覆盖统计计数 (对账兜底, 供 Worker 启动时调用)。
+
+    触发器只保证本库写入路径的增量正确; 若历史上有别的连接用 INSERT OR REPLACE
+    且未开 recursive_triggers, 计数会偏高。这里精确重算一次并覆盖, 返回
+    {"bars", "symbols"}。全表 COUNT 约 28 s, 只允许在 Worker 后台线程执行;
+    计数读取不加写锁 (避免阻塞实时快照写库), 写回只用一次事务。
+    """
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM daily_bar").fetchone()[0]
+        syms = [r[0] for r in conn.execute("SELECT DISTINCT symbol FROM daily_bar")]
+        conn.execute("INSERT OR REPLACE INTO data_count(name, n) VALUES ('bars', ?)", (n,))
+        conn.execute("DELETE FROM data_symbol")
+        conn.executemany("INSERT OR IGNORE INTO data_symbol(symbol) VALUES (?)",
+                         [(s,) for s in syms])
+        conn.commit()
+        return {"bars": n, "symbols": len(syms)}
+    finally:
+        if own:
+            conn.close()
+
+
+# ==================== 建表 SQL (从 init_db 外置, 顺序: 核心表 → ETF 表 → 模拟盘表) ====================
 SCHEMA_SQL_CORE = """
     CREATE TABLE IF NOT EXISTS daily_bar (
         symbol            TEXT NOT NULL,
@@ -410,6 +528,10 @@ def init_db():
     conn.executescript(SCHEMA_SQL_CORE)
     conn.executescript(SCHEMA_SQL_ETF)
     conn.executescript(SCHEMA_SQL_PAPER)
+    # issue #35: 统计计数表 + 触发器 (幂等), 首次建表时精确种子一次
+    conn.executescript(SCHEMA_SQL_STATS)
+    conn.commit()
+    seed_data_stats(conn)
     # daily_bar 兼容升级: 加 asset_type 列 (stock/etf)
     try:
         conn.execute("ALTER TABLE daily_bar ADD COLUMN asset_type TEXT DEFAULT 'stock'")

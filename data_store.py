@@ -17,6 +17,7 @@ import numpy as np
 from datetime import datetime, timedelta
 
 from db import get_conn, init_db
+from db import get_ro_conn, seed_data_stats, rebuild_data_stats
 from db import get_setting, set_setting, get_all_settings
 from db import macro_upsert, macro_history, macro_latest
 from db import SCHEMA_SQL_CORE, SCHEMA_SQL_ETF, SCHEMA_SQL_PAPER
@@ -237,7 +238,7 @@ def last_coverage_date(min_symbols: int = 1000) -> str | None:
     回测终点/补全起点必须用「当日至少 min_symbols 只标的有K线」的日期,
     否则最后一天大量持仓取不到行情, 净值会假性塌陷。
     """
-    conn = get_conn()
+    conn = get_ro_conn()
     row = conn.execute(
         "SELECT date FROM daily_bar GROUP BY date HAVING COUNT(*) >= ? "
         "ORDER BY date DESC LIMIT 1", (min_symbols,)).fetchone()
@@ -246,23 +247,54 @@ def last_coverage_date(min_symbols: int = 1000) -> str | None:
 
 
 def db_stats(ttl: float = 30.0) -> dict:
-    """库统计。带短 TTL 缓存: COUNT(*) 在 350 万行上每次 rerun 都扫一遍会很慢"""
+    """库统计。
+
+    issue #35: symbols / bars 改读 data_symbol 小表与 data_count 计数器 (O(1)),
+    不再每次 rerun 对 1,180 万行 daily_bar 做 COUNT(*)（容器冷读实测 28.6 s）。
+    计数器由 db.py 的触发器在写库事务内维护, 断电/回滚随事务一起恢复;
+    计数器缺失（新库、迁移前）时回退一次精确 COUNT 并落库。
+    first_date / last_date 走 idx_bar_date 索引 (MIN/MAX 单点下降, 不扫表)。
+    """
     import time
     now = time.time()
     if _STATS_CACHE["data"] is not None and now - _STATS_CACHE["ts"] < ttl:
         return dict(_STATS_CACHE["data"])
-    conn = get_conn()
-    q = lambda sql: conn.execute(sql).fetchone()[0]
-    stats = {
-        "symbols": q("SELECT COUNT(DISTINCT symbol) FROM daily_bar"),
-        "bars": q("SELECT COUNT(*) FROM daily_bar"),
-        "first_date": q("SELECT MIN(date) FROM daily_bar") or "-",
-        "last_date": q("SELECT MAX(date) FROM daily_bar") or "-",
-        "runs": q("SELECT COUNT(*) FROM strategy_run"),
-        "picks": q("SELECT COUNT(*) FROM pick_record"),
-        "news": q("SELECT COUNT(*) FROM news"),
-    }
-    conn.close()
+
+    def _read(conn):
+        q = lambda sql: conn.execute(sql).fetchone()[0]
+        row = conn.execute("SELECT n FROM data_count WHERE name='bars'").fetchone()
+        return {
+            "symbols": q("SELECT COUNT(*) FROM data_symbol"),
+            "bars": row[0] if row else None,
+            "first_date": q("SELECT MIN(date) FROM daily_bar") or "-",
+            "last_date": q("SELECT MAX(date) FROM daily_bar") or "-",
+            "runs": q("SELECT COUNT(*) FROM strategy_run"),
+            "picks": q("SELECT COUNT(*) FROM pick_record"),
+            "news": q("SELECT COUNT(*) FROM news"),
+        }
+
+    conn = get_ro_conn()
+    try:
+        stats = _read(conn)
+    except sqlite3.Error:
+        stats = None                       # 老库还没建统计表 (未跑 init_db)
+    finally:
+        conn.close()
+    if stats is None:
+        init_db()                          # 幂等补建 data_count/data_symbol 与触发器
+        conn = get_ro_conn()
+        try:
+            stats = _read(conn)
+        finally:
+            conn.close()
+    if stats["bars"] is None or (stats["symbols"] == 0 and stats["last_date"] != "-"):
+        seed_data_stats()                 # 计数器未种子 → 精确统计一次并落库
+        conn = get_ro_conn()
+        try:
+            stats = _read(conn)
+        finally:
+            conn.close()
+    stats["bars"] = stats["bars"] or 0
     # 全市场覆盖到的最后一天 (回测终点/增量补全起点都用它)
     stats["coverage_last_date"] = last_coverage_date() or stats["last_date"]
     _STATS_CACHE["ts"] = now
@@ -300,8 +332,8 @@ def data_fingerprint() -> str:
     必须包含 bars 总数: 只补某一天的数据时 last_date 可能不变 (MAX(date) 早被抬高),
     仅靠日期会让因子缓存沿用旧行情。
 
-    进程级短 TTL: Streamlit 每次交互都 rerun, 而 db_stats 在 350 万行上 COUNT(*)
-    约需 0.3~0.4s; 数据写入会调 invalidate_stats() 主动清缓存, 平时 15s 内直接命中。
+    进程级短 TTL: Streamlit 每次交互都 rerun。issue #35 后 db_stats 只读单行计数器
+    (毫秒级), 指纹本身仍保持 15 s 进程缓存, 语义与返回值结构不变。
     """
     import time
     now = time.time()
@@ -309,7 +341,7 @@ def data_fingerprint() -> str:
         return _FP_CACHE["value"]
     s = db_stats()
     # 分红事件数影响 ETF 后复权因子, 名称影响跨境/港股分类, 都必须纳入指纹
-    conn = get_conn()
+    conn = get_ro_conn()
     try:
         n_div = conn.execute("SELECT COUNT(*) FROM etf_dividend").fetchone()[0]
         n_name = conn.execute("SELECT COUNT(*) FROM etf_name").fetchone()[0]

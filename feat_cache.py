@@ -33,6 +33,8 @@ _feat_memo = {"fingerprint": None, "feat": None, "loading_fp": None, "built_at":
 _feat_memo_lock = threading.Lock()
 _feat_memo_event = threading.Event()
 _feat_memo_event.set()          # set = 当前无加载进行中 (memo 可用或为空)
+# 后台重算去重 (issue #35): 同一指纹只起一条守护线程, 避免每次 rerun 都置 loading 状态
+_stale_build = {"fp": None}
 
 FEAT_LOCK_PATH = FEAT_CACHE_PATH + ".lock"
 # 盘后补全期间指纹会连续变化, 稳定这么久才认为数据写完、值得重算一次因子
@@ -141,11 +143,29 @@ def memo_fingerprint() -> str:
     return _feat_memo["fingerprint"] or ""
 
 
+def _spawn_stale_rebuild(fingerprint: str) -> None:
+    """issue #35: 指纹已稳定但 memo 落后时, 后台线程重算, 页面线程立即返回旧因子
+
+    跨进程 flock 保证同一时刻只有一个进程真算; 本进程已有加载在跑时不重复起线程。
+    """
+    with _feat_memo_lock:
+        if _feat_memo["loading_fp"] is not None or _stale_build["fp"] == fingerprint:
+            return
+        _stale_build["fp"] = fingerprint
+    try:
+        threading.Thread(target=load_feat_cached, kwargs={"fingerprint": fingerprint},
+                         name="feat-rebuild", daemon=True).start()
+    except Exception:
+        pass
+
+
 def load_feat_cached(fingerprint: str = None, allow_stale: bool = False) -> dict:
     """行情 + 因子。优先级: 进程 memo → 磁盘缓存 (指纹一致) → 重算并写回。
 
-    allow_stale=True 时, 若盘后补全正在写数据 (指纹刚变、尚未稳定) 且 memo 已有旧因子,
-    直接返回旧因子, 避免用户点开页面就卡 2 分钟重算一份马上又要作废的因子。
+    allow_stale=True (页面路径) 时, 只要进程内已有一份可用 memo 就立即返回它:
+    数据刚变 / 后台正在重算都不再 _feat_memo_event.wait() 阻塞页面 (issue #35,
+    原实现会让切页卡 90~120 s)。指纹已稳定 FEAT_SETTLE_SEC 秒后, 另起守护线程
+    后台重算, 重算仍由 flock 单飞, 页面下次 rerun 即拿到新因子。
     """
     fingerprint = fingerprint or _ds().data_fingerprint()
 
@@ -153,12 +173,13 @@ def load_feat_cached(fingerprint: str = None, allow_stale: bool = False) -> dict
     with _feat_memo_lock:
         if _feat_memo["fingerprint"] == fingerprint and _feat_memo["feat"] is not None:
             return _feat_memo["feat"]
-        # 盘后补全正在写数据 (指纹刚变) 或后台正在重算 → 先用旧因子, 不让页面卡 2 分钟
         busy = _feat_memo["loading_fp"] is not None
-        stale_ok = (allow_stale and _feat_memo["feat"] is not None
-                    and (busy or _ds().fingerprint_age() < FEAT_SETTLE_SEC))
+        has_memo = _feat_memo["feat"] is not None
 
-    if stale_ok:
+    # issue #35: 页面永不阻塞 —— 有旧因子就先用旧因子
+    if allow_stale and has_memo:
+        if _ds().fingerprint_age() >= FEAT_SETTLE_SEC:
+            _spawn_stale_rebuild(fingerprint)     # 数据已稳定 → 后台补算
         return _feat_memo["feat"]
 
     if busy:
@@ -166,8 +187,7 @@ def load_feat_cached(fingerprint: str = None, allow_stale: bool = False) -> dict
         with _feat_memo_lock:
             if _feat_memo["fingerprint"] == fingerprint and _feat_memo["feat"] is not None:
                 return _feat_memo["feat"]
-            if (allow_stale and _feat_memo["feat"] is not None
-                    and _ds().fingerprint_age() < FEAT_SETTLE_SEC):
+            if allow_stale and _feat_memo["feat"] is not None:
                 return _feat_memo["feat"]
 
     # 抢到加载权

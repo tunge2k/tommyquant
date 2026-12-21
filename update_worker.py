@@ -364,6 +364,18 @@ def main():
 
     data_store.init_db()
 
+    # issue #35: 统计计数对账 —— 后台精确重算一次 (约 30 s, 不占页面 rerun 路径),
+    # 兜住历史 REPLACE 写入 / 外部脚本造成的计数漂移
+    def _stats_audit():
+        try:
+            r = data_store.rebuild_data_stats()
+            data_store.invalidate_stats()
+            logger.info(f"统计计数对账完成: bars={r['bars']} symbols={r['symbols']}")
+        except Exception as e:
+            logger.error(f"统计计数对账失败: {e}")
+
+    threading.Thread(target=_stats_audit, name="stats-audit", daemon=True).start()
+
     # 遗留的 running 任务: 进程被杀/容器重建后不会自动续跑, 先标记中断
     try:
         n_stale = data_store.task_recover_stale()
