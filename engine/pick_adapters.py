@@ -89,6 +89,37 @@ def ml_judge_status() -> dict:
                 final_judge=fj)
 
 
+def ml_data_health() -> dict:
+    """issue #34: 换手/市值数据健康度 (回填覆盖率 + 训练源一致性校验)。
+
+    读取容器内两份只读报告:
+      i34_turnover_repair.json —— daily_bar 最近 250 日股票口径换手/股本覆盖率;
+      i34_consistency.json     —— 打分链路 vs 研究库(训练源) 特征一致性校验。
+    报告缺失时返回「未记录」, 不伪装为健康。
+    """
+    import json
+    base = os.environ.get("ZT_DIR") or "/app/data/zt_research"
+    out = {"turn_cov": None, "os_cov": None, "repair_at": None,
+           "consistency": None, "consistency_at": None, "overlap_med": None}
+    try:
+        with open(os.path.join(base, "i34_turnover_repair.json"), encoding="utf-8") as f:
+            r = json.load(f)
+        out["turn_cov"] = (r.get("after") or {}).get("turn_cov")
+        out["os_cov"] = (r.get("after") or {}).get("os_cov")
+        out["repair_at"] = r.get("updated_at")
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(base, "i34_consistency.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        out["consistency"] = bool(c.get("passed"))
+        out["consistency_at"] = c.get("checked_at")
+        out["overlap_med"] = (c.get("overlap_check") or {}).get("rel_med_median")
+    except Exception:
+        pass
+    return out
+
+
 def rebalance_rank(feat: dict, limit: int = 15) -> list:
     """ETF调仓策略: 按 etf_rebalance 候选口径 (流动性+历史长度+动量分数) 降序"""
     import etf_rebalance

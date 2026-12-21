@@ -59,6 +59,107 @@ PROD_FEATURES = [
 ]
 
 
+# ---- issue #34 P0: 换手/流通市值与训练源(研究库)对齐 ----
+# 训练源(research/zt_ml_tb/build.py)与 zt_ml.py 均取 zt_daily_bar.turn(百分数)
+# 与 zt_daily_basic.circ_mv(万元); 而 stock.db 的 daily_bar.turnover/outstanding_share
+# 因增量写库缺列被整体覆盖成 NULL, 导致推断侧 turn*/log_circ_mv 大面积为空。
+# 本模块在打分前用研究库补齐, 与训练同源同量纲; 禁止 ffill 伪造当日值。
+ZT_DB = os.environ.get("ZT_DB_PATH") or "/app/data/zt_research/zt_research.db"
+_MKT_CACHE: dict = {}
+
+
+def research_market_map(start: str, end: str, path: str | None = None,
+                        tail_days: int = 420) -> dict:
+    """研究库最近 tail_days 个交易日的 {code: DataFrame(date,turn,circ_mv)}。
+
+    turn 为百分数 (与 daily_bar.turnover×100 同量纲), circ_mv 为万元。
+    只读打开; 失败返回 {} (调用方须计数告警, 不得静默)。
+    """
+    import sqlite3
+    path = path or ZT_DB
+    key = (path, start, end)
+    if key in _MKT_CACHE:
+        return _MKT_CACHE[key]
+    q = ("SELECT b.symbol, b.date, b.turn, s.circ_mv "
+         "FROM zt_daily_bar b LEFT JOIN zt_daily_basic s "
+         "ON b.symbol = s.symbol AND b.date = s.date "
+         "WHERE b.date >= ? AND b.date <= ?")
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=120)
+        try:
+            df = pd.read_sql(q, c, params=(start, end))
+        finally:
+            c.close()
+    except Exception as e:      # 库缺失/表缺失: 返回空并让上层报覆盖率 0
+        print(f"[ml_limit_up] 研究库对齐不可用({path}): {e}", flush=True)
+        df = pd.DataFrame(columns=["symbol", "date", "turn", "circ_mv"])
+    out = {}
+    if len(df):
+        df["date"] = df["date"].astype(str)
+        for sym, sub in df.groupby("symbol", sort=False):
+            out[sym] = sub[["date", "turn", "circ_mv"]]
+    if len(_MKT_CACHE) > 4:      # 只保留最近几个区间, 防止长期驻留涨内存
+        _MKT_CACHE.clear()
+    _MKT_CACHE[key] = out
+    return out
+
+
+def align_market_cols(code: str, df: pd.DataFrame, mkt: dict,
+                      stats: dict | None = None):
+    """用研究库(训练同源)覆盖 df 的 turnover_pct / cap_yi (issue #34 路径 A)。
+
+    研究库有值 → 覆盖 (同源保证); 无值 → 保留 stock.db 原值; 都空 → 留 NaN 并计数。
+    stats 累加 {"filled","stock","missing"}; 返回 (df, stats)。
+    """
+    st = stats if stats is not None else {"filled": 0, "stock": 0, "missing": 0}
+    if df is None or len(df) == 0:
+        return df, st
+    out = df
+    m = mkt.get(code)
+    if m is not None and len(m):
+        s = m.set_index("date")
+        idx = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+        turn = pd.to_numeric(s["turn"], errors="coerce").reindex(idx).to_numpy("float64")
+        cap = pd.to_numeric(s["circ_mv"], errors="coerce").reindex(idx) / 1e4
+        cap = cap.to_numpy("float64")
+        cur_t = (pd.to_numeric(df["turnover_pct"], errors="coerce").to_numpy("float64")
+                 if "turnover_pct" in df.columns else np.full(len(df), np.nan))
+        cur_c = (pd.to_numeric(df["cap_yi"], errors="coerce").to_numpy("float64")
+                 if "cap_yi" in df.columns else np.full(len(df), np.nan))
+        has_t, has_c = np.isfinite(turn), np.isfinite(cap)
+        new_t = np.where(has_t, turn, cur_t)
+        new_c = np.where(has_c, cap, cur_c)
+        if new_t is not cur_t or new_c is not cur_c:
+            out = df.copy()
+        out["turnover_pct"] = new_t
+        out["cap_yi"] = new_c
+        st["filled"] += int(has_t.sum())
+        st["stock"] += int((~has_t & np.isfinite(cur_t)).sum())
+        st["missing"] += int((~np.isfinite(new_t)).sum())
+    else:
+        st["stock"] += int(pd.to_numeric(
+            df.get("turnover_pct"), errors="coerce").notna().sum()) \
+            if "turnover_pct" in df.columns else 0
+        st["missing"] += int(pd.to_numeric(
+            df.get("turnover_pct"), errors="coerce").isna().sum()) \
+            if "turnover_pct" in df.columns else len(df)
+    return out, st
+
+
+def _market_bounds(feat: dict, codes) -> tuple:
+    """候选池最新日往前 420 个自然日作为对齐区间"""
+    ds = []
+    for c in codes:
+        df = feat.get(c)
+        if df is not None and len(df) and "date" in df.columns:
+            ds.append(pd.to_datetime(df["date"].iloc[-1]))
+    if not ds:
+        return None, None
+    end = max(ds)
+    return (end - pd.Timedelta(days=650)).strftime("%Y-%m-%d"), \
+        end.strftime("%Y-%m-%d")
+
+
 class Scorer:
     """生产契约打分器: 批量算特征 (时间序列 + 截面 + 市场情绪) → 预测"""
 
@@ -88,6 +189,7 @@ class Scorer:
         env = env.drop_duplicates("date").set_index("date").sort_index()
         self._env = env
         self._cache: dict = {}
+        self.last_align: dict | None = None    # issue #34: 最近一次对齐/覆盖率统计
 
     # ---- 单只时间序列特征 (截至每日收盘, 全部后向窗口, 无前视) ----
     def _series(self, df: pd.DataFrame):
@@ -98,10 +200,21 @@ class Scorer:
         """返回 {code: (dts, X)}; X 列序 = self.features。
         截面与市场情绪在 codes 全集内按 date 计算 (市场情绪近似全市场口径)。"""
         ser = {}
+        # issue #34: 打分前把换手/流通市值与研究库训练源对齐 (路径 A)
+        d0, d1 = _market_bounds(feat, codes)
+        mkt = research_market_map(d0, d1) if d0 else {}
+        st = {"filled": 0, "stock": 0, "missing": 0}
         for c in codes:
-            m = self._series(feat.get(c))
+            df = feat.get(c)
+            if df is None:
+                continue
+            df, st = align_market_cols(c, df, mkt, st)
+            m = self._series(df)
             if m is not None:
                 ser[c] = m
+        tot = st["filled"] + st["stock"] + st["missing"]
+        self.last_align = dict(st, total=tot, align_end=d1, aligned=bool(mkt),
+                              turn_cov=(st["filled"] + st["stock"]) / tot if tot else 0.0)
         if not ser:
             return None
 

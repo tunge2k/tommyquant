@@ -51,27 +51,79 @@ def __dir__():
 
 
 # ==================== 行情写入/读取 ====================
+_DAILY_BAR_COLS = ["symbol", "date", "open", "high", "low", "close",
+                   "volume", "amount", "outstanding_share", "turnover", "asset_type"]
+# 缺失时必须保留旧值的列 (增量源普遍不提供)
+_DAILY_BAR_KEEP = ("outstanding_share", "turnover")
+
+
+class _DailyBarUpsert:
+    """daily_bar UPSERT 语句与行清洗 (issue #34: 不再整行覆盖非空字段)
+
+    增量源(gm/tdx/tickplus/新浪快照)只提供 OHLCV, 旧实现 INSERT OR REPLACE 会把
+    早期写入的 turnover / outstanding_share 覆盖成 NULL。改为 ON CONFLICT DO UPDATE:
+      - turnover / outstanding_share: COALESCE(新值, 旧值), 即新值缺失时保留旧值;
+      - 其它列按现行语义用新值覆盖 (excluded.*)。
+    同时做单位断言: turnover 必须落在 [0,1](小数), outstanding_share > 0, 越界置空。
+    """
+    COLS = _DAILY_BAR_COLS
+    _KEEP = _DAILY_BAR_KEEP
+    SQL = (
+        f"INSERT INTO daily_bar ({','.join(_DAILY_BAR_COLS)}) "
+        f"VALUES ({','.join(['?'] * len(_DAILY_BAR_COLS))}) "
+        "ON CONFLICT(symbol, date) DO UPDATE SET "
+        + ", ".join(
+            (f"{c} = COALESCE(excluded.{c}, daily_bar.{c})"
+             if c in _DAILY_BAR_KEEP else f"{c} = excluded.{c}")
+            for c in _DAILY_BAR_COLS[2:])
+    )
+
+    @staticmethod
+    def clean(rows):
+        """单位断言: turnover∈[0,1] 且 outstanding_share>0, 越界/非数置 None 并计数"""
+        bad = 0
+        for r in rows:
+            for i in (8, 9):                 # outstanding_share, turnover
+                v = r[i]
+                if v is None:
+                    continue
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    r[i] = None
+                    bad += 1
+                    continue
+                ok = (0.0 <= f <= 1.0) if i == 9 else (f > 0)
+                if not np.isfinite(f) or not ok:
+                    r[i] = None
+                    bad += 1
+                else:
+                    r[i] = f
+        return bad
+
+
 def upsert_bars(symbol: str, df: pd.DataFrame, asset_type: str = "stock"):
-    """批量写入日线 (INSERT OR REPLACE)"""
+    """批量写入日线 (UPSERT, 换手/股本缺失时保留旧值)"""
     if df is None or df.empty:
         return 0
     df = df.copy()
     df["symbol"] = symbol
     df["asset_type"] = asset_type
     df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-    cols = ["symbol", "date", "open", "high", "low", "close",
-            "volume", "amount", "outstanding_share", "turnover", "asset_type"]
+    cols = _DailyBarUpsert.COLS
     for c in cols[2:]:
         if c not in df.columns:
             df[c] = np.nan
     rows = df[cols].replace({np.nan: None}).values.tolist()
+    bad = _DailyBarUpsert.clean(rows)
+    if bad:
+        print(f"[upsert_bars] {symbol}: {bad} 个换手/股本值越界已置空", flush=True)
     conn = get_conn()
-    conn.executemany(
-        f"INSERT OR REPLACE INTO daily_bar ({','.join(cols)}) "
-        f"VALUES ({','.join(['?'] * len(cols))})", rows)
+    conn.executemany(_DailyBarUpsert.SQL, rows)
     conn.commit()
     n = len(rows)
     conn.close()
+    fill_turnover_shares([r[1] for r in rows])   # issue #34: 补齐换手/股本
     log_download(symbol, "ok", n, rows[0][1], rows[-1][1])
     return n
 
@@ -85,8 +137,6 @@ def upsert_bars_batch(buckets: dict, asset_type: str = "stock") -> int:
     """
     if not buckets:
         return 0
-    cols = ["symbol", "date", "open", "high", "low", "close",
-            "volume", "amount", "outstanding_share", "turnover", "asset_type"]
     now = datetime.now().isoformat(timespec="seconds")
     bar_rows, log_rows = [], []
     for sym, recs in buckets.items():
@@ -106,17 +156,56 @@ def upsert_bars_batch(buckets: dict, asset_type: str = "stock") -> int:
         log_rows.append((sym, "ok", len(recs), min(dates), max(dates), now))
     if not bar_rows:
         return 0
+    bad = _DailyBarUpsert.clean(bar_rows)
+    if bad:
+        print(f"[upsert_bars_batch] {bad} 个换手/股本值越界已置空", flush=True)
     conn = get_conn()
     try:
-        conn.executemany(
-            f"INSERT OR REPLACE INTO daily_bar ({','.join(cols)}) "
-            f"VALUES ({','.join(['?'] * len(cols))})", bar_rows)
+        conn.executemany(_DailyBarUpsert.SQL, bar_rows)
         conn.executemany(
             "INSERT OR REPLACE INTO download_log VALUES (?,?,?,?,?,?)", log_rows)
         conn.commit()
     finally:
         conn.close()
+    # issue #34: 增量源不带换手/股本 → 落库后按 volume/流通股本 立即补齐
+    fill_turnover_shares(sorted({r[1] for r in bar_rows}))
     return len(bar_rows)
+
+
+_FILL_SHARES_SQL = (
+    "UPDATE daily_bar SET outstanding_share = ("
+    "  SELECT b.outstanding_share FROM daily_bar b "
+    "  WHERE b.symbol = daily_bar.symbol AND b.date < daily_bar.date "
+    "    AND b.outstanding_share IS NOT NULL "
+    "  ORDER BY b.date DESC LIMIT 1) "
+    "WHERE date = ? AND outstanding_share IS NULL AND volume > 0"
+)
+_FILL_TURN_SQL = (
+    "UPDATE daily_bar SET turnover = CAST(volume AS REAL) / outstanding_share "
+    "WHERE date = ? AND turnover IS NULL AND volume > 0 AND outstanding_share > 0"
+)
+
+
+def fill_turnover_shares(dates) -> int:
+    """issue #34: 为新写入的日期补齐流通股本与换手率 (增量源不提供这两列)。
+
+    口径: turnover(小数) = volume(股) / outstanding_share(股);
+    流通股本取该标的最近一个非空值 (变动频率极低)。返回补齐的换手行数。
+    """
+    dates = [d for d in dict.fromkeys(dates or []) if d]
+    if not dates:
+        return 0
+    conn = get_conn()
+    n = 0
+    try:
+        for d in dates:
+            conn.execute(_FILL_SHARES_SQL, (d,))
+            cur = conn.execute(_FILL_TURN_SQL, (d,))
+            n += cur.rowcount or 0
+        conn.commit()
+    finally:
+        conn.close()
+    return n
 
 
 def load_bars(symbol: str) -> pd.DataFrame | None:
