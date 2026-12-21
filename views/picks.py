@@ -45,6 +45,19 @@ def render():
     else:
         _pick_params = {"top_n": 50}
 
+    # issue #32: ML 模型终判状态(生产 meta 可审计) + 模拟交易口径注记
+    # 放在筛选之前渲染: ML 全市场打分可能较慢, 状态行必须首屏可见
+    if strategy_choice == "ML涨停概率":
+        from engine.pick_adapters import ml_judge_status
+        _ms = ml_judge_status()
+        _msg = (f"模型终判状态: {_ms['judge_text']} · 晋升来源: {_ms['promote_source']} · "
+                f"冠军文件: {_ms['champion_file']} · 导出时间: {_ms['exported_at']}")
+        if _ms["promote_source"] == "manual_override" or not _ms["final_judge"]:
+            st.warning("⚠️ " + _msg + "（未经自动终判，仅作研究参考）")
+        else:
+            st.caption("🏷 " + _msg)
+    st.caption("ℹ️ 口径注记: 模拟交易默认策略不含 ML策略，其净值不验证 ML 模型。")
+
     with st.spinner("🔍 筛选中..."):
         # 后 3 个策略: 适配层返回已按策略优先级排好的候选, facade 只保序不重排
         if strategy_choice == "ML涨停概率":
@@ -59,18 +72,6 @@ def render():
         else:
             picks = get_today_picks(feat_data, STRATEGIES[strategy_choice],
                                     strategy_params=_pick_params, top_n=15)
-
-    # issue #32: ML 模型终判状态(生产 meta 可审计) + 模拟交易口径注记
-    if strategy_choice == "ML涨停概率":
-        from engine.pick_adapters import ml_judge_status
-        _ms = ml_judge_status()
-        _msg = (f"模型终判状态: {_ms['judge_text']} · 晋升来源: {_ms['promote_source']} · "
-                f"冠军文件: {_ms['champion_file']} · 导出时间: {_ms['exported_at']}")
-        if _ms["promote_source"] == "manual_override" or not _ms["final_judge"]:
-            st.warning("⚠️ " + _msg + "（未经自动终判，仅作研究参考）")
-        else:
-            st.caption("🏷 " + _msg)
-    st.caption("ℹ️ 口径注记: 模拟交易默认策略不含 ML策略，其净值不验证 ML 模型。")
 
     # 选股记录落库 (SQLite pick_record, 供后续跟踪胜率)
     if not picks.empty:
