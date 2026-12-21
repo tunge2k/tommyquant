@@ -69,6 +69,8 @@ FILES = ["streamlit_app.py", "backtest_engine.py", "etf_rebalance.py",
 # 注意: 页面目录不能叫 pages/, 否则被 Streamlit 当原生 multipage 目录自动发现 → 白屏
 import glob as _glob
 FILES += sorted(_glob.glob("ui/*.py")) + sorted(_glob.glob("views/*.py"))
+# 常驻契约套件 (issue #36): 需随镜像发布, 才能在 /app 内跑 discover
+FILES += sorted(_glob.glob("tests/contracts/*.py"))
 
 ssh = paramiko.SSHClient()
 ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
