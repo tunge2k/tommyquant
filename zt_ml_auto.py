@@ -25,6 +25,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1148,6 +1149,311 @@ def _judge(m: dict) -> tuple:
     return (not reasons), reasons
 
 
+# =====================================================================
+# issue #38 P0/P1/P2: 失败驱动诊断路由器 + 谱系记账 + 试验预算闸门
+# 纪律: 单轴隔离(axis 单值)、动作只取白名单离散集、不碰留出段与终判门槛;
+# 路由器是纯函数(无 IO/随机/时间), 便于单测与审计。
+# =====================================================================
+ROUND_TRIAL_BUDGET = int(os.environ.get("ZT_ML_ROUND_TRIAL_BUDGET", "50"))
+DIAG_FAIL_STREAK = int(os.environ.get("ZT_ML_DIAG_FAIL_STREAK", "3"))
+DIAG_PRIORITY_MAX = 5          # 路由器高先验候选上限（3~5 个优先, 其余 TPE/准随机补）
+DEFER_FINAL_STREAK = int(os.environ.get("ZT_ML_DEFER_FINAL_STREAK", "3"))
+DIAG_AXES = ("feature_label", "execution", "hyperparam", "data", "stats")
+DIAG_ACTIONS = {
+    "feature_label": ("prune_low_importance", "switch_updn_arm",
+                      "feature_ic_screen"),
+    "execution": ("tighten_drawdown", "tune_topn_gate", "tune_minhold"),
+    "hyperparam": ("optuna_search", "shrink_search_space"),
+    "data": ("repair_source_coverage",),
+    "stats": ("cap_trial_budget", "raise_sample_years"),
+}
+# 失败信号 → 有序 (轴, 动作, 假设) 候选; 同信号连续出现时顺延下一个动作
+_DIAG_ROUTES = {
+    "data": [("data", "repair_source_coverage",
+              "数据契约红灯（同源/覆盖率告警）: 先修数据, 缺口未补前禁止调参")],
+    "ic_negative": [
+        ("feature_label", "prune_low_importance",
+         "IC 方向不稳定: 按 importance(gain) 剪掉低贡献特征, 标签与执行不动"),
+        ("feature_label", "switch_updn_arm",
+         "IC 仍非正: 在已定义 UPDN 臂内换一组止盈/止损障碍, 不改其它轴"),
+        ("feature_label", "feature_ic_screen",
+         "IC 连续不达标: 候选先过单因子 IC 筛查, 淘汰无区分度特征"),
+    ],
+    "drawdown": [
+        ("execution", "tighten_drawdown",
+         "回撤劣于下限: 收紧 gate=0.90 / minhold=5 风控档, 单轴试"),
+        ("execution", "tune_minhold",
+         "回撤仍劣: 只调 minhold 一维, 观察换手与回撤的取舍"),
+        ("execution", "tune_topn_gate",
+         "回撤仍劣: 只调 topn/gate 一维, 不动特征与标签"),
+    ],
+    "excess": [
+        ("execution", "tune_topn_gate",
+         "IC 为正但扣费后超额未达: 只在 EXEC_GRID 内调 topn/gate, 不动特征"),
+        ("execution", "tune_minhold",
+         "超额仍不足: 只调 minhold 一维, 以更低换手摊薄成本"),
+        ("hyperparam", "optuna_search",
+         "执行参数已试: 转 #37 TPE 超参臂（val 段, 高先验候选优先）"),
+    ],
+    "stats": [
+        ("stats", "cap_trial_budget",
+         "DSR 未达目标: 统计不显著, 禁止加试验次数硬堆, 收紧每轮预算"),
+        ("stats", "raise_sample_years",
+         "DSR 仍低: 提高回测有效年数, 不新增无信息试验"),
+    ],
+    "other": [
+        ("execution", "tune_topn_gate",
+         "未归类失败: 先在 EXEC_GRID 内做一维执行参数试验"),
+        ("hyperparam", "optuna_search",
+         "执行参数已试: 转 #37 TPE 超参臂"),
+        ("feature_label", "prune_low_importance",
+         "仍失败: 按 importance(gain) 剪掉低贡献特征"),
+    ],
+}
+
+
+def _diag_signal(fin: dict, row: dict) -> str:
+    """把失败原因归到 issue #38 P0 归因表的一类（确定性, 供路由与谱系复用）"""
+    fin = fin or {}
+    row = row or {}
+    if (fin.get("data_contract") == "red" or row.get("data_contract") == "red"
+            or fin.get("data_gaps")):
+        return "data"
+    txt = " ".join(str(x) for x in (fin.get("fail_reasons") or []))
+    if "Rank IC" in txt or "IC>0" in txt or "OOS IC" in txt:
+        return "ic_negative"
+    if "回撤" in txt:
+        return "drawdown"
+    if "超额" in txt or "日均" in txt:
+        return "excess"
+    dsr, tgt = fin.get("dsr_top1"), fin.get("dsr_target", 0.95)
+    if dsr is not None and tgt is not None and dsr < tgt:
+        return "stats"
+    return "other"
+
+
+def _diag_hypothesis(sig: str, axis: str, action: str, fin: dict, row: dict) -> str:
+    """假设文本: 归因模板 + 本轮实际数值（便于人工复核, 不参与判定）"""
+    fin, row = fin or {}, row or {}
+    tpl = next((t for a, act, t in (_DIAG_ROUTES.get(sig) or _DIAG_ROUTES["other"])
+                if a == axis and act == action), "")
+    ctx = (f"（IC {fin.get('ic_mean')} · 回撤 {fin.get('max_drawdown')} · "
+           f"超额 {fin.get('excess_annual')} · alpha {row.get('alpha_score')} · "
+           f"DSR {fin.get('dsr_top1')}）")
+    return f"{tpl}{ctx}"
+
+
+def _diagnose(fin: dict, row: dict, history: list) -> tuple:
+    """issue #38 P0: 确定性诊断路由器（纯函数: 无 IO、无随机、无时间）。
+
+    fin     = 终判指标（含 fail_reasons; 可选 data_contract / dsr_top1）
+    row     = 本轮 val 冠军实验行
+    history = log["lineage"]（末条含 signal/axis/action; 已拉黑条目标 blacklisted）
+    返回 (axis, action, hypothesis): axis 取 DIAG_AXES 单值, action 属该轴白名单。
+    规则: 同一失败信号连续出现时顺延下一个动作; 已拉黑动作不再选。
+    """
+    sig = _diag_signal(fin, row)
+    routes = list(_DIAG_ROUTES.get(sig) or _DIAG_ROUTES["other"])
+    hist = [h for h in (history or []) if isinstance(h, dict)]
+    black = {(h.get("axis"), h.get("action")) for h in hist if h.get("blacklisted")}
+    pool = [(a, act) for a, act, _ in routes if (a, act) not in black] or \
+           [(a, act) for a, act, _ in routes]
+    axis, action = pool[0]
+    last = hist[-1] if hist else {}
+    if len(pool) > 1 and (last.get("signal") == sig
+                          and last.get("axis") == axis
+                          and last.get("action") == action):
+        axis, action = pool[1]
+    return axis, action, _diag_hypothesis(sig, axis, action, fin, row)
+
+
+def _config_diff(row: dict, axis: str, action: str) -> dict:
+    """谱系里的配置差异: 本轮实际配置 + 下一轮要动的轴/动作（单轴可归因）"""
+    row = row or {}
+    keys = ("label", "featset", "window", "up", "dn", "gate", "topn",
+            "minhold", "buffer", "tp", "pos")
+    return dict(axis=axis, action=action,
+                before={k: row.get(k) for k in keys},
+                after=f"下一轮按 {axis}:{action} 生成候选")
+
+
+def _append_lineage(log: dict, fin: dict, row: dict, axis: str, action: str,
+                    hypothesis: str, kind: str = "final_fail",
+                    deferred: str = "") -> dict:
+    """issue #38 P1: 每轮失败/延后追加一条谱系（与 experiments 同落 ml_tb_auto.json）"""
+    hist = log.setdefault("lineage", [])
+    fin, row = fin or {}, row or {}
+    exps = log.get("experiments") or []
+    dsr = log.get("dsr_pbo") or {}
+    entry = dict(
+        round=int(log.get("round") or len(exps)),
+        parent_round=(hist[-1].get("round") if hist else None),
+        axis=axis, action=action, hypothesis=hypothesis,
+        signal=_diag_signal(fin, row), kind=kind,
+        config_diff=_config_diff(row, axis, action),
+        val_metrics=dict(alpha_score=row.get("alpha_score"),
+                         ic_mean=fin.get("ic_mean", row.get("ic_mean")),
+                         max_drawdown=fin.get("max_drawdown",
+                                              row.get("max_drawdown")),
+                         excess_annual=fin.get("excess_annual",
+                                               row.get("excess_annual")),
+                         wf_report=row.get("wf_report")),
+        fail_reasons=list(fin.get("fail_reasons") or []),
+        dsr_n=dsr.get("n_trials", len(exps)),
+        dsr_top1=dsr.get("top1_dsr"),
+        deferred_final=deferred,
+        timestamp=time.strftime("%Y-%m-%d %H:%M:%S"))
+    hist.append(entry)
+    log["lineage"] = hist[-200:]       # 只留最近 200 条, 防自动日志无限膨胀
+    return entry
+
+
+def _update_blacklist(log: dict, axis: str, action: str,
+                      n: int = DIAG_FAIL_STREAK) -> bool:
+    """issue #38 P0 硬规则 3: 同一 (axis, action) 连续失败 n 次 → 拉黑并给末条打标"""
+    hist = log.get("lineage") or []
+    streak = 0
+    for h in reversed(hist):
+        if h.get("axis") == axis and h.get("action") == action:
+            streak += 1
+        else:
+            break
+    if streak < max(1, int(n)):
+        return False
+    bl = log.setdefault("blacklist", [])
+    if not any(b.get("axis") == axis and b.get("action") == action for b in bl):
+        bl.append(dict(axis=axis, action=action, streak=streak,
+                       at=time.strftime("%Y-%m-%d %H:%M:%S")))
+    if hist:
+        hist[-1]["blacklisted"] = True
+    return True
+
+
+def _defer_final(log: dict, best: dict) -> str:
+    """issue #38 P3: 终判前置只读准入（不消耗一次性留出段）。
+
+    判据: val 冠军 max_drawdown < MAX_DD_FLOOR 且 alpha_score 未改善于上一轮
+    终判候选 → 只记谱系与 deferred_final。不改任何终判门槛数值。
+    返回延后原因; 空串表示放行。
+    """
+    best = best or {}
+    dd, alpha = best.get("max_drawdown"), best.get("alpha_score")
+    prev = log.get("final_candidate") or {}
+    prev_alpha = prev.get("alpha_score")
+    low_dd = dd is not None and dd < MAX_DD_FLOOR
+    improved = prev_alpha is None or (alpha is not None and alpha > prev_alpha)
+    log["final_candidate"] = dict(label=best.get("label"), alpha_score=alpha,
+                                  max_drawdown=dd)
+    if not (low_dd and not improved):
+        log["defer_streak"] = 0
+        return ""
+    streak = int(log.get("defer_streak") or 0) + 1
+    log["defer_streak"] = streak
+    reason = (f"val 冠军回撤 {dd:.2%} 劣于下限 {MAX_DD_FLOOR:.0%} 且 alpha_score "
+              f"{alpha} 未改善于上一轮终判候选 {prev_alpha}")
+    log["deferred_final"] = dict(label=best.get("label"), reason=reason,
+                                 streak=streak,
+                                 at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    if streak >= DEFER_FINAL_STREAK:
+        print(f"[warn] 终判已连续 {streak} 轮延后（阈值 {DEFER_FINAL_STREAK}）, "
+              f"请检查路由器是否在空转: {reason}", flush=True)
+    return reason
+
+
+def _round_budget() -> int:
+    """issue #38 P2: 每轮新增试验硬上限（默认 50, 至少 1）"""
+    try:
+        n = int(os.environ.get("ZT_ML_ROUND_TRIAL_BUDGET", "50"))
+    except ValueError:
+        n = 50
+    return max(1, n)
+
+
+def _round_rows(log: dict, cycle: int) -> int:
+    """本轮已新增试验行数（只数主循环行; optuna 臂行 cycle=0 另算）"""
+    return sum(1 for e in (log.get("experiments") or [])
+               if int(e.get("cycle", 0) or 0) == int(cycle))
+
+
+def _diag_axis(log: dict) -> tuple:
+    """当前待执行的路由动作（终判失败/延后后写入 log["diagnose"]）"""
+    d = log.get("diagnose") or {}
+    return d.get("axis"), d.get("action")
+
+
+def _quasi_random(items: list, cycle: int) -> list:
+    """#37 未装 optuna 时的带 seed 准随机回退（确定性, 不依赖系统随机源）"""
+    out = list(items)
+    random.Random(38 * 1000 + int(cycle)).shuffle(out)
+    return out
+
+
+def _exec_hit(x: dict, action: str) -> bool:
+    """执行轴候选命中: 与动作一致的执行档优先（EXEC_GRID 顺序内取首条 sim）"""
+    sims = [s for s in (x.get("steps") or []) if s.get("kind") == "sim"]
+    if not sims:
+        return False
+    cfg = sims[0].get("cfg") or {}
+    if action == "tighten_drawdown":
+        return cfg.get("gate") == 0.90 and cfg.get("minhold") == 5
+    if action == "tune_minhold":
+        return cfg.get("minhold") == 5
+    if action == "tune_topn_gate":
+        return cfg.get("gate") == 0.90
+    return False
+
+
+def _prioritize(planned: list, log: dict, cycle: int) -> list:
+    """issue #38 P2: 路由器高先验候选优先(≤5) + 带 seed 准随机补充,
+    补充部分做一层 SuccessiveHalving 粗筛（保留一半, 低潜力早淘汰）。
+
+    只重排/粗筛候选, 不改训练/标签/执行口径; 数据/统计轴不产生新试验。
+    """
+    axis, action = _diag_axis(log)
+    if not axis:
+        return planned
+    if axis == "data":
+        return []                  # 数据轴: 阻断调参（先修同源与覆盖率）
+    if axis not in ("feature_label", "execution", "hyperparam"):
+        return planned             # 统计轴: 只靠每轮预算闸门(≤50), 不加试验硬堆
+    head, rest = [], []
+    for x in planned:
+        lb = x.get("lb") or {}
+        hit = (axis == "hyperparam"
+               or (axis == "feature_label" and lb.get("featset") == "v3")
+               or (axis == "execution" and _exec_hit(x, action)))
+        (head if hit else rest).append(x)
+    head = head[:DIAG_PRIORITY_MAX]
+    filler = _quasi_random(rest, cycle)
+    if len(filler) > 1:
+        filler = filler[:max(1, len(filler) // 2)]
+    return head + filler
+
+
+def _trim_budget(batch: list, left: int) -> list:
+    """issue #38 P2: 按「新增试验行数」截断批次（单配置 sim 数可超剩余预算时
+    只跑前 left 条 sim; train/build 仍照常, 不产出实验行）"""
+    out, n = [], 0
+    for x in batch:
+        k = sum(1 for s in (x.get("steps") or []) if s.get("kind") == "sim")
+        if k == 0:
+            out.append(x)
+            continue
+        if n + k > left:
+            rest = left - n
+            if rest > 0:
+                y = dict(x)
+                y["steps"] = ([s for s in x["steps"] if s.get("kind") != "sim"]
+                              + [s for s in x["steps"]
+                                 if s.get("kind") == "sim"][:rest])
+                out.append(y)
+                n += rest
+            break
+        out.append(x)
+        n += k
+    return out
+
+
 def _fmt_daily(v) -> str:
     try:
         return f"{float(v) * 100:+.3f}%/日"
@@ -1616,6 +1922,28 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 return
             # issue #23 P2.3: 批次边界轮转 ml_auto.log, 防重演 5.3GB 磁盘告警
             _rotate_log()
+            # issue #38 P2: 试验预算闸门 + 路由动作接线（数据红灯阻断调参;
+            # 统计轴不再新增试验; 超参轴交给 #37 TPE 臂, 严禁接在终判回路上）
+            _budget = _round_budget()
+            _axis, _action = _diag_axis(log)
+            _left = _budget - _round_rows(log, cycle)
+            if _axis == "hyperparam" and _left > 0:
+                _n_h = min(_left, _optuna_trials(True))
+                print(f"[route] 诊断轴 hyperparam:{_action} → #37 超参臂 "
+                      f"{_n_h} trials", flush=True)
+                _optuna_arm(log, _optuna_base_lb(champ, log), _n_h)
+                log["diagnose"] = {}
+                cycle += 1
+                log["cycle"] = cycle
+                _save(log)
+                continue
+            if _axis == "data":
+                log["message"] = "数据契约红灯: 阻断调参, 先修同源与覆盖率"
+                log["diagnose"] = {}   # 阻断一次即记账, 修好前不重复刷屏
+                _save(log)
+                print(f"[route] {log['message']}", flush=True)
+                time.sleep(60)
+                continue
             # ---- issue #22 T2: 收集本周期待跑配置（同 tag 去重）→ 磁盘 gate → P 路并行 ----
             planned, seen = [], set()
             for lb in configs(cycle):
@@ -1635,6 +1963,8 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 steps, data, needs_build = _plan_steps(lb, tag, rebuild, tried)
                 planned.append(dict(lb=lb, tag=tag, data=data, steps=steps,
                                     needs_build=needs_build))
+            # issue #38 P2: 路由器高先验候选优先 + 准随机补充/SH 粗筛（只重排不删口径）
+            planned = _prioritize(planned, log, cycle)
             # build 前磁盘保护: 剩余 < DISK_LOW_GB 先清理(cont 冗余副本优先),
             # 清理统计写进 log。issue #21 R1: 先清理后并行, 作为编排前置门
             if any(x["needs_build"] for x in planned):
@@ -1657,6 +1987,11 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 batch.append(x)
             if limit:
                 batch = batch[:max(0, limit - done_cfgs)]
+            # issue #38 P2: 每轮新增试验行数 ≤ ROUND_TRIAL_BUDGET（预算耗尽即收口到终判）
+            if _left <= 0:
+                batch = []
+            else:
+                batch = _trim_budget(batch, _left)
 
             if not batch:
                 if disk_blocked:
@@ -1784,6 +2119,24 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         if fin.get("passed"):
             _mark_passed(log, fin)
         return
+    # issue #38 P3: 终判前置只读准入 —— 明显不合格的 val 冠军不消耗一次性留出段
+    defer = _defer_final(log, best)
+    if defer:
+        fin_d = dict(best)
+        _ok_d, reasons_d = _judge(fin_d)
+        fin_d["fail_reasons"] = reasons_d
+        axis, action, hyp = _diagnose(fin_d, best, log.get("lineage"))
+        _append_lineage(log, fin_d, best, axis, action, hyp,
+                        kind="deferred_final", deferred=defer)
+        _update_blacklist(log, axis, action)
+        log["diagnose"] = dict(axis=axis, action=action, hypothesis=hyp,
+                               at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        log["status"] = "running"
+        log["message"] = f"终判延后（不消耗留出段）: {defer}"
+        _save(log)
+        print(f"[defer] {log['message']}", flush=True)
+        print(f"[route] 下一轴 {axis}:{action} — {hyp}", flush=True)
+        return
     print(f"\n[final] 75/25 终判: {tag} · 模式 {TARGET_MODE}", flush=True)
     log["status"] = "running"
     log["message"] = f"终判 75/25: {tag}"
@@ -1815,6 +2168,11 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     fin = _metrics(_read(tag))
     fin["label"] = tag
     fin["is_champion"] = False
+    # issue #38 P0: 终判指标带上 DSR 口径, 供「统计未达标」归因（只读, 不参与 _judge）
+    _dsr_log = log.get("dsr_pbo") or {}
+    fin["dsr_n"] = _dsr_log.get("n_trials")
+    fin["dsr_top1"] = _dsr_log.get("top1_dsr")
+    fin["dsr_target"] = 0.95
     fin_ann = _annual_equiv(fin)
     fin["annual_equiv"] = fin_ann
     # 「超越现冠军」只在现冠军来自 val 段时才有意义 —— 两个留出段结果互相比,
@@ -1852,8 +2210,15 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         log["status"] = "running"
         log["message"] = (f"终判未达标/未超越冠军 {tag}: "
                           + "; ".join(reasons))
+        # issue #38 P0/P1: 失败驱动路由 + 谱系记账（不回滚已晋升模型, 不写 production_ready）
+        axis, action, hyp = _diagnose(fin, best, log.get("lineage"))
+        _append_lineage(log, fin, best, axis, action, hyp, kind="final_fail")
+        _update_blacklist(log, axis, action)
+        log["diagnose"] = dict(axis=axis, action=action, hypothesis=hyp,
+                               at=time.strftime("%Y-%m-%d %H:%M:%S"))
         _save(log)
         print("[running] " + log["message"], flush=True)
+        print(f"[route] 下一轴 {axis}:{action} — {hyp}", flush=True)
 
 
 if __name__ == "__main__":

@@ -621,6 +621,41 @@ def render(lang: str = "zh"):
                      "只做主次分栏展示",
                      "Poor results are kept (deleting them breaks DSR/OOS statistics)"))
 
+    # ---- issue #38 P1: 诊断谱系折叠区（失败驱动自动闭环, 最近 10 条只读展示） ----
+    _lin_all = auto.get("lineage") or []
+    with st.expander(T("🧭 诊断谱系（失败驱动自动闭环，最近 10 条）",
+                       "🧭 Diagnosis lineage (last 10)"), expanded=False):
+        if not _lin_all:
+            st.caption(T("暂无谱系记录（终判未失败或尚未触发终判）",
+                         "No lineage yet"))
+        else:
+            _rows = []
+            for _h in reversed(_lin_all[-10:]):
+                _vm = _h.get("val_metrics") or {}
+                _rows.append(dict(
+                    轮次=_h.get("round"), 父轮=_h.get("parent_round"),
+                    轴=_h.get("axis"), 动作=_h.get("action"),
+                    alpha=_vm.get("alpha_score"), IC=_vm.get("ic_mean"),
+                    回撤=_pct(_vm.get("max_drawdown")),
+                    超额=_pct(_vm.get("excess_annual")),
+                    DSR=_h.get("dsr_top1"), 试验数=_h.get("dsr_n"),
+                    类型=_h.get("kind"),
+                    失败原因="; ".join(_h.get("fail_reasons") or []),
+                    时间=_h.get("timestamp")))
+            st.dataframe(pd.DataFrame(_rows), width="stretch", hide_index=True)
+            _last = _lin_all[-1]
+            st.caption(T(f"最近假设: {_last.get('hypothesis') or '-'}",
+                         f"Latest hypothesis: {_last.get('hypothesis') or '-'}"))
+            if _last.get("deferred_final"):
+                st.warning(T(f"终判延后: {_last['deferred_final']}",
+                             f"Final deferred: {_last['deferred_final']}"))
+        _bl = auto.get("blacklist") or []
+        if _bl:
+            st.caption(T(
+                "⛔ 已拉黑动作（连续失败 %d 次）: " % len(_bl)
+                + " · ".join(f"{b.get('axis')}:{b.get('action')}" for b in _bl),
+                "⛔ Blacklisted actions: "
+                + " · ".join(f"{b.get('axis')}:{b.get('action')}" for b in _bl)))
     # ---- issue #23 P0-1: 单行口径徽标, mode/phase/cost/fill_mode/label_logic_ver/
     # 文件名/时间全部取自同一结果 JSON(_caliber_badge), 与下方 13 项 KPI 同源 ----
     if _is_archived(res):
