@@ -26,8 +26,11 @@ def _apply_perf_pragmas(conn) -> None:
 
 
 def get_conn() -> sqlite3.Connection:
+    """普通连接。journal_mode=WAL 是库文件的持久设置, 只在 init_db 里设一次,
+
+    每次 connect 都执行会拿写锁探测 (issue #35 P0.4 / #36 契约门禁)。
+    """
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
     _apply_perf_pragmas(conn)
     return conn
 
@@ -525,6 +528,11 @@ SCHEMA_SQL_PAPER = """
 
 def init_db():
     conn = get_conn()
+    # WAL 是持久设置: 建库时设一次即可, 之后所有连接自动沿用 (issue #36 契约)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
     conn.executescript(SCHEMA_SQL_CORE)
     conn.executescript(SCHEMA_SQL_ETF)
     conn.executescript(SCHEMA_SQL_PAPER)
