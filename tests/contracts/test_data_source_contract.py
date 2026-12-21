@@ -191,20 +191,26 @@ class TestRealDbCoverageContract(unittest.TestCase):
                 "SELECT DISTINCT date FROM daily_bar ORDER BY date DESC LIMIT 20")]
             self.assertTrue(dates, "stock.db 无日线")
             ph = ",".join(["?"] * len(dates))
+            # 口径限定 asset_type='stock'：本契约服务 ML 特征链路，训练源
+            # (research/zt_ml_tb) 与 #34 回填脚本均为 stock 口径，ml_limit_up
+            # 也不消费 ETF 行。ETF 换手无法补齐（etf_share_daily 仅上交所，
+            # 深市无官方场内份额源，近 20 日仅 18% 的 ETF 行可匹配），
+            # 计入会把整体覆盖率稀释到 75%，掩盖 stock 侧真实回归。
             row = c.execute(
                 f"SELECT COUNT(*), SUM(turnover IS NOT NULL), "
                 f"SUM(outstanding_share IS NOT NULL), "
                 f"SUM(turnover < 0 OR turnover > 1), "
                 f"SUM(outstanding_share <= 0) "
-                f"FROM daily_bar WHERE date IN ({ph})", dates).fetchone()
+                f"FROM daily_bar WHERE date IN ({ph}) AND asset_type='stock'",
+                dates).fetchone()
         finally:
             c.close()
         total, turn_ok, share_ok, turn_bad, share_bad = [int(x or 0) for x in row]
         self.assertGreater(total, 0)
         self.assertGreaterEqual(turn_ok / total, 0.99,
-                                f"近 20 交易日换手覆盖率 {turn_ok/total:.4f} < 0.99")
+                                f"近 20 交易日换手覆盖率(stock) {turn_ok/total:.4f} < 0.99")
         self.assertGreaterEqual(share_ok / total, 0.99,
-                                f"近 20 交易日股本覆盖率 {share_ok/total:.4f} < 0.99")
+                                f"近 20 交易日股本覆盖率(stock) {share_ok/total:.4f} < 0.99")
         self.assertEqual(turn_bad, 0, "turnover 必须在 [0,1]（小数口径）")
         self.assertEqual(share_bad, 0, "outstanding_share 必须 > 0")
 
