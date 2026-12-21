@@ -40,6 +40,8 @@ BAK_PATH = os.path.join(MODEL_DIR, "ml_first_board.bak.txt")
 
 GAIN_MIN = 0.005          # gain 占总增益 < 0.5% 的因子剔除
 EARLY_STOP = 500
+# issue #32: 生产晋级管线版本, 写进 meta 供事后审计
+PIPELINE_VERSION = "prod_export/1"
 
 
 def _load_champion() -> dict:
@@ -108,8 +110,47 @@ def _prune(gain: dict, features: list) -> list:
     return kept or features
 
 
-def export(champ: dict | None = None, dry: bool = False) -> dict:
-    """晋升主流程: 冠军 → 契约重训 → 剔除 → 原子替换。返回摘要 dict。"""
+def _champion_file_of(champ: dict) -> str:
+    """冠军对应的研究结果文件名 (ml_tb_result[_tag].json), 供终判审计追溯"""
+    tag = str((champ or {}).get("label") or "")
+    return f"ml_tb_result_{tag}.json" if tag else "ml_tb_result.json"
+
+
+def _build_meta(features: list, label_mode: str, featset: str, champ: dict,
+                source_dataset: str, best_iteration: int, n_train: int,
+                promote_source: str = "manual_override",
+                final_judge: dict | None = None) -> dict:
+    """生产模型 meta (issue #32 新增终判审计字段)。
+
+    promote_source 缺省 "manual_override": 安全默认, 手工调用不得伪装自动终判;
+    只有 zt_ml_auto._promote 在 _final_judge 通过后显式传 "auto_final_judge"。
+    final_judge 缺省 None → 历史/手工模型在界面显示「终判证据未记录」, 不得显示为已通过。
+    """
+    champ = champ or {}
+    return dict(
+        features=features,
+        params={"label_mode": label_mode, "featset": featset,
+                "champ_tag": champ.get("label"),
+                "circ_log_offset": float(np.log(1e4))},
+        best_iteration=best_iteration,
+        n_train=n_train,
+        source_dataset=source_dataset,
+        champion={"selected_on": champ.get("selected_on"),
+                  "annual_equiv": champ.get("annual_equiv"),
+                  "excess_annual": champ.get("excess_annual")},
+        promote_source=promote_source,
+        final_judge=final_judge,
+        champion_file=_champion_file_of(champ),
+        exported_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+        pipeline_version=PIPELINE_VERSION)
+
+
+def export(champ: dict | None = None, dry: bool = False,
+           promote_source: str = "manual_override",
+           final_judge: dict | None = None) -> dict:
+    """晋升主流程: 冠军 → 契约重训 → 剔除 → 原子替换。返回摘要 dict。
+    issue #32: promote_source/final_judge 一并写入 meta 与摘要, 事后可区分
+    自动终判晋升与手工绕过终判。"""
     champ = champ or _load_champion()
     ds = _dataset_of(champ)
     df = pd.read_parquet(ds)
@@ -132,28 +173,30 @@ def export(champ: dict | None = None, dry: bool = False) -> dict:
         booster, gain = _train(df, features2, label_mode, label_col)
     pruned = [f for f in features if f not in features2]
 
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     summary = {
         "champ_tag": champ.get("label"), "dataset": os.path.basename(ds),
         "label_mode": label_mode, "featset": featset,
         "features_in": len(features), "features_kept": len(features2),
         "pruned": pruned, "dropped_unavailable": dropped,
         "gain_top5": sorted(gain, key=gain.get, reverse=True)[:5],
-        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "saved_at": stamp,
+        # issue #32: 终判证据与晋升来源随摘要一起落盘(prod_export_log.jsonl)
+        "promote_source": promote_source,
+        "final_judge": final_judge,
+        "champion_file": _champion_file_of(champ),
+        "exported_at": stamp,
+        "pipeline_version": PIPELINE_VERSION,
     }
     if dry:
         return summary
 
     # 原子替换: 先写 tmp, 校验后 rename; 旧模型备份轮转
     booster.save_model(MODEL_PATH + ".new")
-    meta = dict(features=features2,
-                params={"label_mode": label_mode, "featset": featset,
-                        "champ_tag": champ.get("label"),
-                        "circ_log_offset": float(np.log(1e4))},
-                best_iteration=int(booster.current_iteration()),
-                n_train=int(len(df)), source_dataset=os.path.basename(ds),
-                champion={"selected_on": champ.get("selected_on"),
-                           "annual_equiv": champ.get("annual_equiv"),
-                           "excess_annual": champ.get("excess_annual")})
+    meta = _build_meta(features2, label_mode, featset, champ,
+                       os.path.basename(ds), int(booster.current_iteration()),
+                       int(len(df)), promote_source=promote_source,
+                       final_judge=final_judge)
     with open(META_PATH + ".new", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
 
@@ -187,8 +230,11 @@ def main(argv=None):
     if args.champ:
         champ = {"label": args.champ, "selected_on": "val", "phase": "val",
                  "featset": "v1", "file": f"ml_tb_dataset_{args.champ}.parquet"}
+        print("[prod_export] ⚠️ 手工晋升绕过终判 (promote_source=manual_override, "
+              "final_judge=None)", flush=True)
     try:
-        s = export(champ=champ, dry=args.dry)
+        s = export(champ=champ, dry=args.dry, promote_source="manual_override",
+                   final_judge=None)
         if not args.dry:
             log_path = os.path.join(OUT_DIR, "prod_export_log.jsonl")
             with open(log_path, "a", encoding="utf-8") as f:

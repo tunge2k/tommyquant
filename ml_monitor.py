@@ -155,9 +155,10 @@ def _artifact_name(res_name: str, base: str, extra: str = "", ext: str = ".json"
 
 
 def _pick_main_result(cands: list) -> str:
-    """issue #23 P0-1: 主 KPI 来源选择。cands=[(name, res)] 按 mtime 新→旧。
-    优先最新 mode=walk_forward（与 zt_ml_auto 当前评估口径一致）;
-    无 wf 时取最近一个有完整组合回测的; 全都没有则退回最新一个文件。"""
+    """最新实验选择器(issue #32 起不再作为主展示/主 KPI 来源)。
+    cands=[(name, res)] 按 mtime 新→旧; 优先最新 mode=walk_forward
+    （与 zt_ml_auto 当前评估口径一致）; 无 wf 时取最近一个有完整组合回测的;
+    全都没有则退回最新一个文件。仅用于「最新实验」折叠区。"""
     # issue #28: 已证伪基线(cont)结果不参与主 KPI 与冠军展示
     wf = [n for n, r in cands if (r or {}).get("mode") == "walk_forward"
           and not _is_refuted(r, n)]
@@ -168,6 +169,27 @@ def _pick_main_result(cands: list) -> str:
     if done:
         return done[0]
     return cands[0][0] if cands else ""
+
+
+def _pick_hero_result(cands: list, champ: dict) -> tuple:
+    """issue #32: 主展示(hero)结果选择器 —— 冻结冠军/终判结果, 不随新实验 mtime 漂移。
+
+    cands=[(name, res)] (mtime 新→旧, 已包含 champion 指向的文件); champ 为
+    ml_tb_champion.json 内容。返回 (name, res, reason):
+      - reason="champion": 冠军文件存在且未被证伪 → 主展示绑定冠军;
+      - reason="unverified_fallback": 冠军缺失/不可读/已证伪 → 回退最新实验
+        (_pick_main_result), 界面必须打红色警示。
+    严禁按 annual_return 排序挑选(选择偏差); 已证伪(cont)结果一律不参与。
+    """
+    champ = champ or {}
+    champ_file = champ.get("file") or ""
+    if champ_file:
+        hit = next(((n, r) for n, r in cands if n == champ_file), None)
+        if hit is not None and not _is_refuted(hit[1], hit[0]):
+            return hit[0], hit[1], "champion"
+    name = _pick_main_result(cands)
+    res = next((r for n, r in cands if n == name), None) or {}
+    return name, res, "unverified_fallback"
 
 
 def _is_refuted(res: dict, res_name: str = "") -> bool:
@@ -316,8 +338,7 @@ def render(lang: str = "zh"):
     st.title(T("🧪 ML 训练监控", "🧪 ML Training Monitor"))
 
     # issue #23 P0-1: 先确定主 KPI 来源再渲染说明文案/徽标, 保证口径文字与下方数值同源。
-    # 主来源优先最新 walk_forward 结果(与 zt_ml_auto 当前评估口径一致), 不再无条件
-    # 优先 ml_tb_champion.json 的旧 holdout 归档。
+    # issue #32: 主展示已改为冻结冠军(hero), 最新实验只在折叠区展示。
     auto = _load("ml_tb_auto.json") or {}
     champ = _load("ml_tb_champion.json") or {}
     champ_file = champ.get("file") if champ else ""
@@ -327,9 +348,21 @@ def render(lang: str = "zh"):
         r = _load(n)
         if r:
             cands.append((n, r))
-    res_name = _pick_main_result(cands) or "ml_tb_result.json"
-    res = next((r for n, r in cands if n == res_name), None) or _load(res_name) or {}
-    sim = res.get("sim_gated") or res.get("sim") or {}
+    # issue #32: 主展示(hero)冻结冠军/终判结果, 不再随最新实验 mtime 漂移。
+    # 冠军文件可能早于最近 12 个实验 → 单独读入, 保证 hero 能绑定到它。
+    if champ_file and all(n != champ_file for n, _ in cands):
+        _champ_res = _load(champ_file)
+        if _champ_res:
+            cands.append((champ_file, _champ_res))
+    hero_name, hero_res, hero_reason = _pick_hero_result(cands, champ)
+    hero_name = hero_name or "ml_tb_result.json"
+    hero_res = hero_res or _load(hero_name) or {}
+    hero_sim = hero_res.get("sim_gated") or hero_res.get("sim") or {}
+    # 下方展示沿用短名: 与 hero_* 指向同一对象(同一数据源, 非副本)
+    res_name, res, sim = hero_name, hero_res, hero_sim
+    if hero_reason != "champion":
+        st.error(T("⚠️ 当前无终判冠军，主展示为最新实验（未经验证）",
+                   "⚠️ No final-judged champion; hero shows latest experiment"))
 
     # issue #23 P1: 页首口径说明改为 walk-forward 实况, 数值从当前结果/config 动态取
     _w = res.get("window")
@@ -468,9 +501,15 @@ def render(lang: str = "zh"):
             st.caption(T("按 alpha_score 排序的选股口径，与扣费后收益无关；"
                          "本卡数值不可与下方组合回测指标直接对比",
                          "Selection-ranked; not comparable with portfolio metrics below"))
-            if champ_file and champ_file != res_name:
-                st.caption(T(f"⚠️ 冠军来源 {champ_file} ≠ 主 KPI 来源 {res_name}（不同结果文件）",
-                             f"Champion source differs from main KPI source ({res_name})"))
+            # issue #32: 一致性状态行 —— 主展示是否就是冠军结果(同源)
+            if champ_file and champ_file == hero_name and hero_reason == "champion":
+                st.caption(T("✅ 主展示 = 冠军结果（同源）",
+                             "Hero = champion result (same file)"))
+            elif champ_file:
+                st.caption(T(
+                    f"⚠️ 主展示 {hero_name} ≠ 冠军来源 {champ_file}"
+                    f"（选择原因 {hero_reason}）",
+                    f"Hero {hero_name} differs from champion {champ_file}"))
         else:
             st.caption(T("暂无冠军记录（ml_tb_champion.json 不存在）", "No champion yet"))
     with cB:
@@ -530,23 +569,57 @@ def render(lang: str = "zh"):
                 f"{_d0 if _d0 is not None else '-'} < 目标 {_tgt} → "
                 f"当前无达标模型，上方年化数字不构成可交付收益",
                 f"Max DSR {_d0} < {_tgt} → no production-ready model"))
-    if latest and latest != res_name:
-        lres = dict(cands).get(latest) or _load(latest) or {}
-        lsim = lres.get("sim_gated") or lres.get("sim") or {}
-        if lsim:
+    # ---- issue #32: 最新实验折叠区(研究态) —— 不覆盖主展示, 所有产物一律保留 ----
+    lat_name = _pick_main_result(cands)
+    with st.expander(T("🧪 最新实验（研究态，不覆盖主展示）",
+                       "🧪 Latest experiment (research, not hero)"), expanded=False):
+        if not lat_name:
+            st.caption(T("暂无实验产物", "No experiment artifacts yet"))
+        else:
+            lres = dict(cands).get(lat_name) or _load(lat_name) or {}
+            lsim = lres.get("sim_gated") or lres.get("sim") or {}
+            lbdg = _caliber_badge(lres, lat_name, lsim)
             st.caption(T(
-                f"本轮最新实验: {latest} · {_mtime(latest)} · "
-                f"日均 {_pct(lsim.get('daily_mean_ret'), 3)} · "
-                f"回撤 {_pct(lsim.get('max_drawdown'))}（未超越冠军即丢弃）",
-                f"Latest experiment: {latest} · {_mtime(latest)} · "
-                f"daily {_pct(lsim.get('daily_mean_ret'), 3)} · "
-                f"DD {_pct(lsim.get('max_drawdown'))} (discarded if not better)"))
-        if _is_refuted(lres, latest):
-            # issue #28: cont 结果照常列出, 但打已证伪标 + 警示, 不参与主 KPI
-            st.warning(T("⚠️ 已证伪基线（label=cont, 仅作 A0 对照）: "
-                         "issue #24 实测无增量且有害, 不参与主 KPI 与冠军展示",
-                         "Refuted baseline (label=cont, A0 control only): "
-                         "no incremental value per issue #24, excluded from KPIs"))
+                f"{lat_name} · {_mtime(lat_name)} · label={lbdg['label'] or '-'} · "
+                f"featset={lbdg['featset'] or '-'} · mode={lbdg['mode']} · "
+                f"fill_mode={lbdg['fill_mode'] or '-'}",
+                f"{lat_name} · {_mtime(lat_name)} · label={lbdg['label'] or '-'} · "
+                f"featset={lbdg['featset'] or '-'} · mode={lbdg['mode']} · "
+                f"fill_mode={lbdg['fill_mode'] or '-'}"))
+            if lsim:
+                st.caption(T(
+                    f"年化 {_pct(lsim.get('annual_return'))} · "
+                    f"超额 {_pct(lsim.get('excess_annual'))} · "
+                    f"回撤 {_pct(lsim.get('max_drawdown'))} · "
+                    f"日均 {_pct(lsim.get('daily_mean_ret'), 3)}",
+                    f"annual {_pct(lsim.get('annual_return'))} · "
+                    f"excess {_pct(lsim.get('excess_annual'))} · "
+                    f"DD {_pct(lsim.get('max_drawdown'))} · "
+                    f"daily {_pct(lsim.get('daily_mean_ret'), 3)}"))
+                _leq = lsim.get("equity_file") or _artifact_name(
+                    lat_name, "ml_tb_equity", "_gated", ".csv")
+                _leq_df = _load(_leq)
+                if _leq_df is not None and {"date", "equity"}.issubset(_leq_df.columns):
+                    import plotly.graph_objects as go
+                    _lfig = go.Figure(go.Scatter(x=_leq_df["date"], y=_leq_df["equity"],
+                                                 mode="lines"))
+                    _lfig.update_layout(height=280, margin=dict(l=10, r=10, t=20, b=10),
+                                        yaxis_title=T("净值", "Equity"), xaxis_title="")
+                    st.plotly_chart(_lfig, width="stretch")
+                else:
+                    st.caption(T(f"该实验无净值产物（{_leq} 不存在）",
+                                 f"No equity artifact ({_leq})"))
+            else:
+                st.caption(T("该实验尚无组合回测结果", "No simulation yet"))
+            if _is_refuted(lres, lat_name):
+                # issue #28: cont 结果照常列出, 但打已证伪标 + 警示, 不参与主 KPI
+                st.warning(T("⚠️ 已证伪基线（label=cont, 仅作 A0 对照）: "
+                             "issue #24 实测无增量且有害, 不参与主 KPI 与冠军展示",
+                             "Refuted baseline (label=cont, A0 control only): "
+                             "no incremental value per issue #24, excluded from KPIs"))
+        st.caption(T("口径: 差结果不物理删除（删了会破坏 DSR 分母与 OOS 统计完整性），"
+                     "只做主次分栏展示",
+                     "Poor results are kept (deleting them breaks DSR/OOS statistics)"))
 
     # ---- issue #23 P0-1: 单行口径徽标, mode/phase/cost/fill_mode/label_logic_ver/
     # 文件名/时间全部取自同一结果 JSON(_caliber_badge), 与下方 13 项 KPI 同源 ----
@@ -610,21 +683,49 @@ def render(lang: str = "zh"):
                      "No simulation attached yet; wait for the auto loop or run sim."))
         return
 
+    # ---- issue #32: 阶段标识条(只读) —— 说明这组数值在研究流程中的位置 ----
+    st.markdown(T(
+        "**📌 阶段性研究成果 · 数据源 `sim_gated`（组合模拟，扣费后） · "
+        "位于终判之前、达标部署生产之前 · 非实盘收益**",
+        "**📌 Research-stage result · source `sim_gated` (portfolio sim, net) · "
+        "before final judge / production · not live PnL**"))
+    st.caption(T(
+        f"主展示来源: {hero_name} · {res.get('saved_at') or _mtime(hero_name)}"
+        f"（{'冠军结果' if hero_reason == 'champion' else '最新实验回退（无终判冠军）'}）",
+        f"Hero source: {hero_name} · {res.get('saved_at') or _mtime(hero_name)}"
+        f" ({hero_reason})"))
+    # 冠军文件口径与现行配置不符时只打警示, 不静默改选其它文件(避免隐性选择偏差)
+    _exp_llv, _exp_fm = 4, "barrier"
+    try:
+        from research.zt_ml_tb import config as _zcfg3
+        _exp_llv, _exp_fm = _zcfg3.LABEL_LOGIC_VER, _zcfg3.FILL_MODE
+    except Exception:
+        pass
+    if hero_reason == "champion" and not (
+            _same_val(_bdg.get("label_logic_ver"), _exp_llv)
+            and str(_bdg.get("fill_mode") or "") == str(_exp_fm)):
+        st.warning(T(
+            f"⚠️ 冠军结果口径与现行配置不同: label_logic_ver="
+            f"{_bdg.get('label_logic_ver')} / fill_mode={_bdg.get('fill_mode')}"
+            f"（现行 {_exp_llv} / {_exp_fm}）—— 保留展示，不自动改选其它文件",
+            "Champion caliber differs from current config; kept as-is"))
+
     # 用户要求: 13 个指标不再用三行大卡片, 压成一行紧凑 KPI 条（窄屏自动换行）
-    tgt = float(sim.get("target_daily", 0.01) or 0.01)
-    dly = sim.get("daily_mean_ret")
+    # issue #32: 13 项 KPI 全部取 hero_sim（与上方阶段条/冠军结果同一数据源）
+    tgt = float(hero_sim.get("target_daily", 0.01) or 0.01)
+    dly = hero_sim.get("daily_mean_ret")
     kpis = [
-        (T("年化", "Annual"), _pct(sim.get("annual_return"))),
-        (T("基准", "Bench"), _pct(sim.get("benchmark_annual"))),
-        (T("超额", "Excess"), _pct(sim.get("excess_annual"))),
-        (T("回撤", "MaxDD"), _pct(sim.get("max_drawdown"))),
-        (T("胜率", "Win"), _pct(sim.get("win_rate"), 1)),
-        (T("夏普", "Sharpe"), f"{sim.get('sharpe', '-')}"),
-        (T("盈亏比", "Payoff"), f"{sim.get('payoff', '-')}"),
-        (T("笔数", "Trades"), f"{sim.get('trades', '-')}"),
-        (T("均持日", "Hold"), f"{sim.get('avg_hold', '-')}"),
+        (T("年化", "Annual"), _pct(hero_sim.get("annual_return"))),
+        (T("基准", "Bench"), _pct(hero_sim.get("benchmark_annual"))),
+        (T("超额", "Excess"), _pct(hero_sim.get("excess_annual"))),
+        (T("回撤", "MaxDD"), _pct(hero_sim.get("max_drawdown"))),
+        (T("胜率", "Win"), _pct(hero_sim.get("win_rate"), 1)),
+        (T("夏普", "Sharpe"), f"{hero_sim.get('sharpe', '-')}"),
+        (T("盈亏比", "Payoff"), f"{hero_sim.get('payoff', '-')}"),
+        (T("笔数", "Trades"), f"{hero_sim.get('trades', '-')}"),
+        (T("均持日", "Hold"), f"{hero_sim.get('avg_hold', '-')}"),
         (T("日均扣费", "Net"), _pct(dly, 3)),
-        (T("日均零成本", "Gross"), _pct(sim.get("gross_daily_mean_ret"), 3)),
+        (T("日均零成本", "Gross"), _pct(hero_sim.get("gross_daily_mean_ret"), 3)),
         (T("目标", "Target"), f"{tgt * 100:.2f}%"),
         (T("距目标", "Gap"), _pct((dly - tgt) if dly is not None else None, 3)),
     ]
@@ -651,8 +752,9 @@ def render(lang: str = "zh"):
     with tab1:
         # issue #23 P0-4: 净值文件按当前结果 tag 派生 (ml_tb_equity{_SFX}_gated.csv),
         # 缺失只提示「当前实验无此产物」, 绝不回退无后缀旧文件
-        eq_name = sim.get("equity_file") or _artifact_name(
-            res_name, "ml_tb_equity", "_gated", ".csv")
+        # issue #32: 默认净值曲线固定取 hero(冠军)结果, 不随新实验 mtime 漂移
+        eq_name = hero_sim.get("equity_file") or _artifact_name(
+            hero_name, "ml_tb_equity", "_gated", ".csv")
         eq = _load(eq_name)
         if eq is not None and {"date", "equity"}.issubset(eq.columns):
             import plotly.graph_objects as go

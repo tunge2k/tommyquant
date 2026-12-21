@@ -164,6 +164,89 @@ class TestRealDefaults(unittest.TestCase):
                                90.0)
 
 
+class TestHeroPick(unittest.TestCase):
+    """issue #32: 主展示冻结冠军/终判结果 —— 不随新实验 mtime 漂移,
+    不按最高年化挑选, 已证伪结果不参与。"""
+
+    def _cands(self):
+        return [
+            ("ml_tb_result_new.json", {"mode": "walk_forward",
+                                       "sim_gated": {"trades": 3, "annual_return": 9.9}}),
+            ("ml_tb_result_champ.json", {"mode": "walk_forward",
+                                         "sim_gated": {"trades": 8, "annual_return": 0.2}}),
+        ]
+
+    def test_champion_bound(self):
+        name, res, reason = ml_monitor._pick_hero_result(
+            self._cands(), {"file": "ml_tb_result_champ.json"})
+        self.assertEqual(name, "ml_tb_result_champ.json")
+        self.assertEqual(reason, "champion")
+        self.assertTrue(res)
+
+    def test_not_picking_highest_annual(self):
+        # new 实验年化 9.9 更高, 但 hero 仍绑定冠军(选择偏差防护)
+        name, _, _ = ml_monitor._pick_hero_result(
+            self._cands(), {"file": "ml_tb_result_champ.json"})
+        self.assertNotEqual(name, "ml_tb_result_new.json")
+
+    def test_no_champion_falls_back_latest(self):
+        name, _, reason = ml_monitor._pick_hero_result(self._cands(), {})
+        self.assertEqual(name, "ml_tb_result_new.json")
+        self.assertEqual(reason, "unverified_fallback")
+
+    def test_champion_file_missing_falls_back(self):
+        name, _, reason = ml_monitor._pick_hero_result(
+            self._cands(), {"file": "ml_tb_result_gone.json"})
+        self.assertEqual(name, "ml_tb_result_new.json")
+        self.assertEqual(reason, "unverified_fallback")
+
+    def test_refuted_champion_not_used(self):
+        cands = [("ml_tb_result_cont.json", {"mode": "walk_forward", "refuted": True,
+                                             "sim": {"trades": 1}}),
+                 ("ml_tb_result_ok.json", {"mode": "walk_forward", "sim": {"trades": 1}})]
+        name, _, reason = ml_monitor._pick_hero_result(
+            cands, {"file": "ml_tb_result_cont.json"})
+        self.assertEqual(name, "ml_tb_result_ok.json")
+        self.assertEqual(reason, "unverified_fallback")
+
+    def test_empty_cands(self):
+        name, res, reason = ml_monitor._pick_hero_result([], {})
+        self.assertEqual(name, "")
+        self.assertEqual(res, {})
+        self.assertEqual(reason, "unverified_fallback")
+
+
+class TestProdExportMeta(unittest.TestCase):
+    """issue #32: 生产 meta 带终判审计字段, 手工路径默认 manual_override"""
+
+    def test_default_manual_override(self):
+        import prod_export
+        m = prod_export._build_meta(["a", "b"], "cont", "v1",
+                                    {"label": "w20_cont_v2"}, "ds.parquet", 10, 100)
+        self.assertEqual(m["promote_source"], "manual_override")
+        self.assertIsNone(m["final_judge"])
+        self.assertEqual(m["champion_file"], "ml_tb_result_w20_cont_v2.json")
+        self.assertEqual(m["pipeline_version"], prod_export.PIPELINE_VERSION)
+        self.assertTrue(m["exported_at"])
+
+    def test_auto_final_judge_carried(self):
+        import prod_export
+        fj = {"passed": True, "fail_reasons": [],
+              "judge_at": "2026-12-21 10:00:00",
+              "holdout_file": "ml_tb_result_w20_cont_v2.json",
+              "annual_equiv": 0.2, "excess_annual": 0.1, "max_drawdown": -0.2}
+        m = prod_export._build_meta(["a"], "cont", "v1", {"label": "w20_cont_v2"},
+                                    "ds.parquet", 10, 100,
+                                    promote_source="auto_final_judge",
+                                    final_judge=fj)
+        self.assertEqual(m["promote_source"], "auto_final_judge")
+        self.assertTrue(m["final_judge"]["passed"])
+
+    def test_untagged_champion_file(self):
+        import prod_export
+        self.assertEqual(prod_export._champion_file_of({}), "ml_tb_result.json")
+
+
 class TestRotateLog(unittest.TestCase):
     """P2.3: ml_auto.log 按大小轮转保留 N 份"""
 

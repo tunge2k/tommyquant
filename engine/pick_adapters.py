@@ -7,6 +7,8 @@
   - ETF调仓策略:  复用 etf_rebalance 候选口径, 综合动量分数降序;
   - ETF网格策略:  复用 etf_grid 候选口径, 20日均成交额降序。
 """
+import os
+
 import numpy as np
 import pandas as pd
 
@@ -53,6 +55,38 @@ def ml_pick_codes(feat: dict, limit: int = 15) -> list:
     sc = ml_limit_up.load().score(feat, d, codes)
     ranked = sorted(sc, key=lambda c: (-sc[c], c))
     return ranked[:limit]
+
+
+def ml_judge_status() -> dict:
+    """issue #32: 生产 ML 模型的终判证据(读 models/ml_first_board_meta.json)。
+
+    历史 meta 无 promote_source/final_judge → 返回「终判证据未记录」,
+    绝不默认显示为「已通过」。promote_source=manual_override 表示手工晋升绕过终判。
+    """
+    import json
+    import ml_limit_up
+    path = os.path.join(ml_limit_up.MODEL_DIR, "ml_first_board_meta.json")
+    meta = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        meta = {}
+    fj = (meta or {}).get("final_judge") or {}
+    if not meta:
+        judge_text = "模型文件缺失"
+    elif not fj:
+        judge_text = "终判证据未记录（历史模型）"
+    elif fj.get("passed"):
+        judge_text = "通过"
+    else:
+        judge_text = "未通过"
+    return dict(exists=bool(meta), judge_text=judge_text,
+                promote_source=(meta or {}).get("promote_source") or "未记录",
+                champion_file=(meta or {}).get("champion_file") or "-",
+                exported_at=((meta or {}).get("exported_at")
+                             or (meta or {}).get("saved_at") or "-"),
+                final_judge=fj)
 
 
 def rebalance_rank(feat: dict, limit: int = 15) -> list:

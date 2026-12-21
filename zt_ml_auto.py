@@ -1597,14 +1597,25 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
         _unlock()
 
 
-def _promote(lb: dict, tag: str):
+def _promote(lb: dict, tag: str, fin: dict | None = None):
     """终判通过 → 按生产契约晋升生产模型 (全自动化, 零人工)。
+    issue #32: 把终判证据写进生产 meta, 事后可区分自动终判晋升与手工绕过。
     失败不影响研究循环: 生产模型保持不变, 只记日志。"""
     try:
         import prod_export
         champ = {"label": tag, "selected_on": "val", "phase": "val",
                  "file": os.path.basename(_dataset_path(lb))}
-        s = prod_export.export(champ=champ)
+        fj = None
+        if fin:
+            fj = dict(passed=fin.get("passed"),
+                      fail_reasons=fin.get("fail_reasons") or [],
+                      judge_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                      holdout_file=f"ml_tb_result_{tag}.json",
+                      annual_equiv=fin.get("annual_equiv"),
+                      excess_annual=fin.get("excess_annual"),
+                      max_drawdown=fin.get("max_drawdown"))
+        s = prod_export.export(champ=champ, promote_source="auto_final_judge",
+                               final_judge=fj)
         print(f"[promote] 冠军 {tag} 已晋升生产模型: "
               f"特征 {s['features_kept']}/{s['features_in']}", flush=True)
     except Exception as e:
@@ -1689,7 +1700,7 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     log["final"] = fin
     if passed and lb["label"] != "cont":
         _mark_passed(log, fin)
-        _promote(lb, tag)          # 全自动化: 终判通过即晋升生产模型
+        _promote(lb, tag, fin)     # 全自动化: 终判通过即晋升生产模型
     elif passed:
         print(f"[note] cont 终判通过但已证伪, 不晋升 (仅作 A0 对照)", flush=True)
     else:

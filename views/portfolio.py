@@ -13,6 +13,8 @@ def render():
 
     _render_top_nav("portfolio",
                     subtitle="模拟交易 · 按策略自动运行 · 继承交易费率 · 逐笔记录成交")
+    # issue #32: 静态口径注记 —— 模拟盘净值不能用来验证 ML 模型
+    st.caption("ℹ️ 口径注记: 模拟交易默认策略不含 ML策略，其净值不验证 ML 模型。")
     import paper_trading as pt
     import streamlit.components.v1 as _comp
 
