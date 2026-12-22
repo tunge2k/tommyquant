@@ -580,6 +580,51 @@ def get_recent_picks(limit: int = 50) -> pd.DataFrame:
         "turnover_pct", "strategy", "run_time"])
 
 
+# ==================== 今日选股快照缓存 (issue #39) ====================
+
+def save_pick_cache(strategy: str, pick_date: str, params_key: str,
+                    rows: list, fingerprint: str = None) -> str:
+    """写入/覆盖一次选股快照, 返回生成时间 (页面显示「快照生成于…」)"""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO pick_cache "
+        "(strategy,pick_date,params_key,fingerprint,rows,created_at) VALUES (?,?,?,?,?,?)",
+        (strategy, pick_date, params_key, fingerprint,
+         json.dumps(rows, ensure_ascii=False), now))
+    conn.commit()
+    conn.close()
+    return now
+
+
+def get_pick_cache(strategy: str, params_key: str, pick_date: str = None) -> dict | None:
+    """读选股快照: 指定 pick_date 精确取, 否则取该参数下最近一天
+
+    参数 (params_key) 变化即换键, 不会拿旧参数的结果冒充新参数。
+    """
+    conn = get_conn()
+    try:
+        if pick_date:
+            r = conn.execute(
+                "SELECT pick_date,fingerprint,rows,created_at FROM pick_cache "
+                "WHERE strategy=? AND params_key=? AND pick_date=?",
+                (strategy, params_key, pick_date)).fetchone()
+        else:
+            r = conn.execute(
+                "SELECT pick_date,fingerprint,rows,created_at FROM pick_cache "
+                "WHERE strategy=? AND params_key=? ORDER BY pick_date DESC LIMIT 1",
+                (strategy, params_key)).fetchone()
+    finally:
+        conn.close()
+    if not r:
+        return None
+    try:
+        rows = json.loads(r[2] or "[]")
+    except Exception:
+        return None
+    return {"pick_date": r[0], "fingerprint": r[1], "rows": rows, "created_at": r[3]}
+
+
 def save_news(items: list[dict]):
     """items: [{date, source, symbol, title, content, sentiment, source_time}]
     多源去重: 按 title_hash, 保留 source_time 最早的来源 (避免垃圾转载)
@@ -778,8 +823,32 @@ def latest_bar_map() -> dict:
 
 # ==================== 财务数据 ====================
 
+# 财报字段 (upsert 时逐列 COALESCE: 本次没取到就保留旧值, 不清空)
+_FUND_COLS = (
+    "ann_date", "eps", "bps", "revenue", "net_profit", "revenue_yoy", "profit_yoy",
+    "roe", "gross_margin", "debt_ratio", "goodwill", "goodwill_ratio", "pe_ttm", "pb",
+    "total_mv", "industry", "ocf_per_share", "operating_profit", "is_st",
+    "ocf_to_revenue", "ebt", "fin_exp", "current_ratio", "quick_ratio", "fcff", "roic",
+)
+
+# issue #39: 原实现用 INSERT OR REPLACE 整行重写 —— 财报回填 (backfill_fundamentals)
+# 不带估值字段, 一次回填就把 pe_ttm/pb/total_mv 全清成 NULL (全库 5238 只 PE 全空)。
+# 改为 ON CONFLICT DO UPDATE: 逐列 COALESCE(excluded, 旧值), 只补不清。
+_FUND_UPSERT_SQL = (
+    "INSERT INTO fundamental (symbol,report_date," + ",".join(_FUND_COLS) + ",updated_at) "
+    "VALUES (" + ",".join(["?"] * (len(_FUND_COLS) + 3)) + ") "
+    "ON CONFLICT(symbol,report_date) DO UPDATE SET "
+    + ",".join(f"{c}=COALESCE(excluded.{c},fundamental.{c})" for c in _FUND_COLS)
+    + ",updated_at=excluded.updated_at"
+)
+
+
 def upsert_fundamentals(items: list[dict]) -> int:
-    """批量写入财务指标, items 需含 symbol + report_date"""
+    """批量写入财务指标, items 需含 symbol + report_date
+
+    只补不清: 本次抓取为空的字段保留库内旧值 (估值快照 pe_ttm/pb/total_mv 不会被
+    下一次财报回填清掉, issue #39)。
+    """
     if not items:
         return 0
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -788,21 +857,9 @@ def upsert_fundamentals(items: list[dict]) -> int:
     for it in items:
         if not it.get("symbol") or not it.get("report_date"):
             continue
-        conn.execute(
-            "INSERT OR REPLACE INTO fundamental "
-            "(symbol,report_date,ann_date,eps,bps,revenue,net_profit,revenue_yoy,profit_yoy,"
-            " roe,gross_margin,debt_ratio,goodwill,goodwill_ratio,pe_ttm,pb,total_mv,industry,"
-            " ocf_per_share,operating_profit,is_st,ocf_to_revenue,ebt,fin_exp,"
-            " current_ratio,quick_ratio,fcff,roic,updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (it["symbol"], it["report_date"], it.get("ann_date"), it.get("eps"), it.get("bps"),
-             it.get("revenue"), it.get("net_profit"), it.get("revenue_yoy"), it.get("profit_yoy"),
-             it.get("roe"), it.get("gross_margin"), it.get("debt_ratio"), it.get("goodwill"),
-             it.get("goodwill_ratio"), it.get("pe_ttm"), it.get("pb"), it.get("total_mv"),
-             it.get("industry"), it.get("ocf_per_share"), it.get("operating_profit"),
-             it.get("is_st"), it.get("ocf_to_revenue"), it.get("ebt"), it.get("fin_exp"),
-             it.get("current_ratio"), it.get("quick_ratio"), it.get("fcff"), it.get("roic"),
-             now))
+        conn.execute(_FUND_UPSERT_SQL,
+                     (it["symbol"], it["report_date"])
+                     + tuple(it.get(c) for c in _FUND_COLS) + (now,))
         n += 1
     conn.commit()
     conn.close()

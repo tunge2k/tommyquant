@@ -30,20 +30,9 @@ def render():
             + (" · 财务季报回填" if _need["fundamental"] else "")
             + " —— Worker 补完后刷新页面生效")
 
-    # ETF 策略传入优质标的过滤参数 (与回测默认一致)
-    if _is_etf:
-        _pick_params = {
-            "top_n": 50,
-            "mom_days": int(st.session_state.get("etf_mom_days", 60)),
-            "min_amount": float(st.session_state.get("etf_min_amount", 0.01)),
-            "min_history": int(st.session_state.get("etf_min_history", 120)),
-            "max_dd_threshold": float(st.session_state.get("etf_max_dd_th", 30)) / 100.0,
-            "require_ma60_up": bool(st.session_state.get("etf_ma60_up", True)),
-            "ret20_min": float(st.session_state.get("etf_ret20_min", 0)),
-            "ret60_min": float(st.session_state.get("etf_ret60_min", 0)),
-        }
-    else:
-        _pick_params = {"top_n": 50}
+    # 候选参数 (与盘后预热共用同一套 session 键; 参数一变缓存键就变)
+    from engine.picks_snapshot import default_pick_params, load_or_compute
+    _pick_params = default_pick_params(strategy_choice, st.session_state)
 
     # issue #32: ML 模型终判状态(生产 meta 可审计) + 模拟交易口径注记
     # 放在筛选之前渲染: ML 全市场打分可能较慢, 状态行必须首屏可见
@@ -75,29 +64,19 @@ def render():
             st.caption("🩺 数据健康: " + " · ".join(_parts))
     st.caption("ℹ️ 口径注记: 模拟交易默认策略不含 ML策略，其净值不验证 ML 模型。")
 
+    # issue #39: 缓存优先 —— 盘后 16:35 已把全部策略的结果算好写库, 这里直接读;
+    # 未命中或需要最新数据时点「重新选股」现算 (ML 策略要对全市场打分, 较慢)
+    _force = st.button("🔄 重新选股", help="忽略盘后快照, 用当前行情立即重算（较慢）")
     with st.spinner("🔍 筛选中..."):
-        # 后 3 个策略: 适配层返回已按策略优先级排好的候选, facade 只保序不重排
-        if strategy_choice == "ML涨停概率":
-            from engine.pick_adapters import ml_pick_codes
-            picks = get_today_picks(feat_data, selected=ml_pick_codes(feat_data, 15), top_n=15)
-        elif strategy_choice == "ETF调仓策略":
-            from engine.pick_adapters import rebalance_rank
-            picks = get_today_picks(feat_data, selected=rebalance_rank(feat_data, 15), top_n=15)
-        elif strategy_choice == "ETF网格策略":
-            from engine.pick_adapters import grid_rank
-            picks = get_today_picks(feat_data, selected=grid_rank(feat_data, 15), top_n=15)
-        else:
-            picks = get_today_picks(feat_data, STRATEGIES[strategy_choice],
-                                    strategy_params=_pick_params, top_n=15)
-
-    # 选股记录落库 (SQLite pick_record, 供后续跟踪胜率)
-    if not picks.empty:
-        try:
-            _pid = data_store.save_run("pick", strategy_choice,
-                                       {"top_n": 15}, {"count": len(picks)})
-            data_store.save_picks(_pid, picks)
-        except Exception:
-            pass
+        picks, _meta = load_or_compute(strategy_choice, feat_data, _pick_params,
+                                       force=_force)
+    if _meta.get("origin") == "cache":
+        st.caption(f"📸 盘后快照 · 数据日 {_meta.get('pick_date')}"
+                   f" · 生成于 {_meta.get('created_at')}")
+        _ltd = str(data_store.db_stats().get("coverage_last_date") or "")
+        if _ltd and _meta.get("pick_date") and _meta["pick_date"] < _ltd:
+            st.warning(f"⏳ 快照数据日为 {_meta['pick_date']}，库内已更新到 {_ltd}；"
+                       "如需最新结果请点「🔄 重新选股」。")
 
     if picks.empty:
         _hint = "ETF" if _is_etf else "股票"
@@ -106,7 +85,7 @@ def render():
         latest_date = picks["date"].iloc[0]
         st.info(f"📅 数据截止: {latest_date}  |  共找到 {len(picks)} 只候选")
         st.caption("ℹ️ 口径: 流通市值 = 收盘价 × 流通股本；换手 = 成交量 / 流通股本；"
-                   "PE 为 TTM，亏损/无数据显示 —")
+                   "PE 为 TTM（季报 EPS 估算），亏损股显示「亏损」，无数据显示 —")
 
         # 带样式的表格 (ETF 无财务/市值字段, 只展示行情相关列)
         display = picks.copy()
@@ -134,6 +113,9 @@ def render():
         # 实时行情表 (浏览器直连腾讯行情, 2 秒刷新; 涨红跌绿)
         _rows = []
         _kl = {}  # 预置 K 线数据: {secid|klt: {name, arr}}, 避免浏览器直连东财 K 线接口被拒
+        # issue #39: 亏损股 (季报 EPS<=0) PE 无意义, 表里显示「亏损」而不是空白
+        _eps_map = (dict(zip(picks["code"].astype(str), picks["eps"]))
+                    if "eps" in picks.columns else {})
         for _, _r in display.iterrows():
             def _num(_v):
                 return None if pd.isna(_v) else float(_v)
@@ -141,13 +123,15 @@ def render():
                 "c": str(_r["代码"]), "q": _em_secid(_r["代码"]), "c0": _num(_r["收盘"]),
                 "r5": _num(_r["5日涨幅%"]), "r20": _num(_r["20日涨幅%"]),
                 "to": _num(_r["换手%"]),
-                "cap": None, "pe": None, "roe": None, "ind": "-",
+                "cap": None, "pe": None, "roe": None, "ind": "-", "pn": 0,
                 "sig": (str(_r["MA20上方"]) + str(_r["量能放大"])).strip(),
             }
             if not _is_etf:
+                _e = _eps_map.get(str(_r["代码"]))
                 _row.update({
                     "cap": _num(_r["流通市值(亿)"]), "pe": _num(_r["PE"]),
                     "roe": _num(_r["ROE%"]),
+                    "pn": 1 if (_e is not None and pd.notna(_e) and float(_e) <= 0) else 0,
                     "ind": str(_r["行业"]) if pd.notna(_r["行业"]) else "-",
                 })
             _rows.append(_row)

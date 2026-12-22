@@ -938,7 +938,7 @@ function cls(v){ return v>0?'pos':(v<0?'neg':'flat'); }
 function build(){
   const hdr = '<thead><tr><th>代码</th><th>选股价</th><th>现价</th><th>涨跌%</th>'+
               '<th>5日%</th><th>20日%</th><th>换手%</th><th>流通市值(亿)</th>'+
-              '<th title="季报 EPS 估算，亏损股为空">PE</th>'+
+              '<th title="季报 EPS 估算；亏损股显示「亏损」；无数据显示 -">PE</th>'+
               '<th>ROE%</th><th>行业</th><th>信号</th></tr></thead>';
   let rt = 0;
   const body = ROWS.map(function(r){
@@ -953,7 +953,8 @@ function build(){
       '<td class="'+(chg===null?'flat':cls(chg))+'">'+(chg===null?'-':(chg>0?'+':'')+chg.toFixed(2)+'%')+'</td>'+
       '<td class="'+cls(r.r5)+'">'+(r.r5==null?'-':r.r5.toFixed(2)+'%')+'</td>'+
       '<td class="'+cls(r.r20)+'">'+(r.r20==null?'-':r.r20.toFixed(2)+'%')+'</td>'+
-      '<td>'+money(r.to)+'</td><td>'+money(r.cap)+'</td><td>'+money(r.pe)+'</td>'+
+      '<td>'+money(r.to)+'</td><td>'+money(r.cap)+'</td>'+
+      '<td>'+(r.pn ? '亏损' : money(r.pe))+'</td>'+
       '<td>'+money(r.roe)+'</td><td>'+r.ind+'</td><td>'+r.sig+'</td></tr>';
   }).join('');
   document.getElementById('tbl').innerHTML = hdr+'<tbody>'+body+'</tbody>';

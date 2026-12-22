@@ -1,0 +1,27 @@
+issue #39: 选股快照盘后 16:35 预热落库 + 页面直读；PE 亏损股显示「亏损」
+
+问题（用户反馈）:
+1. 今日选股表里 PE 大量为空 —— 根因是 upsert_fundamentals 用 INSERT OR REPLACE
+   整行重写，财报回填不带估值字段，一次回填就把 pe_ttm/pb/total_mv 全清成 NULL
+   （生产库 5238 只非空 PE = 0）。且 15 只里 12 只 eps<=0（亏损），PE 本就无意义。
+2. 手机打开选股页一直转圈 —— 每次 rerun 都重跑选股，ML 涨停概率要对全市场约
+   6500 只打分，属纯重复计算。
+
+改动:
+- db.py: 新增 pick_cache 表 (strategy, pick_date, params_key, rows JSON, created_at)
+- data_store.py: upsert_fundamentals 改 ON CONFLICT DO UPDATE + 逐列 COALESCE
+  只补不清；新增 save_pick_cache / get_pick_cache
+- engine/picks_snapshot.py (新): 选股分派与缓存统一入口
+  compute_picks / load_or_compute / warm_all / params_key / default_pick_params；
+  策略清单动态取自 ui.constants.PICK_STRATEGIES，以后新增策略自动纳入预热
+- engine/facade.py: 选股行增加 eps 字段（供亏损判定）
+- views/picks.py: 缓存优先渲染（显示快照数据日/生成时间），新增「🔄 重新选股」
+  手动重算；pick_record 只在真实计算时写一次，rerun 不再重复写库
+- ui/widgets.py: PE 列按 pn 标记渲染「亏损」
+- update_worker.py: 新增 PICK_HOUR/PICK_MINUTE(16:35) 独立触发 + warm_web_picks；
+  --once 顺带生成快照便于验证
+- tests/test_picks_cache_issue39.py: 9 例（估值不被清空 / 缓存存取与失效 /
+  动态策略遍历 / 缓存命中不重算 / 亏损文案）
+
+自检: py_compile 全通过；全量单测 848 例 OK (skip 1)。
+部署: 容器内 zt_ml_tb train/sim 训练仍在跑（3+3 进程），按硬约束顺延部署。

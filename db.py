@@ -192,6 +192,17 @@ SCHEMA_SQL_CORE = """
         created_at TEXT
     );
 
+    -- ===== 今日选股快照 (issue #39): 盘后 16:35 预热落库, 页面直读 =====
+    CREATE TABLE IF NOT EXISTS pick_cache (
+        strategy    TEXT NOT NULL,
+        pick_date   TEXT NOT NULL,    -- 选股所用数据日 YYYY-MM-DD
+        params_key  TEXT NOT NULL,    -- 策略参数指纹 (参数变 → 自动换键, 不复用旧结果)
+        fingerprint TEXT,             -- 生成时的数据指纹 (仅审计留痕)
+        rows        TEXT,             -- JSON: 结果行 (含 pe/eps/roe 等展示字段)
+        created_at  TEXT,
+        PRIMARY KEY (strategy, pick_date, params_key)
+    );
+
     -- ===== 回测结果 (按策略+参数指纹保存, 参数不变时页面直接回显) =====
     CREATE TABLE IF NOT EXISTS backtest_result (
         strategy  TEXT NOT NULL,

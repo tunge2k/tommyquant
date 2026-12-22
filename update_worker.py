@@ -35,6 +35,10 @@ import news_fetcher
 
 CLOSE_HOUR = int(os.environ.get("CLOSE_HOUR", "15"))       # 盘后补全开始时间
 CLOSE_MINUTE = int(os.environ.get("CLOSE_MINUTE", "35"))
+# issue #39: 选股快照独立触发 —— 15:35 补完当日K线后, 16:35 再把全部选股策略算一次落库,
+# 页面打开直读 (不再每次 rerun 重算); 与盘后补全分开, 互不阻塞
+PICK_HOUR = int(os.environ.get("PICK_HOUR", "16"))
+PICK_MINUTE = int(os.environ.get("PICK_MINUTE", "35"))
 RT_INTERVAL_SEC = int(os.environ.get("RT_INTERVAL_SEC", "5"))        # 实时快照间隔(降级档)
 RT_FAST_INTERVAL_SEC = int(os.environ.get("RT_FAST_INTERVAL_SEC", "3"))  # 快频实时快照间隔(秒)
 GM_INTERVAL_SEC = int(os.environ.get("GM_INTERVAL_SEC", "5"))        # 全球市场刷新间隔(交易时段)
@@ -180,6 +184,21 @@ def warm_web_backtests(feat: dict):
         except Exception as e:
             logger.error(f"回测预热失败 {name}: {e}")
     logger.info(f"网页回测预热: 新算 {done} 个策略 / {round(time.time() - t_all, 1)}s")
+
+
+def warm_web_picks(feat: dict = None):
+    """盘后 16:35 预热「今日选股」: 全部策略各算一次写 pick_cache
+
+    页面打开直接读快照 (毫秒级), 不必每次 rerun 对全市场重算 (ML 打分最慢)。
+    策略清单动态取自 ui.constants.PICK_STRATEGIES —— 以后新增策略自动纳入。
+    """
+    from engine import picks_snapshot
+    t0 = time.time()
+    if not feat:
+        feat = data_store.load_feat_cached()
+    res = picks_snapshot.warm_all(feat, log=logger.info)
+    logger.info(f"今日选股快照完成: {len(res)} 个策略 / {round(time.time() - t0, 1)}s")
+    return res
 
 
 def after_close(fundamentals: bool = False):
@@ -360,6 +379,8 @@ def main():
     if "--once" in sys.argv:
         data_store.init_db()
         after_close()
+        # 手动跑一次时顺带生成选股快照, 便于验证 pick_cache 落库
+        _run_step("选股快照预热", warm_web_picks, 1800)
         return
 
     data_store.init_db()
@@ -412,7 +433,10 @@ def main():
     rt_busy = threading.Event()      # 实时快照是否仍在进行 (防止接口慢时线程堆积)
     gm_busy = threading.Event()      # 全球行情是否仍在进行
     close_busy = threading.Event()   # 盘后补全是否仍在进行
+    pick_busy = threading.Event()    # 选股快照是否仍在生成
+    last_pick_date = None
     logger.info(f"Worker 启动 | 盘后 {CLOSE_HOUR}:{CLOSE_MINUTE:02d} 补全 | "
+                f"选股快照 {PICK_HOUR}:{PICK_MINUTE:02d} | "
                 f"实时 快频 {RT_FAST_INTERVAL_SEC}s (降级 {RT_INTERVAL_SEC}s) | "
                 f"新闻 {NEWS_INTERVAL_MIN}min")
 
@@ -571,6 +595,15 @@ def main():
         finally:
             close_busy.clear()
 
+    # 选股快照线程体: 全部选股策略各算一次写 pick_cache (页面直读)
+    def _bg_warm_picks():
+        try:
+            warm_web_picks()
+        except Exception as e:
+            logger.error(f"选股快照预热异常: {e}")
+        finally:
+            pick_busy.clear()
+
     # 启动预热线程 (回测缓存 / 全球行情): 均不阻塞主循环
     try:
         gm_busy.set()
@@ -606,6 +639,18 @@ def main():
                     close_busy.set()
                     threading.Thread(target=_bg_after_close, kwargs={"fundamentals": need_fund},
                                      name="after-close", daemon=True).start()
+
+            # 2b. 选股快照: 16:35 独立触发 (15:35 补完当日K线后一小时, 数据基本定稿),
+            #     全部选股策略算一次写 pick_cache, 页面打开直读, 不再每次 rerun 重算
+            if (hm >= PICK_HOUR * 100 + PICK_MINUTE and last_pick_date != today
+                    and data_manager.is_trading_day(today_str)):
+                last_pick_date = today
+                if pick_busy.is_set():
+                    logger.info("选股快照仍在生成, 本次不重复触发")
+                else:
+                    pick_busy.set()
+                    threading.Thread(target=_bg_warm_picks,
+                                     name="warm-picks", daemon=True).start()
 
             # 3. 新闻滚动 (限时, 单源无响应不阻塞主循环)
             if last_news_time is None or (now - last_news_time).total_seconds() >= NEWS_INTERVAL_MIN * 60:
