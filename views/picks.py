@@ -102,7 +102,8 @@ def render():
             display.columns = ["代码", "收盘", "5日涨幅%", "20日涨幅%", "换手%", "流通市值(亿)",
                               "MA20上方", "量能放大", "行业", "PE", "净利同比%", "ROE%"]
             _fmt_cols = ["5日涨幅%", "20日涨幅%", "换手%", "PE", "净利同比%", "ROE%"]
-            display["流通市值(亿)"] = display["流通市值(亿)"].round(1)
+            display["流通市值(亿)"] = pd.to_numeric(
+                display["流通市值(亿)"], errors="coerce").round(1)
 
         # 格式化数值
         for col in _fmt_cols:
