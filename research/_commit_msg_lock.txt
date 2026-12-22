@@ -1,0 +1,16 @@
+fix: 单实例锁按 cmdline 二次校验, 避免 pid 复用导致自动循环永久停摆
+
+事故 (2026-12-22): 容器 16:37 重启后 PID 空间重置, ml_tb_auto.pid 里残留的 12
+恰好被 python update_worker.py 复用; _lock() 只做 os.kill(pid, 0) 判活就返回
+False, 新实例一直打印 [skip] 已有自动循环进程在运行, 自动循环停摆 3 小时
+(状态停在 16:32 cycle 19, 实验行 3057 不再增长)。
+
+改动:
+- zt_ml_auto.py: 新增 _pid_is_auto(pid) —— Linux 下读 /proc/<pid>/cmdline,
+  含 zt_ml_auto 才算本进程; 读不到则视为非本进程(宁可重启也不静默停摆);
+  非 Linux 无 /proc 时退回旧行为。_lock() 改为「pid 存活 且 确是自动循环」
+  才拒绝启动, 否则接管陈旧锁。
+- tests/test_ml_auto.py: 新增 TestSingleInstanceLock 5 例(自身 pid / 死 pid 接管 /
+  活但非本进程接管 / 活且本进程拒绝 / cmdline 读不到)。
+
+自检: py_compile 通过; 全量单测 853 例 OK (skip 1)。

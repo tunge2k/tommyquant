@@ -2,8 +2,11 @@
 """ML 自动研究循环的配置生成与工具函数测试"""
 import json
 import os
+import shutil
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import zt_ml_auto as auto
 
@@ -997,6 +1000,58 @@ class TestLabelFillPrices(unittest.TestCase):
                                     f"样本{i} 成交价低于当日最低价")
             self.assertLessEqual(float(xp[i]), day_high[i] + 1e-9,
                                  f"样本{i} 成交价高于当日最高价")
+
+
+class TestSingleInstanceLock(unittest.TestCase):
+    """单实例锁二次校验: pid 存活但命令行不是本进程时必须接管
+
+    2026-12-22 事故: 容器重启后 PID 空间重置, 锁文件里的旧 pid 被 update_worker.py
+    复用, 新实例误判"已有实例在跑"→ 自动循环停摆 3 小时。修复后必须按 cmdline 校验。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ml_lock_test_")
+        self._orig_lock = auto.LOCK
+        auto.LOCK = os.path.join(self.tmp, "ml_tb_auto.pid")
+
+    def tearDown(self):
+        auto.LOCK = self._orig_lock
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, pid):
+        with open(auto.LOCK, "w") as f:
+            f.write(str(pid))
+
+    def test_own_pid_acquires(self):
+        self._write(os.getpid())
+        self.assertTrue(auto._lock())
+
+    def test_dead_pid_takes_over(self):
+        self._write(999999)          # 不存在的 pid
+        self.assertTrue(auto._lock())
+        with open(auto.LOCK) as f:
+            self.assertEqual(int(f.read().strip()), os.getpid())
+
+    def test_live_pid_not_auto_takes_over(self):
+        """pid 存活但是别的进程(如 update_worker) → 必须接管, 否则永久停摆"""
+        self._write(12)
+        with mock.patch.object(auto.os, "kill", return_value=None), \
+                mock.patch.object(auto, "_pid_is_auto", return_value=False):
+            self.assertTrue(auto._lock())
+
+    def test_live_auto_pid_respected(self):
+        self._write(12)
+        with mock.patch.object(auto.os, "kill", return_value=None), \
+                mock.patch.object(auto, "_pid_is_auto", return_value=True):
+            self.assertFalse(auto._lock())
+
+    def test_pid_is_auto_reads_cmdline(self):
+        """Linux: /proc/<pid>/cmdline 读不到 → 判定非本进程(允许接管);
+        非 Linux 无 /proc, 退回旧行为(按存活处理)"""
+        if sys.platform.startswith("linux"):
+            self.assertFalse(auto._pid_is_auto(999999))
+        else:
+            self.assertTrue(auto._pid_is_auto(999999))
 
 
 if __name__ == "__main__":

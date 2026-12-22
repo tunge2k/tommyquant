@@ -1720,8 +1720,25 @@ def _load_log() -> dict:
         return {}
 
 
+def _pid_is_auto(pid: int) -> bool:
+    """pid 是否真的是本自动循环进程 (单实例锁的二次校验)
+
+    只看 pid 存活会误判: 容器重启后 PID 空间重置, 锁文件里的旧 pid 很容易被
+    update_worker 之类的进程复用, 新实例就会误以为"已有实例在跑"而永久停摆
+    (2026-12-22 实证: pid 12 = update_worker.py, 循环停摆 3 小时)。
+    """
+    if not sys.platform.startswith("linux"):
+        return True          # 非 Linux 无 /proc, 退回旧行为(仅判存活)
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().decode("utf-8", "replace")
+    except OSError:
+        return False         # 命令行读不到: 视为非本进程, 允许接管(宁可重启也不静默停摆)
+    return "zt_ml_auto" in cmd.replace("\0", " ")
+
+
 def _lock() -> bool:
-    """单实例锁: 已有存活进程则拒绝启动"""
+    """单实例锁: 已有「真正的」自动循环进程存活则拒绝启动"""
     try:
         if os.path.exists(LOCK):
             try:
@@ -1731,9 +1748,11 @@ def _lock() -> bool:
             if pid and pid != os.getpid():
                 try:
                     os.kill(pid, 0)
-                    return False
                 except OSError:
-                    pass
+                    pass                 # 进程已不存在 → 陈旧锁, 接管
+                else:
+                    if _pid_is_auto(pid):
+                        return False     # pid 存活且确是自动循环 → 尊重单实例
         with open(LOCK, "w") as f:
             f.write(str(os.getpid()))
         return True
