@@ -59,6 +59,9 @@ RESEARCH_START = "2005-01-01"   # 与 research/zt_ml_tb/config.py START_DATE 保
 TARGET_DAILY = float(os.environ.get("ZT_ML_TARGET_DAILY", "0.01"))
 DISK_LOW_GB = float(os.environ.get("ZT_ML_DISK_LOW_GB", "6.0"))     # 低于此剩余空间触发清理
 DISK_TARGET_GB = float(os.environ.get("ZT_ML_DISK_TARGET_GB", "8.0"))  # 清理到此目标
+# issue #39 P0.3: 终判前置健康门槛 —— 留出段是一次性资源, 磁盘/落盘/输入先体检,
+# 避免「已消费留出段却拿不到结果」(2026-12-13 w10_u21_d11_triple_v3 事故)
+FINAL_MIN_DISK_GB = float(os.environ.get("ZT_ML_FINAL_MIN_DISK_GB", "2.0"))
 # issue #22 T2: 并行度上限（#21 评估「P=4~6 起, 不追求 28 核满开」）; 批内配置数再多
 # 也不超过此值, 防止 want_n=len(batch) 把 P 顶到内存公式上限导致单 worker 线程过少。
 PARALLEL_MAX = int(os.environ.get("ZT_ML_PARALLEL_MAX", "6"))
@@ -1209,6 +1212,13 @@ _DIAG_ROUTES = {
         ("feature_label", "prune_low_importance",
          "仍失败: 按 importance(gain) 剪掉低贡献特征"),
     ],
+    # issue #39 P2.1: 终判在 train/sim 阶段工程失败（此前只挂统计失败分支, 谱系永远空）
+    "runtime": [
+        ("execution", "reduce_load",
+         "终判未产出结果: 先降并行/分批排除资源因素, 再让新候选进终判"),
+        ("execution", "tune_topn_gate",
+         "仍运行时失败: 回到执行参数一维试验, 拿到可复现结果再谈终判"),
+    ],
 }
 
 
@@ -1219,6 +1229,8 @@ def _diag_signal(fin: dict, row: dict) -> str:
     if (fin.get("data_contract") == "red" or row.get("data_contract") == "red"
             or fin.get("data_gaps")):
         return "data"
+    if fin.get("runtime_error") or row.get("runtime_error"):
+        return "runtime"
     txt = " ".join(str(x) for x in (fin.get("fail_reasons") or []))
     if "Rank IC" in txt or "IC>0" in txt or "OOS IC" in txt:
         return "ic_negative"
@@ -2028,10 +2040,13 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
                 # 不再以不可达的 1%/日 为唯一触发条件), 之后进入下一批
                 if best and best["label"] not in finalized:
                     lb_best = _lb_from_tag(best["label"])
-                    _final_judge(log, lb_best, best, champ)
+                    _st = _final_judge(log, lb_best, best, champ)
                     champ = log.get("champion") or champ
-                    finalized.add(best["label"])
-                    log["finalized"] = sorted(finalized)
+                    # issue #39 P0.4: 只有终态才写 finalized; 前置门槛延后(deferred)
+                    # 的标签保留候选权, 条件改善后仍可进终判
+                    if _st != "deferred":
+                        finalized.add(best["label"])
+                        log["finalized"] = sorted(finalized)
                     _save(log)
                 cycle += 1
                 log["cycle"] = cycle
@@ -2076,12 +2091,13 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             # 批后终判（旧逐配置判定, 并行化后统一在批尾; 留出段仍只终判一次）
             if best and _judge(best)[0] and best["label"] not in finalized:
                 lb_best = _lb_from_tag(best["label"])
-                _final_judge(log, lb_best, best, champ)
+                _st = _final_judge(log, lb_best, best, champ)
                 champ = log.get("champion") or champ
                 if log.get("status") == "passed":
                     return
-                finalized.add(best["label"])
-                log["finalized"] = sorted(finalized)
+                if _st != "deferred":     # issue #39 P0.4: 延后不锁定候选
+                    finalized.add(best["label"])
+                    log["finalized"] = sorted(finalized)
                 _save(log)
             cycle += 1
             log["cycle"] = cycle
@@ -2121,23 +2137,118 @@ def _promote(lb: dict, tag: str, fin: dict | None = None):
         print(f"[promote] 晋升失败, 生产模型保持不变: {e}", flush=True)
 
 
+def _result_writable(tag: str) -> bool:
+    """终判结果文件能否落盘: 目录可写 + 能在目标路径建/删探针文件"""
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        probe = os.path.join(OUT_DIR, f"ml_tb_result_{tag}.json.probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _final_preflight(best: dict) -> str:
+    """issue #39 P0.3: 终判前置工程健康门槛（不消耗留出段）。
+
+    三判据: 磁盘余量 ≥ FINAL_MIN_DISK_GB、结果文件可写、train 输入非空。
+    返回空串=放行; 非空为具体原因（写进谱系 deferred_final）。
+    """
+    best = best or {}
+    free = _disk_free_gb()
+    if free < FINAL_MIN_DISK_GB:
+        return (f"磁盘余量 {free:.1f}G < 门槛 {FINAL_MIN_DISK_GB:.1f}G")
+    tag = best.get("label") or ""
+    if not _result_writable(tag):
+        return f"结果文件不可写: {OUT_DIR}/ml_tb_result_{tag}.json"
+    data = best.get("data") or ""
+    if data and not (os.path.exists(data) and os.path.getsize(data) > 0):
+        return f"train 输入不存在或为空: {data}"
+    return ""
+
+
+def _log_mark() -> int:
+    """记录 ml_auto.log 当前字节数, 供子进程失败时截取本步 traceback 尾巴"""
+    try:
+        return os.path.getsize(AUTO_STDOUT)
+    except OSError:
+        return 0
+
+
+def _log_tail_from(mark: int, max_lines: int = 60) -> str:
+    """取 mark 之后的日志尾巴（若期间被轮转则从头取）, 用于把 traceback 落进
+    final_cache.failed —— 2026-12-13 事故的 traceback 就因日志轮转永久丢失。"""
+    try:
+        size = os.path.getsize(AUTO_STDOUT)
+    except OSError:
+        return ""
+    start = 0 if size < mark else mark
+    try:
+        with open(AUTO_STDOUT, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(start)
+            txt = f.read()
+    except OSError:
+        return ""
+    return "\n".join(txt.splitlines()[-max_lines:]).strip()
+
+
+def _record_final_fail(log: dict, best: dict, stage: str, err: str) -> None:
+    """issue #39 P0.1/P2.1: 终判工程失败记账（train/sim 阶段）。
+
+    - 不伪造 log["final"]（保留 None, 由监控页红色告警暴露三态不一致）;
+    - final_cache[tag] 写 failed 记录并保留错误尾巴, 供人工复核;
+    - 同一失败事件同时驱动 diagnose/lineage/blacklist, 补上 train 失败分支。
+    """
+    tag = best.get("label") or ""
+    cache = log.setdefault("final_cache", {})
+    stage_cn = "训练" if stage == "train" else "模拟"
+    cache[tag] = dict(label=tag, failed=True, stage=stage,
+                      at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                      error_tail=(err or "")[-4000:])
+    log["final"] = None
+    log["last_error"] = f"终判{stage_cn}失败: {tag}"
+    fin = dict(best, fail_reasons=[f"终判{stage_cn}阶段工程失败"], runtime_error=stage)
+    axis, action, hyp = _diagnose(fin, best, log.get("lineage"))
+    _append_lineage(log, fin, best, axis, action, hyp, kind="final_error")
+    _update_blacklist(log, axis, action)
+    log["diagnose"] = dict(axis=axis, action=action, hypothesis=hyp,
+                           at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    log["status"] = "running"
+    log["message"] = log["last_error"]
+    _save(log)
+    print(f"[error] {log['last_error']}（已记 final_cache.failed, 不再重判该标签）",
+          flush=True)
+    print(f"[route] 下一轴 {axis}:{action} — {hyp}", flush=True)
+
+
 def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     """val 达标后跑一次 75/25 终判(留出段); 通过且超越冠军才算真正达标。
     同一份 log 里同一标签只允许执行一次: 重复执行读缓存, reused=true, 不重算。
     留出段是"只检验一次"的资源: 已消耗过的标签记入 log['holdout_consumed'],
-    后续任何冠军选取逻辑都必须跳过这些标签。"""
+    后续任何冠军选取逻辑都必须跳过这些标签。
+
+    返回值（issue #39 P0.4: 决定调用方是否把该标签写进 finalized）:
+      "reused"/"judged"/"error" = 终态, 该标签不再进终判;
+      "deferred" = 前置门槛未过, 不消耗留出段, 条件改善后仍可重试。"""
     tag = best["label"]
     cache = log.setdefault("final_cache", {})
     consumed = log.setdefault("holdout_consumed", [])
     if tag in cache:
         fin = dict(cache[tag])
+        if fin.get("failed"):
+            print(f"[final] 终判缓存为失败记录, 不重算: {tag} "
+                  f"(stage={fin.get('stage')})", flush=True)
+            log["final"] = None
+            return "error"
         fin["reused"] = True
         log["final"] = fin
         print(f"[final] 终判缓存命中 {tag} (reused=true, 不重算): "
               f"超额 {fin.get('excess_annual')}", flush=True)
         if fin.get("passed"):
             _mark_passed(log, fin)
-        return
+        return "reused"
     # issue #38 P3: 终判前置只读准入 —— 明显不合格的 val 冠军不消耗一次性留出段
     defer = _defer_final(log, best)
     if defer:
@@ -2155,7 +2266,25 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         _save(log)
         print(f"[defer] {log['message']}", flush=True)
         print(f"[route] 下一轴 {axis}:{action} — {hyp}", flush=True)
-        return
+        return "deferred"
+    # issue #39 P0.3: 工程健康门槛（磁盘/落盘/输入）—— 过不了就不消耗留出段
+    pre = _final_preflight(best)
+    if pre:
+        fin_p = dict(best)
+        _ok_p, reasons_p = _judge(fin_p)
+        fin_p["fail_reasons"] = reasons_p
+        axis, action, hyp = _diagnose(fin_p, best, log.get("lineage"))
+        _append_lineage(log, fin_p, best, axis, action, hyp,
+                        kind="deferred_final", deferred=pre)
+        _update_blacklist(log, axis, action)
+        log["diagnose"] = dict(axis=axis, action=action, hypothesis=hyp,
+                               at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        log["status"] = "running"
+        log["message"] = f"终判前置体检未过（不消耗留出段）: {pre}"
+        _save(log)
+        print(f"[defer] {log['message']}", flush=True)
+        print(f"[route] 下一轴 {axis}:{action} — {hyp}", flush=True)
+        return "deferred"
     print(f"\n[final] 75/25 终判: {tag} · 模式 {TARGET_MODE}", flush=True)
     log["status"] = "running"
     log["message"] = f"终判 75/25: {tag}"
@@ -2166,11 +2295,10 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     env = _env_for(lb, ZT_ML_PHASE="holdout")
     if best.get("data"):
         env["ZT_ML_DATA"] = best["data"]
+    mark = _log_mark()
     if _run(["holdout"], env) != 0:
-        log["last_error"] = f"终判训练失败: {tag}"
-        _save(log)
-        print(f"[error] {log['last_error']}", flush=True)
-        return
+        _record_final_fail(log, best, "train", _log_tail_from(mark))
+        return "error"
     env.update(ZT_ML_TOPN=best["topn"], ZT_ML_GATE=best["gate"],
                ZT_ML_MINHOLD=best["minhold"], ZT_ML_BUFFER=best["buffer"],
                ZT_ML_POS=(best.get("pos") or POS),   # issue #10: 复用冠军胜出的 pos 档位
@@ -2179,11 +2307,10 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
                ZT_ML_TP=best.get("tp", TP),
                ZT_ML_FILL_MODE=best.get("fill_mode", FILL_MODE),
                ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
+    mark = _log_mark()
     if _run(["sim"], env) != 0:
-        log["last_error"] = f"终判模拟失败: {tag}"
-        _save(log)
-        print(f"[error] {log['last_error']}", flush=True)
-        return
+        _record_final_fail(log, best, "sim", _log_tail_from(mark))
+        return "error"
     fin = _metrics(_read(tag))
     fin["label"] = tag
     fin["is_champion"] = False
@@ -2238,6 +2365,7 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
         _save(log)
         print("[running] " + log["message"], flush=True)
         print(f"[route] 下一轴 {axis}:{action} — {hyp}", flush=True)
+    return "judged"
 
 
 if __name__ == "__main__":

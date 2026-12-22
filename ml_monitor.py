@@ -471,6 +471,18 @@ def render(lang: str = "zh"):
             if auto.get("last_error"):
                 st.caption(T(f"最近一次异常: {auto['last_error']}（循环会自动重试）",
                              f"Last error: {auto['last_error']} (auto retry)"))
+            # issue #39 P0.4: 三态一致性红色告警 —— 留出段已消费但无终判结果属异常
+            _hc = auto.get("holdout_consumed") or []
+            if _hc and not fin:
+                _fc = auto.get("final_cache") or {}
+                _failed = [k for k, v in _fc.items() if isinstance(v, dict) and v.get("failed")]
+                st.error(T(
+                    f"⚠️ 状态异常: 留出段已被消费但无终判结果。已消费 {len(_hc)} 个标签 "
+                    f"({', '.join(_hc[-3:])})，其中失败记录 {len(_failed)} 条"
+                    f"（{', '.join(_failed[-3:]) or '-'}）。终判结果缺失时不得据此晋升模型；"
+                    f"请查看 final_cache 的 failed 记录与最近一次异常。",
+                    f"⚠️ Inconsistent state: holdout consumed but no final result. "
+                    f"Consumed {len(_hc)} tag(s), failed {len(_failed)}."))
 
     _live_progress()
 
@@ -626,8 +638,10 @@ def render(lang: str = "zh"):
     with st.expander(T("🧭 诊断谱系（失败驱动自动闭环，最近 10 条）",
                        "🧭 Diagnosis lineage (last 10)"), expanded=False):
         if not _lin_all:
-            st.caption(T("暂无谱系记录（终判未失败或尚未触发终判）",
-                         "No lineage yet"))
+            st.caption(T("尚未触发（当前失败均在 train 阶段，或尚未进入终判）；"
+                         "训练/模拟阶段的工程失败也会从 issue #39 起写入此处",
+                         "Not triggered yet (failures still in train stage, "
+                         "or final judge not reached)"))
         else:
             _rows = []
             for _h in reversed(_lin_all[-10:]):
@@ -656,6 +670,19 @@ def render(lang: str = "zh"):
                 + " · ".join(f"{b.get('axis')}:{b.get('action')}" for b in _bl),
                 "⛔ Blacklisted actions: "
                 + " · ".join(f"{b.get('axis')}:{b.get('action')}" for b in _bl)))
+        # issue #39 P0.1: 终判工程失败记录（含错误尾巴, 供人工复核）
+        _fc_all = auto.get("final_cache") or {}
+        _fc_bad = {k: v for k, v in _fc_all.items()
+                   if isinstance(v, dict) and v.get("failed")}
+        if _fc_bad:
+            st.caption(T(f"❌ 终判工程失败记录 {len(_fc_bad)} 条（不重判, 由新候选重开终判）",
+                         f"❌ Failed final-judge records: {len(_fc_bad)}"))
+            for _k, _v in list(_fc_bad.items())[-3:]:
+                _tail = (_v.get("error_tail") or "").strip().splitlines()[-3:]
+                with st.expander(T(f"❌ {_k} · 阶段 {_v.get('stage')} · {_v.get('at')}",
+                                   f"❌ {_k} · {_v.get('stage')} · {_v.get('at')}"),
+                                 expanded=False):
+                    st.code("\n".join(_tail) or "(无错误尾巴)", language="text")
     # ---- issue #23 P0-1: 单行口径徽标, mode/phase/cost/fill_mode/label_logic_ver/
     # 文件名/时间全部取自同一结果 JSON(_caliber_badge), 与下方 13 项 KPI 同源 ----
     if _is_archived(res):
