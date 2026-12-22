@@ -1900,7 +1900,9 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
         if os.path.exists(TARGET_FLAG):
             print("[done] 目标已达成, 不再启动", flush=True)
             return
-        if _paused():
+        # issue #39 P1: 暂停标志只拦常驻主循环; --optuna 是显式请求的一次性臂,
+        # 演练窗口内主循环在睡、由演练独占锁与 CPU
+        if _paused() and not optuna:
             print("[pause] 暂停标志存在, 不启动", flush=True)
             return
         log = _load_log()
