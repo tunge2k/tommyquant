@@ -1093,16 +1093,21 @@ def _optuna_arm(log: dict, lb: dict, n_trials: int, cfg: dict = None,
             return None
         r = _read(tag)
         m = _metrics(r)
-        row = dict(**m, round=len(log["experiments"]) + 1, label=tag, cycle=0,
-                   arm="optuna", trial=k, params=dict(params), kept=False,
-                   featset=lb["featset"], window=lb["window"], mode=lb["label"],
-                   up=lb["up"], dn=lb["dn"], data=os.path.basename(data),
-                   exit_mode=EXIT_MODE, rotate=int(ROTATE), gate=cfg["gate"],
-                   topn=cfg["topn"], minhold=cfg["minhold"],
-                   buffer=cfg["buffer"], tp=cfg["tp"], pos=cfg["pos"],
-                   cost=r.get("cost"), cost_source=r.get("cost_source"),
-                   fill_mode=FILL_MODE, target_mode=TARGET_MODE,
-                   file=f"ml_tb_result_{tag}.json")
+        # issue #39 P1.2: m 自带 exit_mode/rotate/cost/cost_source/fill_mode,
+        # 用 dict(**m, 同名键=...) 会 TypeError("got multiple values"); 先铺 m
+        # 再 update 覆盖, 让执行口径以本次臂的显式值为准(与主循环 L569 一致)
+        row = dict(m)
+        row.update(dict(
+            round=len(log["experiments"]) + 1, label=tag, cycle=0,
+            arm="optuna", trial=k, params=dict(params), kept=False,
+            featset=lb["featset"], window=lb["window"], mode=lb["label"],
+            up=lb["up"], dn=lb["dn"], data=os.path.basename(data),
+            exit_mode=EXIT_MODE, rotate=int(ROTATE), gate=cfg["gate"],
+            topn=cfg["topn"], minhold=cfg["minhold"],
+            buffer=cfg["buffer"], tp=cfg["tp"], pos=cfg["pos"],
+            cost=r.get("cost"), cost_source=r.get("cost_source"),
+            fill_mode=FILL_MODE, target_mode=TARGET_MODE,
+            file=f"ml_tb_result_{tag}.json"))
         log["experiments"].append(row)
         _dsr_pbo_report(log)          # 试验数如实计入 DSR 分母
         _save(log)

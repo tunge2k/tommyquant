@@ -186,9 +186,9 @@ class TestOptunaArmDataPath(unittest.TestCase):
         auto.OUT_DIR = self._old
         shutil.rmtree(self._d, ignore_errors=True)
 
-    def _run_arm(self, lb, data):
+    def _run_arm(self, lb, data, metrics=None):
         from research.zt_ml_tb import optuna_tune
-        envs = []
+        envs, log = [], {"experiments": []}
 
         def _fake_search(n, score_fn, logger=print):
             score_fn({"num_leaves": 31})
@@ -198,31 +198,49 @@ class TestOptunaArmDataPath(unittest.TestCase):
             envs.append(dict(env or {}))
             return 0            # train 成功 → 再走 sim
 
-        log = {"experiments": []}
         with mock.patch.object(auto, "_optuna_ensure_data", return_value=data), \
              mock.patch.object(optuna_tune, "available", return_value=True), \
              mock.patch.object(optuna_tune, "search", _fake_search), \
              mock.patch.object(auto, "_run", _fake_run), \
              mock.patch.object(auto, "_read", return_value={}), \
-             mock.patch.object(auto, "_metrics", return_value={}), \
+             mock.patch.object(auto, "_metrics",
+                               return_value=dict(metrics or {})), \
              mock.patch.object(auto, "_dsr_pbo_report"), \
              mock.patch.object(auto, "_save"):
             auto._optuna_arm(log, lb, 1)
-        return envs
+        return envs, log["experiments"]
 
     def test_label_file_passed_as_lbl(self):
         lb = auto._lb_from_tag(TAG)
         lbl = auto._lbl_path(lb)
-        for env in self._run_arm(lb, lbl):
+        envs, _ = self._run_arm(lb, lbl)
+        for env in envs:
             self.assertEqual(env.get("ZT_ML_LBL"), lbl)
             self.assertNotIn("ZT_ML_DATA", env)
 
     def test_wide_file_still_passed_as_data(self):
         lb = auto._lb_from_tag(TAG)
         wide = auto._dataset_path(lb)
-        for env in self._run_arm(lb, wide):
+        envs, _ = self._run_arm(lb, wide)
+        for env in envs:
             self.assertEqual(env.get("ZT_ML_DATA"), wide)
             self.assertNotIn("ZT_ML_LBL", env)
+
+    def test_metrics_overlap_keys_do_not_raise_and_explicit_wins(self):
+        """_metrics 自带 exit_mode/rotate/cost/fill_mode, 与显式行字段重名;
+
+        旧实现 dict(**m, exit_mode=...) 抛 TypeError: got multiple values
+        （2026-12-23 冒烟 trial 1 的实际失败点）。现改为 m 铺底 + update 覆盖。
+        """
+        lb = auto._lb_from_tag(TAG)
+        rows = self._run_arm(
+            lb, auto._lbl_path(lb),
+            metrics=dict(exit_mode="sim-side", rotate=9, cost=0.002,
+                         cost_source="sim", fill_mode="sim-side"))[1]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["exit_mode"], auto.EXIT_MODE)
+        self.assertEqual(rows[0]["rotate"], int(auto.ROTATE))
+        self.assertEqual(rows[0]["fill_mode"], auto.FILL_MODE)
 
 
 if __name__ == "__main__":
