@@ -170,5 +170,60 @@ class TestRuntimeRouting(unittest.TestCase):
         self.assertIn("终判", hyp)
 
 
+class TestOptunaArmDataPath(unittest.TestCase):
+    """P1.2: trial 子进程必须用 ZT_ML_LBL 传窄标签, 走底座拼接;
+
+    传 ZT_ML_DATA 会让 load_out() 整表直读窄标签(无特征列) → KeyError: 'pct'
+    （2026-12-23 演练 50 trials 全失败的实际根因）。
+    """
+
+    def setUp(self):
+        self._d = tempfile.mkdtemp()
+        self._old = auto.OUT_DIR
+        auto.OUT_DIR = self._d
+
+    def tearDown(self):
+        auto.OUT_DIR = self._old
+        shutil.rmtree(self._d, ignore_errors=True)
+
+    def _run_arm(self, lb, data):
+        from research.zt_ml_tb import optuna_tune
+        envs = []
+
+        def _fake_search(n, score_fn, logger=print):
+            score_fn({"num_leaves": 31})
+            return dict(trials=[], best_params=None, best_score=None)
+
+        def _fake_run(args, env=None):
+            envs.append(dict(env or {}))
+            return 0            # train 成功 → 再走 sim
+
+        log = {"experiments": []}
+        with mock.patch.object(auto, "_optuna_ensure_data", return_value=data), \
+             mock.patch.object(optuna_tune, "available", return_value=True), \
+             mock.patch.object(optuna_tune, "search", _fake_search), \
+             mock.patch.object(auto, "_run", _fake_run), \
+             mock.patch.object(auto, "_read", return_value={}), \
+             mock.patch.object(auto, "_metrics", return_value={}), \
+             mock.patch.object(auto, "_dsr_pbo_report"), \
+             mock.patch.object(auto, "_save"):
+            auto._optuna_arm(log, lb, 1)
+        return envs
+
+    def test_label_file_passed_as_lbl(self):
+        lb = auto._lb_from_tag(TAG)
+        lbl = auto._lbl_path(lb)
+        for env in self._run_arm(lb, lbl):
+            self.assertEqual(env.get("ZT_ML_LBL"), lbl)
+            self.assertNotIn("ZT_ML_DATA", env)
+
+    def test_wide_file_still_passed_as_data(self):
+        lb = auto._lb_from_tag(TAG)
+        wide = auto._dataset_path(lb)
+        for env in self._run_arm(lb, wide):
+            self.assertEqual(env.get("ZT_ML_DATA"), wide)
+            self.assertNotIn("ZT_ML_LBL", env)
+
+
 if __name__ == "__main__":
     unittest.main()

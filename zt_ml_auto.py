@@ -1065,11 +1065,16 @@ def _optuna_arm(log: dict, lb: dict, n_trials: int, cfg: dict = None,
         _save(log)
         return {}
     done = []
+    # issue #39 P1 修复: data 是窄标签表(只含标签列, 无特征), 必须用 ZT_ML_LBL
+    # 传入, 让 build.load_out() 走「底座+窄标签」拼接; 传 ZT_ML_DATA 会被当成
+    # 整表直读 → train._event_study 处 KeyError: 'pct'
+    # (2026-12-23 演练 50 trials 全因此失败, 产物 0 个)
+    dkey = "ZT_ML_LBL" if data == _lbl_path(lb) else "ZT_ML_DATA"
 
     def _score(params: dict):
         k = len(done) + 1
         tag = f"{base_tag}__opt{k}"
-        env = _env_for(lb, ZT_ML_TAG=tag, ZT_ML_DATA=data,
+        env = _env_for(lb, ZT_ML_TAG=tag, **{dkey: data},
                        ZT_ML_LGB_PARAMS=json.dumps(params, ensure_ascii=False))
         logger(f"[optuna] trial {k}/{n} {tag}: "
                f"{json.dumps(params, ensure_ascii=False)}")
