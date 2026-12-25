@@ -42,6 +42,8 @@ GATES = {
 
 def _rates(db: str, table: str, cols: list[str], where: str = "",
            args: tuple = ()) -> dict:
+    if where and not where.upper().startswith("WHERE"):
+        where = f"WHERE {where}"
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         n = c.execute(f"SELECT COUNT(*) FROM {table} {where}", args).fetchone()[0]
