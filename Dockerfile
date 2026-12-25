@@ -61,6 +61,8 @@ COPY research/env_probe.py ./research/env_probe.py
 COPY research/i34_repair_turnover.py ./research/i34_repair_turnover.py
 COPY research/i34_consistency.py ./research/i34_consistency.py
 COPY research/i34_probe_nan.py ./research/i34_probe_nan.py
+COPY research/_i40_audit.py ./research/_i40_audit.py
+COPY research/_i40_backfill.py ./research/_i40_backfill.py
 COPY zt_ml_auto.py .
 # issue #18: 测试随镜像进容器, NAS 容器侧验收可直接 unittest discover
 COPY tests ./tests
