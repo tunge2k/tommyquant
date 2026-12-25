@@ -20,49 +20,71 @@ import pandas as pd
 
 
 class _FakePro:
-    """伪造 Tushare pro.balancesheet 分页返回"""
+    """伪造 Tushare pro.balancesheet (按 ts_code 全历史, issue #40 评论规格)"""
 
-    def __init__(self, pages):
-        self._pages = pages          # list[DataFrame]
-        self.calls = 0
+    def __init__(self, by_code):
+        self._by_code = by_code       # {ts_code: DataFrame}
 
-    def balancesheet(self, period=None, offset=0, limit=5000, fields=None):
-        self.calls += 1
-        idx = offset // limit
-        if idx >= len(self._pages):
-            return pd.DataFrame()
-        return self._pages[idx]
+    def balancesheet(self, ts_code=None, fields=None, **kw):
+        df = self._by_code.get(ts_code)
+        if df is None:
+            raise ValueError(f"必填参数ts_code ({ts_code} 无数据)")
+        return df
 
 
-class TestGoodwillMap(unittest.TestCase):
-    def _page(self):
+class TestGoodwillMaps(unittest.TestCase):
+    def _df(self, ts_code, ann="20201030", gw=1000.0, eq=10000.0):
         return pd.DataFrame({
-            "ts_code": ["600000.SH", "000001.SZ", "600001.SH", "600002.SH"],
-            "ann_date": ["20201030", "20201031", "20201101", "20201102"],
-            "end_date": ["20200930"] * 4,
-            "goodwill": [1000.0, float("nan"), 500.0, 200.0],
-            "total_hldr_eqy_exc_min_int": [10000.0, 20000.0, -500.0, 0.0],
+            "ts_code": [ts_code],
+            "ann_date": [ann],
+            "end_date": ["20200930"],
+            "goodwill": [gw],
+            "total_hldr_eqy_exc_min_int": [eq],
         })
 
-    def test_nan_zero_and_ratio(self):
+    def test_per_stock_ts_code_required(self):
         import data_manager as dm
-        pro = _FakePro([self._page()])
-        m = dm._goodwill_map(pro, "20200930")
-        self.assertEqual(m["600000"][0], 1000.0)
-        self.assertAlmostEqual(m["600000"][1], 10.0)          # 1000/10000*100
-        self.assertEqual(m["600000"][2], "2020-10-30")        # YYYY-MM-DD
-        self.assertEqual(m["000001"][0], 0.0)                 # NaN → 0.0
-        self.assertAlmostEqual(m["000001"][1], 0.0)
-        self.assertIsNone(m["600001"][1])                     # 权益≤0 → ratio None
-        self.assertEqual(m["600001"][0], 500.0)               # goodwill 仍记
-        self.assertIsNone(m["600002"][1])                     # 权益=0 → None
+        pro = _FakePro({
+            "600000.SH": self._df("600000.SH"),
+            "000001.SZ": self._df("000001.SZ", ann="20201031",
+                                  gw=float("nan"), eq=20000.0),
+            "600001.SH": self._df("600001.SH", gw=500.0, eq=-500.0),
+            "600002.SH": self._df("600002.SH", gw=200.0, eq=0.0),
+        })
+        stats = {}
+        maps = dm._goodwill_maps(pro, ["20200930"],
+                                 symbols=["sh600000", "sz000001",
+                                          "sh600001", "sh600002"],
+                                 stats=stats)
+        m = maps["20200930"]
+        self.assertEqual(m["600000"], (1000.0, 10.0, "2020-10-30"))
+        self.assertEqual(m["600000"][1], 10.0)                 # 1000/10000*100
+        self.assertEqual(m["000001"][0], 0.0)                  # NaN → 0.0
+        self.assertEqual(m["000001"][1], 0.0)
+        self.assertIsNone(m["600001"][1])                      # 权益≤0 → None
+        self.assertEqual(m["600001"][0], 500.0)                # goodwill 仍记
+        self.assertIsNone(m["600002"][1])                      # 权益=0 → None
+        self.assertEqual(stats["a_ok"], 4)
+        self.assertEqual(stats.get("a_fail", 0), 0)
 
-    def test_pagination_stops_on_short_page(self):
+    def test_ts_code_missing_records_failure_not_silent(self):
         import data_manager as dm
-        pro = _FakePro([self._page()])                        # 4 行 < 5000 → 单页
-        m = dm._goodwill_map(pro, "20200930")
-        self.assertEqual(pro.calls, 1)
-        self.assertEqual(len(m), 4)
+        pro = _FakePro({})                                     # 全部抛错
+        stats = {}
+        dm._goodwill_maps(pro, ["20200930"],
+                          symbols=["sh600000"], stats=stats)
+        self.assertEqual(stats["a_fail"], 1)                   # 源A失败有记录
+        self.assertTrue(stats["failures"][0]["error"])
+        # 源B (AkShare) 可能成功兜底 (本机装了 akshare) 也可能 ImportError,
+        # 但绝不允许两个源都静默无记录
+        b_total = stats.get("b_ok", 0) + stats.get("b_fail", 0)
+        self.assertEqual(b_total, 1)
+
+    def test_sym_to_ts(self):
+        import data_manager as dm
+        self.assertEqual(dm._sym_to_ts("sz000001"), "000001.SZ")
+        self.assertEqual(dm._sym_to_ts("sh600000"), "600000.SH")
+        self.assertEqual(dm._sym_to_ts("bj833171"), "833171.BJ")
 
 
 class TestNullRatesAndValuation(unittest.TestCase):
@@ -111,14 +133,22 @@ class TestNullRatesAndValuation(unittest.TestCase):
 
     def test_valuation_gate_raises(self):
         import data_manager as dm
-        # 研究库无匹配 → pe_ttm 非空率 0 < 0.80 → 抛错
+        import sys as _sys
+        # 研究库无匹配 → pe_ttm 非空率 0 < 0.80 → 抛错;
+        # 源B 需要 daily_bar 表 (空表, qend=None 跳过); 源C mock 掉 akshare
+        c = sqlite3.connect(self.prod)
+        c.execute("CREATE TABLE IF NOT EXISTS daily_bar (symbol TEXT, date TEXT, "
+                  "close REAL, outstanding_share REAL, turnover REAL, "
+                  "asset_type TEXT)")
+        c.commit(); c.close()
         empty = os.path.join(self.dir, "empty.db")
         e = sqlite3.connect(empty)
         e.execute("CREATE TABLE zt_daily_basic (symbol TEXT, date TEXT, pe_ttm REAL, "
                   "pb REAL, total_mv REAL, circ_mv REAL, turnover_rate REAL)")
         e.commit(); e.close()
         with mock.patch("data_store.get_conn",
-                        lambda: sqlite3.connect(self.prod)):
+                        lambda: sqlite3.connect(self.prod)), \
+             mock.patch.dict(_sys.modules, {"akshare": None}):
             with self.assertRaises(RuntimeError):
                 dm.backfill_fundamental_valuation(
                     research_db=empty, start_q="20201231", end_q="20201231")
@@ -189,6 +219,15 @@ class TestInsertDfMissingCol(unittest.TestCase):
         c.execute("CREATE TABLE t (a TEXT, ts_code TEXT)"); c.commit()
         df = pd.DataFrame({"a": ["x"], "ts_code": [None]})
         self.assertEqual(zb._insert_df(c, "t", df, ["a", "ts_code"]), -1)
+        c.close()
+
+    def test_empty_df_is_empty_day_not_reject(self):
+        """空日 (0 行, 如 2005-2009 龙虎榜) → 返回 0 而非 -1, 不再天天重试"""
+        import zt_backfill as zb
+        c = sqlite3.connect(":memory:")
+        c.execute("CREATE TABLE t (a TEXT, ts_code TEXT)"); c.commit()
+        df = pd.DataFrame(columns=["a", "ts_code"])
+        self.assertEqual(zb._insert_df(c, "t", df, ["a", "ts_code"]), 0)
         c.close()
 
 

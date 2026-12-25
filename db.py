@@ -21,6 +21,9 @@ def _apply_perf_pragmas(conn) -> None:
         conn.execute("PRAGMA mmap_size=268435456")     # 256 MB
         # INSERT OR REPLACE 的隐式删除默认不触发 DELETE 触发器, 会让统计计数只增不减
         conn.execute("PRAGMA recursive_triggers=ON")
+        # issue #40 评论: 回填/批量 UPDATE 与其它写者(ML 循环/update_worker)并发时
+        # 直接抛 database is locked; 等待 30s 再报错, 短写事务可自然错峰。
+        conn.execute("PRAGMA busy_timeout=30000")
     except sqlite3.Error:
         pass
 

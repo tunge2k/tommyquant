@@ -365,7 +365,12 @@ def _insert_df(conn, table, df, cols_want):
     防呆（issue #40 P1-4）: cols_want 中不在 df.columns 的列必须显式告警计数,
     禁止静默丢列 —— zt_toplist.explain 100% NULL 即源字段名错配 (reason) 被
     本函数静默吞掉所致。返回值语义不变 (行数 / -1 拒绝)。
+    空日区分 (issue #40 回填实证): API 返回 0 行 (如 2005-2009 龙虎榜无数据)
+    属「无数据」而非坏数据 → 返回 0 并 mark 进度, 否则空日天天重试;
+    行数>0 且 ts_code 全 NULL 才是真坏数据 → 拒绝 (-1)。
     """
+    if len(df) == 0:
+        return 0
     if "ts_code" in cols_want and ("ts_code" not in df.columns
                                    or df["ts_code"].notna().sum() == 0):
         print(f"  [防呆] {table}: 返回缺 ts_code 或全空, 拒绝写入 "

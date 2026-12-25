@@ -79,6 +79,32 @@ def _nav():
     print(f"etf_nav: {out}", flush=True)
 
 
+@step("crosscheck")
+def _crosscheck():
+    """AkShare 独立源对拍: 爱尔眼科 300015 2026Q3 goodwill_ratio ≈42.76%
+    (issue #40 评论验收 2); 偏差 >2pct 视为口径不一致, 抛错。"""
+    import sqlite3
+    c = sqlite3.connect("file:/app/data/stock.db?mode=ro", uri=True)
+    row = c.execute(
+        "SELECT goodwill, goodwill_ratio, report_date FROM fundamental "
+        "WHERE symbol='sz300015' AND report_date="
+        "(SELECT MAX(report_date) FROM fundamental WHERE symbol='sz300015')"
+    ).fetchone()
+    c.close()
+    import akshare as ak
+    df = ak.stock_balance_sheet_by_report_em(symbol="SZ300015")
+    r = df.iloc[0]                      # 最新报告期
+    gw = float(r["GOODWILL"])
+    eq = float(r["TOTAL_PARENT_EQUITY"])
+    ratio = gw / eq * 100 if eq > 0 else None
+    print(f"crosscheck sz300015: 库内={row} akshare最新={r['REPORT_DATE'][:10]} "
+          f"goodwill={gw:.0f} ratio={ratio:.2f}%", flush=True)
+    if row is None or row[1] is None:
+        raise RuntimeError("库内 sz300015 商誉仍为 NULL")
+    if abs(row[1] - ratio) > 2.0:
+        raise RuntimeError(f"商誉交叉验证偏差过大: 库内 {row[1]} vs AkShare {ratio:.2f}")
+
+
 @step("audit")
 def _audit():
     import importlib.util
