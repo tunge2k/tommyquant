@@ -1,0 +1,245 @@
+# -*- coding: utf-8 -*-
+"""issue #40: 数据链路断链修复的单元测试 (全离线, 不触网)。
+
+覆盖:
+  P0-1a _goodwill_map 口径 (NaN→0 / 权益≤0→ratio None / 分页 / code6 键)
+  P0-1b backfill_fundamental_valuation as-of 取数 + 单位 ×1e4 + 只补不清 + 非空率门槛
+  P0-1  fundamental_null_rates 计算
+  P0-2  backfill_is_st 区间置1/其余置0/日期格式归一/非空率门槛
+  P0-3  backfill_daily_bar_share 量纲 (circ_mv×1e4/close, turnover_rate/100)
+  P1-4  _insert_df 缺列显式告警 (返回行数不变) + ts_code 防呆仍生效
+  P1-6  picks_snapshot 传 fingerprint
+"""
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+import pandas as pd
+
+
+class _FakePro:
+    """伪造 Tushare pro.balancesheet 分页返回"""
+
+    def __init__(self, pages):
+        self._pages = pages          # list[DataFrame]
+        self.calls = 0
+
+    def balancesheet(self, period=None, offset=0, limit=5000, fields=None):
+        self.calls += 1
+        idx = offset // limit
+        if idx >= len(self._pages):
+            return pd.DataFrame()
+        return self._pages[idx]
+
+
+class TestGoodwillMap(unittest.TestCase):
+    def _page(self):
+        return pd.DataFrame({
+            "ts_code": ["600000.SH", "000001.SZ", "600001.SH", "600002.SH"],
+            "ann_date": ["20201030", "20201031", "20201101", "20201102"],
+            "end_date": ["20200930"] * 4,
+            "goodwill": [1000.0, float("nan"), 500.0, 200.0],
+            "total_hldr_eqy_exc_min_int": [10000.0, 20000.0, -500.0, 0.0],
+        })
+
+    def test_nan_zero_and_ratio(self):
+        import data_manager as dm
+        pro = _FakePro([self._page()])
+        m = dm._goodwill_map(pro, "20200930")
+        self.assertEqual(m["600000"][0], 1000.0)
+        self.assertAlmostEqual(m["600000"][1], 10.0)          # 1000/10000*100
+        self.assertEqual(m["600000"][2], "2020-10-30")        # YYYY-MM-DD
+        self.assertEqual(m["000001"][0], 0.0)                 # NaN → 0.0
+        self.assertAlmostEqual(m["000001"][1], 0.0)
+        self.assertIsNone(m["600001"][1])                     # 权益≤0 → ratio None
+        self.assertEqual(m["600001"][0], 500.0)               # goodwill 仍记
+        self.assertIsNone(m["600002"][1])                     # 权益=0 → None
+
+    def test_pagination_stops_on_short_page(self):
+        import data_manager as dm
+        pro = _FakePro([self._page()])                        # 4 行 < 5000 → 单页
+        m = dm._goodwill_map(pro, "20200930")
+        self.assertEqual(pro.calls, 1)
+        self.assertEqual(len(m), 4)
+
+
+class TestNullRatesAndValuation(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.prod = os.path.join(self.dir, "stock.db")
+        self.res = os.path.join(self.dir, "zt_research.db")
+        c = sqlite3.connect(self.prod)
+        c.execute("CREATE TABLE fundamental (symbol TEXT, report_date TEXT, "
+                  "ann_date TEXT, goodwill REAL, goodwill_ratio REAL, "
+                  "pe_ttm REAL, pb REAL, total_mv REAL, "
+                  "PRIMARY KEY(symbol, report_date))")
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sh600000','20201231',NULL,NULL,NULL,NULL,NULL,NULL)")
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sz000001','20201231',NULL,1.0,2.0,10.0,1.0,5e9)")  # 已有不覆盖
+        c.commit(); c.close()
+        r = sqlite3.connect(self.res)
+        r.execute("CREATE TABLE zt_daily_basic (symbol TEXT, date TEXT, "
+                  "pe_ttm REAL, pb REAL, total_mv REAL, circ_mv REAL, "
+                  "turnover_rate REAL, PRIMARY KEY(symbol, date))")
+        r.execute("INSERT INTO zt_daily_basic VALUES "
+                  "('sh600000','2020-12-30',12.5,1.2,200000.0,150000.0,3.4)")
+        r.execute("INSERT INTO zt_daily_basic VALUES "
+                  "('sh600000','2020-12-31',13.0,1.3,260000.0,160000.0,4.0)")
+        r.execute("INSERT INTO zt_daily_basic VALUES "
+                  "('sh600000','2021-01-04',99.0,9.9,999.0,999.0,9.0)")  # 晚于, 不取
+        r.commit(); r.close()
+
+    def test_valuation_asof_and_unit(self):
+        import data_manager as dm
+        with mock.patch("data_store.get_conn",
+                        lambda: sqlite3.connect(self.prod)):
+            dm.backfill_fundamental_valuation(
+                research_db=self.res, start_q="20201231", end_q="20201231")
+        c = sqlite3.connect(self.prod)
+        row = c.execute("SELECT pe_ttm,pb,total_mv,ann_date FROM fundamental "
+                        "WHERE symbol='sh600000'").fetchone()
+        kept = c.execute("SELECT pe_ttm FROM fundamental "
+                         "WHERE symbol='sz000001'").fetchone()
+        c.close()
+        self.assertAlmostEqual(row[0], 13.0)                  # as-of ≤期末最新
+        self.assertAlmostEqual(row[1], 1.3)
+        self.assertAlmostEqual(row[2], 260000.0 * 10000)      # 万元→元 ×1e4
+        self.assertAlmostEqual(kept[0], 10.0)                 # 只补不清
+
+    def test_valuation_gate_raises(self):
+        import data_manager as dm
+        # 研究库无匹配 → pe_ttm 非空率 0 < 0.80 → 抛错
+        empty = os.path.join(self.dir, "empty.db")
+        e = sqlite3.connect(empty)
+        e.execute("CREATE TABLE zt_daily_basic (symbol TEXT, date TEXT, pe_ttm REAL, "
+                  "pb REAL, total_mv REAL, circ_mv REAL, turnover_rate REAL)")
+        e.commit(); e.close()
+        with mock.patch("data_store.get_conn",
+                        lambda: sqlite3.connect(self.prod)):
+            with self.assertRaises(RuntimeError):
+                dm.backfill_fundamental_valuation(
+                    research_db=empty, start_q="20201231", end_q="20201231")
+
+    def test_null_rates(self):
+        import data_manager as dm
+        with mock.patch("data_store.get_conn",
+                        lambda: sqlite3.connect(self.prod)):
+            r = dm.fundamental_null_rates("20201231", "20201231")
+        self.assertAlmostEqual(r["pe_ttm"], 0.5)              # 2 行 1 有
+        self.assertAlmostEqual(r["goodwill"], 0.5)
+
+
+class TestBackfillIsSt(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "zt.db")
+        c = sqlite3.connect(self.db)
+        c.execute("CREATE TABLE zt_daily_bar (symbol TEXT, date TEXT, close REAL, "
+                  "is_st INTEGER, PRIMARY KEY(symbol, date))")
+        for d in ["2020-04-01", "2020-04-30", "2020-05-06", "2021-01-04"]:
+            c.execute("INSERT INTO zt_daily_bar VALUES ('sh600001',?,10.0,NULL)", (d,))
+        for d in ["2020-04-01", "2021-01-04"]:
+            c.execute("INSERT INTO zt_daily_bar VALUES ('sz000002',?,10.0,NULL)", (d,))
+        c.execute("CREATE TABLE zt_namechange (symbol TEXT, start_date TEXT, "
+                  "end_date TEXT, name TEXT)")
+        c.execute("INSERT INTO zt_namechange VALUES "
+                  "('sh600001','20200401','20200505','ST某某')")      # 区间内
+        c.execute("INSERT INTO zt_namechange VALUES "
+                  "('sz000002','2021-01-04',NULL,'*ST某')")           # 现行名+ISO
+        c.commit(); c.close()
+
+    def test_mark_and_fill(self):
+        import zt_backfill as zb
+        with mock.patch("zt_backfill.get_conn",
+                        lambda: sqlite3.connect(self.db)):
+            zb.backfill_is_st()
+        c = sqlite3.connect(self.db)
+        got = dict(c.execute("SELECT date, is_st FROM zt_daily_bar "
+                             "WHERE symbol='sh600001'").fetchall())
+        got2 = dict(c.execute("SELECT date, is_st FROM zt_daily_bar "
+                              "WHERE symbol='sz000002'").fetchall())
+        c.close()
+        self.assertEqual(got["2020-04-01"], 1)                # 区间起
+        self.assertEqual(got["2020-04-30"], 1)                # 区间中
+        self.assertEqual(got["2020-05-06"], 0)                # 出区间
+        self.assertEqual(got["2021-01-04"], 0)                # 其余置0
+        self.assertEqual(got2["2021-01-04"], 1)               # end NULL→无上限
+        self.assertEqual(got2["2020-04-01"], 0)
+
+
+class TestInsertDfMissingCol(unittest.TestCase):
+    def test_missing_col_warns_returns_rows(self):
+        import zt_backfill as zb
+        c = sqlite3.connect(":memory:")
+        c.execute("CREATE TABLE t (a TEXT, b REAL, ts_code TEXT)")
+        c.commit()
+        df = pd.DataFrame({"a": ["x", "y"], "ts_code": ["s1", "s2"]})  # 缺 b
+        with mock.patch("builtins.print") as pr:
+            n = zb._insert_df(c, "t", df, ["a", "b", "ts_code"])
+        self.assertEqual(n, 2)
+        self.assertTrue(any("缺列" in str(x) for x in pr.call_args_list))
+        c.close()
+
+    def test_ts_code_guard_still_rejects(self):
+        import zt_backfill as zb
+        c = sqlite3.connect(":memory:")
+        c.execute("CREATE TABLE t (a TEXT, ts_code TEXT)"); c.commit()
+        df = pd.DataFrame({"a": ["x"], "ts_code": [None]})
+        self.assertEqual(zb._insert_df(c, "t", df, ["a", "ts_code"]), -1)
+        c.close()
+
+
+class TestBackfillDailyBarShare(unittest.TestCase):
+    def test_units(self):
+        import data_manager as dm
+        dirp = tempfile.mkdtemp()
+        prod = os.path.join(dirp, "stock.db")
+        res = os.path.join(dirp, "zt.db")
+        c = sqlite3.connect(prod)
+        c.execute("CREATE TABLE daily_bar (symbol TEXT, date TEXT, close REAL, "
+                  "outstanding_share REAL, turnover REAL, asset_type TEXT)")
+        c.execute("INSERT INTO daily_bar VALUES "
+                  "('sh600000','2020-12-31',13.0,NULL,NULL,'stock')")
+        c.commit(); c.close()
+        r = sqlite3.connect(res)
+        r.execute("CREATE TABLE zt_daily_basic (symbol TEXT, date TEXT, "
+                  "circ_mv REAL, turnover_rate REAL)")
+        r.execute("INSERT INTO zt_daily_basic VALUES "
+                  "('sh600000','2020-12-31',160000.0,4.0)")
+        r.commit(); r.close()
+        with mock.patch("data_store.get_conn",
+                        lambda: sqlite3.connect(prod)):
+            out = dm.backfill_daily_bar_share(research_db=res, start="2020-01-01")
+        c = sqlite3.connect(prod)
+        os_, turn = c.execute("SELECT outstanding_share, turnover FROM daily_bar "
+                              "WHERE symbol='sh600000'").fetchone()
+        c.close()
+        self.assertAlmostEqual(os_, round(160000.0 * 10000 / 13.0, 0))  # 万元→股
+        self.assertAlmostEqual(turn, 0.04)                              # %→小数
+        self.assertIn("2020", out["coverage_by_year"])
+
+
+class TestPickCacheFingerprint(unittest.TestCase):
+    def test_snapshot_passes_fingerprint(self):
+        import engine.picks_snapshot as ps
+        seen = {}
+
+        def _save(strategy, pick_date, params_key, rows, fingerprint=None):
+            seen["fp"] = fingerprint
+            return "2026-01-01 00:00:00"
+        picks = pd.DataFrame({"symbol": ["sh600000"], "date": ["2026-01-01"]})
+        with mock.patch("data_store.get_pick_cache", lambda *a, **k: None), \
+             mock.patch("data_store.data_fingerprint", lambda: "FP123"), \
+             mock.patch("data_store.save_pick_cache", _save), \
+             mock.patch.object(ps, "compute_picks",
+                               lambda *a, **k: picks), \
+             mock.patch.object(ps, "_record_run", lambda *a, **k: None):
+            ps.load_or_compute("涨停精选", {}, force=True)
+        self.assertEqual(seen.get("fp"), "FP123")
+
+
+if __name__ == "__main__":
+    unittest.main()

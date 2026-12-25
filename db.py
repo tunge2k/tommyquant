@@ -55,6 +55,17 @@ def get_ro_conn() -> sqlite3.Connection:
 #   data_count  : ('bars', N) 与 daily_bar 行数严格相等 (INSERT/DELETE 触发器维护)
 #   data_symbol : 已登记标的集合, 行数 = COUNT(DISTINCT symbol)
 # 触发器写在写库事务内, 断电 / 回滚随事务一起恢复, 不需要额外的对账任务。
+def get_ro_conn_at(path: str) -> sqlite3.Connection:
+    """issue #40: 按路径开只读连接 (uri mode=ro), 供数据页临时查库窗口用
+
+    与 get_ro_conn 同语义但接受白名单路径; 连接层只读 + 调用方只发 SELECT,
+    双重保证不可能写库。
+    """
+    conn = sqlite3.connect(f"file:{path}?mode=ro&immutable=0", uri=True)
+    _apply_perf_pragmas(conn)
+    return conn
+
+
 SCHEMA_SQL_STATS = """
     CREATE TABLE IF NOT EXISTS data_count (
         name TEXT PRIMARY KEY,
@@ -265,8 +276,11 @@ SCHEMA_SQL_CORE = """
         roe          REAL,            -- 净资产收益率 %
         gross_margin REAL,            -- 销售毛利率 %
         debt_ratio   REAL,            -- 资产负债率 %
-        goodwill     REAL,            -- 商誉
-        goodwill_ratio REAL,          -- 商誉/净资产 %
+        goodwill     REAL,            -- 商誉 (万元, Tushare balancesheet; issue #40 回填)
+        goodwill_ratio REAL,          -- 商誉/归母权益 % (口径: total_hldr_eqy_exc_min_int)
+        -- issue #40 P0-1: 历史报告期 pe_ttm/pb/total_mv 由 backfill_fundamental_valuation
+        -- 按「≤报告期末最后交易日」从研究库 zt_daily_basic 回填 (PIT 可用);
+        -- 最新一期可能混有 ensure_fundamentals 的实时快照 (无 PIT 性) → ML 特征禁用。
         pe_ttm       REAL,
         pb           REAL,
         total_mv     REAL,            -- 总市值 (元)

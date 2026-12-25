@@ -394,7 +394,26 @@ def render():
 | **ETF 估值** | `etf_index_map` / `etf_index_val` | ETF→跟踪指数映射 + 蛋卷 PE/PB 周频历史(跟踪指数口径) |
 
 > 数据流: 策略声明需求 → `data_task` 入队 → Worker 按覆盖索引补缺口 → 落库 → 回测/选股读取。
+
+**三库职责边界**（issue #40 P2 确认）:
+
+| 库 | 路径 | 职责 |
+|---|---|---|
+| 生产库 | `data/stock.db` | 引擎/回测/选股/模拟盘运行的唯一事实源 |
+| 研究库 | `data/zt_research/zt_research.db` | 涨停事件研究的全市场底座（行情/基本面/龙虎榜/名称变更）, 生产库的**上游供应商** |
+| ML 产物 | `data/zt_research/ml_tb_*.parquet|json` | ML 训练数据集与实验记录, 由研究库构建 |
+
+**TA 口径**（issue #40 P2 确认）: 研究库行情统一**前复权**（Tushare qfq + 停牌填充剔除）,
+ML 标签与特征全部基于前复权价; 生产库 `daily_bar` 同为前复权。两库同源（Tushare）,
+研究库滞后 >2 交易日会在 ML 侧触发数据陈旧告警（zt_ml_auto 数据缺口判断）。
+
+**P2 项确认结论**: ① `news.sentiment` 全 NULL 为设计现状（未接情感模型, 列保留）;
+② 模拟盘账户持久化于生产库, 无独立 paper 库需求; ③ 停牌时段由行情源天然空缺表达,
+无需独立停牌表。三项均非缺陷, 无需改动。
     """)
+
+    st.divider()
+    _render_ro_viewer()
 
     st.divider()
     st.subheader("🛠️ 危险操作")
@@ -443,3 +462,97 @@ def render():
 
 
 # --- ❓ 帮助 ---
+
+
+# ==================== issue #40: 临时只读查库窗口 (验收后删除) ====================
+# 背景: 数据链路排错时无法直接进 NAS 容器查库, 补一个页面级查库入口。
+# 安全边界: 库路径/表名均为下方硬编码白名单; 连接层 sqlite uri mode=ro;
+#           仅执行参数化 SELECT/COUNT, 无任何自由 SQL 输入框; 不提供导出。
+_RO_DB_WHITELIST = {
+    "生产库 stock.db": None,          # None → db.DB_PATH 运行时取
+    "研究库 zt_research.db": "/app/data/zt_research/zt_research.db",
+}
+_RO_TABLES = {
+    "生产库 stock.db": ["daily_bar", "fundamental", "realtime_quote", "pick_cache",
+                        "pick_record", "news", "etf_share_daily", "stock_info"],
+    "研究库 zt_research.db": ["zt_daily_bar", "zt_daily_basic", "zt_limit_up_events",
+                              "zt_toplist", "zt_namechange", "zt_stock_basic",
+                              "zt_adj_factor", "zt_suspend_d"],
+}
+_RO_PAGE = 50
+
+
+def _render_ro_viewer():
+    import os as _os
+    import db as _db
+    st.subheader("🔍 临时只读查库窗口")
+    st.caption("issue #40 调试工具: 选库选表看行数/列非空率/日期范围/翻页预览。"
+               "库与表均为硬编码白名单, 连接只读 (mode=ro), 无自由 SQL, 不提供导出。"
+               "**验收后删除本节。**")
+    db_name = st.selectbox("数据库", list(_RO_TABLES.keys()), key="ro_db")
+    path = _RO_DB_WHITELIST[db_name] or _db.DB_PATH
+    if not _os.path.exists(path):
+        st.warning(f"库文件不存在: {path}")
+        return
+    tables = [t for t in _RO_TABLES[db_name]
+              if _ro_table_exists(path, t)]
+    if not tables:
+        st.info("白名单内没有该库实际存在的表")
+        return
+    table = st.selectbox("表 (白名单)", tables, key="ro_tbl")
+    try:
+        _ro_render_table(path, table)
+    except Exception as e:
+        st.error(f"查询失败: {type(e).__name__}: {e}")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _ro_table_exists(path, table):
+    import db as _db
+    conn = _db.get_ro_conn_at(path)
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table,)).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _ro_render_table(path, table):
+    import db as _db
+    conn = _db.get_ro_conn_at(path)
+    try:
+        cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
+        if not cols:
+            st.info("表无列信息")
+            return
+        # 单遍扫描: 行数 + 每列非空数 + 日期列范围 (15M 行表约数秒, 60s 缓存)
+        sel = ["COUNT(*)"] + [f'COUNT("{c}")' for c in cols]
+        dcol = next((c for c in ("date", "trade_date", "ann_date", "report_date")
+                     if c in cols), None)
+        if dcol:
+            sel += [f'MIN("{dcol}")', f'MAX("{dcol}")']
+        row = conn.execute(
+            f'SELECT {", ".join(sel)} FROM "{table}"').fetchone()
+        total = row[0] or 0
+        st.metric("总行数", f"{total:,}")
+        if dcol:
+            st.caption(f"日期列 `{dcol}` 范围: {row[-2]} ~ {row[-1]}")
+        df = pd.DataFrame({
+            "列": cols,
+            "非空数": [row[1 + i] for i in range(len(cols))],
+        })
+        df["非空率"] = (df["非空数"] / total).map(
+            lambda x: f"{x:.2%}" if total else "-")
+        st.dataframe(df, hide_index=True, use_container_width=True)
+        # 预览: 固定 ORDER BY rowid, 仅翻页, 无过滤输入
+        pages = max(1, -(-total // _RO_PAGE))
+        pg = st.number_input("页码 (每页 50 行, 按 rowid 序)", 1, pages, 1,
+                             key=f"ro_pg_{table}")
+        off = (int(pg) - 1) * _RO_PAGE
+        prev = pd.read_sql_query(
+            f'SELECT * FROM "{table}" LIMIT ? OFFSET ?', conn,
+            params=(_RO_PAGE, off))
+        st.dataframe(prev, use_container_width=True)
+    finally:
+        conn.close()

@@ -930,7 +930,16 @@ def _compute_features():
 
 
     df["is_one_price"] = pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0)
-    df["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").fillna(0).astype("int8")
+    # issue #40 P0-2: 原 fillna(0) 把「is_st 未回填」静默当非 ST, 使 ST 过滤形同虚设
+    # (zt_daily_bar.is_st 曾 99.99% NULL)。改为缺失率 >1% 直接抛错, 要求先跑
+    # `python zt_backfill.py is_st` 回填; 少量残留 NaN 才降级为 0。
+    _st = pd.to_numeric(df["is_st"], errors="coerce")
+    _st_null = float(_st.isna().mean()) if len(df) else 0.0
+    if _st_null > 0.01:
+        raise RuntimeError(
+            f"zt_daily_bar.is_st 缺失率 {_st_null:.2%} > 1%, ST 过滤不可信 "
+            "(先跑 zt_backfill.py is_st 回填, 或重建底座 parquet)")
+    df["is_st"] = _st.fillna(0).astype("int8")
     for col in ("open", "high", "low", "close", "preclose", "volume", "amount", "turn"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
 

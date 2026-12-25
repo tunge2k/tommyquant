@@ -11,6 +11,7 @@
   express_yoy 业绩快报同比 (东财 stock_yjkb_em 回填, Tushare 不回 yoy)
   suspend  停复牌 (suspend_d 按年) -> zt_suspend
   toplist  龙虎榜 (top_list 按交易日) -> zt_toplist
+  is_st    按 zt_namechange 区间回填 zt_daily_bar.is_st (0/1, issue #40 P0-2)
   verify   与独立来源交叉验证收盘价 (默认对比生产库 stock.db; ZT_REF_DB=baostock 走在线)
   stats    各表行数与日期覆盖汇总
 
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS zt_daily_bar (
     date     TEXT NOT NULL,
     open REAL, high REAL, low REAL, close REAL, preclose REAL,
     volume REAL, amount REAL, turn REAL, pct_chg REAL,
+    is_st INTEGER,          -- issue #40 P0-2: namechange 区间推导 (0/1), 旧库 ALTER 补列
     PRIMARY KEY (symbol, date)
 );
 CREATE INDEX IF NOT EXISTS idx_ztbar_date ON zt_daily_bar(date);
@@ -118,7 +120,7 @@ CREATE TABLE IF NOT EXISTS zt_toplist (
     trade_date TEXT, ts_code TEXT, name TEXT, close REAL, pct_change REAL,
     turnover_rate REAL, amount REAL, l_sell REAL, l_buy REAL, l_amount REAL,
     net_amount REAL, net_rate REAL, amount_rate REAL, float_values REAL,
-    explain TEXT
+    reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_toplist_date ON zt_toplist(trade_date);
 CREATE TABLE IF NOT EXISTS zt_day_progress (
@@ -360,12 +362,19 @@ def _insert_df(conn, table, df, cols_want):
     防呆（issue #12）: 需要 ts_code 的表若返回缺该列或全空 → 拒绝写入并返回 -1
     （调用方不 mark day_progress, 留待重试）。背景: 2026-12-14 实查发现分析方
     侧补数曾把 ts_code 全写成 NULL —— 行数>0 但数据不可用, 属静默失败。
+    防呆（issue #40 P1-4）: cols_want 中不在 df.columns 的列必须显式告警计数,
+    禁止静默丢列 —— zt_toplist.explain 100% NULL 即源字段名错配 (reason) 被
+    本函数静默吞掉所致。返回值语义不变 (行数 / -1 拒绝)。
     """
     if "ts_code" in cols_want and ("ts_code" not in df.columns
                                    or df["ts_code"].notna().sum() == 0):
         print(f"  [防呆] {table}: 返回缺 ts_code 或全空, 拒绝写入 "
               f"(返回列: {list(df.columns)[:8]})", flush=True)
         return -1
+    missing = [c for c in cols_want if c not in df.columns]
+    if missing:
+        print(f"  [告警] {table}: cols_want 缺列 {missing} "
+              f"(源返回列: {list(df.columns)[:12]})", flush=True)
     cols = [c for c in cols_want if c in df.columns]
     rows = [tuple(_n(x) for x in r) for r in df[cols].itertuples(index=False)]
     if rows:
@@ -514,10 +523,20 @@ def backfill_suspend():
 
 
 def backfill_toplist():
-    """龙虎榜: 按交易日"""
+    """龙虎榜: 按交易日
+
+    issue #40 P1-4: 字段名修正 explain→reason (Tushare top_list 官方字段为
+    reason「上榜理由」doc_id=106)。旧库列迁移: 已有表补 reason 列; 历史
+    273,101 行 explain 全 NULL 无值可搬, 需清 zt_day_progress('toplist')
+    重拉 (NAS 后台执行)。
+    """
     pro = get_pro()
     conn = get_conn()
     conn.executescript(DDL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(zt_toplist)")}
+    if "reason" not in cols:
+        conn.execute("ALTER TABLE zt_toplist ADD COLUMN reason TEXT")
+        print("zt_toplist: 已补 reason 列 (旧 explain 全 NULL, 待重拉)", flush=True)
     days = trading_days(pro, start="20050101")
     done = done_days(conn, "toplist")
     todo = [d for d in days if d not in done]
@@ -532,7 +551,7 @@ def backfill_toplist():
                        ["trade_date", "ts_code", "name", "close", "pct_change",
                         "turnover_rate", "amount", "l_sell", "l_buy", "l_amount",
                         "net_amount", "net_rate", "amount_rate", "float_values",
-                        "explain"])
+                        "reason"])
         if n < 0:
             continue
         mark(conn, "toplist", d, n)
@@ -697,6 +716,62 @@ def progress():
     conn.close()
 
 
+def backfill_is_st():
+    """issue #40 P0-2: 按 zt_namechange 区间回填 zt_daily_bar.is_st (0/1)
+
+    背景: 原注释宣称「namechange 推历史ST」但从未落库 → 15,124,232 行仅
+    1,128 行非空, build.py 的 ST 过滤形同虚设。
+    口径: 名称含 ST (含 *ST, 与 zt_limit_up_events.is_st 一致) 的
+    [start_date, end_date] 区间内交易日 → 1; 其余 → 0 (不留 NULL)。
+    日期格式: namechange 为 Tushare 原始 YYYYMMDD, daily_bar 为 YYYY-MM-DD。
+    PIT 边界: end_date 为空 (现行名) 视为无上限。
+    注意: bars 子命令 INSERT OR REPLACE 重拉会把 is_st 清 NULL, 重拉后需重跑本命令。
+    结束打印非空率与 ST 行数, 非空率 <99.9% 抛错 (禁止静默)。
+    """
+    conn = get_conn()
+    conn.executescript(DDL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(zt_daily_bar)")}
+    if "is_st" not in cols:
+        conn.execute("ALTER TABLE zt_daily_bar ADD COLUMN is_st INTEGER")
+        print("zt_daily_bar: 已补 is_st 列", flush=True)
+    segs = conn.execute(
+        "SELECT symbol, start_date, end_date, name FROM zt_namechange "
+        "WHERE name LIKE '%ST%'").fetchall()
+    print(f"is_st: ST 名称段 {len(segs)} 条", flush=True)
+    n1 = 0
+
+    def _iso(v):
+        """归一为 YYYY-MM-DD; 支持 YYYYMMDD / YYYY-MM-DD, 其它返回 None"""
+        s = str(v or "").strip()
+        if len(s) == 8 and s.isdigit():
+            return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+        if len(s) == 10 and s[4] == "-":
+            return s
+        return None
+
+    for sym, sd, ed, _nm in segs:
+        d0 = _iso(sd)
+        if not d0:
+            continue
+        d1 = _iso(ed) or "9999-12-31"
+        cur = conn.execute(
+            "UPDATE zt_daily_bar SET is_st=1 "
+            "WHERE symbol=? AND date>=? AND date<=? AND (is_st IS NULL OR is_st=0)",
+            (sym, d0, d1))
+        n1 += cur.rowcount
+        conn.commit()
+    cur = conn.execute("UPDATE zt_daily_bar SET is_st=0 WHERE is_st IS NULL")
+    n0 = cur.rowcount
+    conn.commit()
+    tot, nn = conn.execute(
+        "SELECT COUNT(*), COUNT(is_st) FROM zt_daily_bar").fetchone()
+    rate = nn / tot if tot else 0
+    print(f"is_st 完成: 置1 {n1} 行 · 置0 {n0} 行 · 非空率 {rate:.4%}", flush=True)
+    if rate < 0.999:
+        raise RuntimeError(f"is_st 回填非空率不达标: {rate:.4%}")
+    conn.close()
+
+
 def stats():
     conn = get_conn()
     for t in ("zt_daily_bar", "zt_daily_basic", "zt_stk_limit", "zt_namechange",
@@ -724,4 +799,5 @@ if __name__ == "__main__":
      "express": backfill_express, "express_yoy": backfill_express_yoy,
      "suspend": backfill_suspend,
      "toplist": backfill_toplist, "verify": verify, "stats": stats,
+     "is_st": backfill_is_st,
      "progress": progress}.get(cmd, lambda: print(__doc__))()

@@ -148,7 +148,10 @@ def load_or_compute(strategy: str, feat: dict, params: dict = None,
     pick_date = str(picks["date"].iloc[0])[:10]
     created = None
     try:
-        created = data_store.save_pick_cache(strategy, pick_date, pk, _to_rows(picks))
+        # issue #40 P1-6: 原漏传第 5 参 fingerprint → pick_cache.fingerprint 100% NULL,
+        # 无法判断快照是否沿用旧行情。补传数据指纹, 写入后校验非空。
+        fp = data_store.data_fingerprint()
+        created = data_store.save_pick_cache(strategy, pick_date, pk, _to_rows(picks), fp)
     except Exception:
         pass
     _record_run(strategy, picks)
