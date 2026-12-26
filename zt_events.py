@@ -77,14 +77,29 @@ def conn():
 
 
 def load_st_periods(c):
-    """历史 ST 区间: symbol -> (start, end)"""
+    """历史 ST 区间: symbol -> (start, end)
+
+    issue #41: zt_namechange 日期是 Tushare 原始 YYYYMMDD, zt_daily_bar 是
+    YYYY-MM-DD, 旧实现直接字符串比较 —— 同年段 start<=date 恒 False ('0'>'-')
+    漏标 ST, 同年段 date<=end 恒 True ('-'<'0') 摘帽后仍标 ST。两个方向的
+    差异合计 15,011 行 (94.26% 一致率的主因)。这里统一归一成 ISO 再比较。
+    """
     df = pd.read_sql(
         "SELECT symbol, start_date, end_date, name FROM zt_namechange "
         "WHERE name LIKE '%ST%'", c)
     if df.empty:
         return pd.DataFrame(columns=["symbol", "start", "end"])
-    df["start"] = df["start_date"].fillna("19000101").astype(str)
-    df["end"] = df["end_date"].fillna("99991231").astype(str)
+
+    def _iso(v):
+        s = str(v or "").strip()
+        if len(s) == 8 and s.isdigit():
+            return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+        if len(s) == 10 and s[4] == "-":
+            return s
+        return None
+
+    df["start"] = df["start_date"].map(_iso).fillna("1900-01-01")
+    df["end"] = df["end_date"].map(_iso).fillna("9999-12-31")
     return df[["symbol", "start", "end"]]
 
 

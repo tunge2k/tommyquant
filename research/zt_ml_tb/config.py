@@ -180,6 +180,21 @@ COST_SENS = [float(x) for x in os.environ.get("ZT_ML_COST_SENS", "").split(",")
              if x.strip()]        # 成本敏感性扫描档位(单边), 如 ZT_ML_COST_SENS=0.0015,0.002,0.003
 MIN_AMOUNT = 5e7              # 20 日均成交额门槛（元）= 5000 万
 
+# ---- issue #41 Step 2: 成本换手门禁（先声明候选与判据, 再看 val 段结果）----
+# L0 硬约束: 单一有效费率 0.00216 (app_settings 真实费率, issue #14);
+#   异口径行 (0.0013754/0.002/None) 保留留痕参与 DSR 分母, 但不得晋级。
+# 判据 (2026-12-26 声明于评估前, 非全样本挑最优):
+#   G1 成本回收: excess_annual > 0 且 cost_drag=turnover_annual×2×COST
+#      ≤ 0.8×毛超额, 即扣费后至少保留 20% 毛超额;
+#   G2 换手上限: turnover_annual ≤ T, T 只从候选集 {20,25,30,35} 取,
+#      选用规则 = 满足 G1 的最小候选 T (val 段证据: T=20 通过 0 行, T=25 通过
+#      10 行 w20_u21_d11_triple_v2 系, 2014-2025 年度 OOS 全覆盖 → 固化 T=25);
+#   G3 net_excess/turnover 仅诊断不设门槛。实现见 zt_ml_auto._gate_reject_reason。
+TURN_GATE_ENABLE = os.environ.get("ZT_ML_TURNOVER_GATE", "1") == "1"
+TURN_GATE_T = float(os.environ.get("ZT_ML_TURNOVER_GATE_T", "25"))
+TURN_GATE_COST = float(os.environ.get("ZT_ML_TURNOVER_GATE_COST", "0.00216"))
+TURN_GROSS_KEEP_RATIO = 0.8
+
 # 与引擎对齐的可得特征（训练/推理同口径）
 # 预筛(§6.6): 已剔除 is_star（is_main==1 后恒 0）与 log_close（与 ma*_dev 共线）。
 FEATURES_V1 = [

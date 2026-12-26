@@ -67,7 +67,9 @@ class TestFinalJudgeBookkeeping(unittest.TestCase):
             f.write(b"x")
         self.best = dict(label=TAG, data=self.data, topn=5, gate=0.9, minhold=3,
                          buffer=2, alpha_score=0.20, max_drawdown=-0.11,
-                         daily_mean_ret=0.001)
+                         daily_mean_ret=0.001,
+                         cost=0.00216, excess_annual=0.05,
+                         turnover_annual=20.0)  # issue #41: 须过门禁才走终判原路径
 
     def tearDown(self):
         (auto.OUT_DIR, auto.AUTO_LOG, auto.AUTO_STDOUT,

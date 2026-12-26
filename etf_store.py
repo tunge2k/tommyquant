@@ -459,6 +459,7 @@ def etf_ext_stats() -> dict:
         "WHERE shares IS NOT NULL")
     nav_n, nav_last = q(
         "SELECT COUNT(*), MAX(date) FROM etf_share_daily WHERE nav IS NOT NULL")
+    nav_tot = q("SELECT COUNT(*) FROM etf_share_daily")[0][0]
     meta_n = q("SELECT COUNT(*) FROM etf_meta")[0]
     conn.close()
     return {"meta_symbols": meta_n or 0,
@@ -470,7 +471,8 @@ def etf_ext_stats() -> dict:
             "flow_bars": fl_n or 0, "flow_last": fl_last or "-",
             "share_bars": sh_n or 0, "share_symbols": sh_sym or 0,
             "share_last": sh_last or "-",
-            "nav_bars": nav_n or 0, "nav_last": nav_last or "-"}
+            "nav_bars": nav_n or 0, "nav_last": nav_last or "-",
+            "nav_rate": (round(nav_n / nav_tot, 4) if nav_tot else 0.0)}
 
 def _has_year(table: str, symbol: str, year: int, min_rows: int = 200) -> bool:
     """该标的是否已有某年的完整年度数据 (回补缺口判断)

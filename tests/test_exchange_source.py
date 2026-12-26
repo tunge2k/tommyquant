@@ -60,13 +60,15 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(len(rows), 2)
 
     def test_fetch_nav_history_stops_on_short_page(self):
+        """issue #41 改版后: 无 TotalCount 时靠空页兜底停止"""
         calls = []
 
         def fake(url, referer, params):
             calls.append(params["pageIndex"])
-            n = 3 if params["pageIndex"] == 1 else 1
+            n = {1: 3, 2: 1}.get(params["pageIndex"], 0)
             return {"Data": {"LSJZList": [
-                {"FSRQ": f"2020-01-0{i + 1}", "DWJZ": "1.0"} for i in range(n)]}}
+                {"FSRQ": f"2020-01-{i + 1:02d}", "DWJZ": "1.0"}
+                for i in range(n)]}}
 
         old = es._get_json
         es._get_json = fake
@@ -74,7 +76,7 @@ class ParseTest(unittest.TestCase):
             rows = es.fetch_nav_history("510300", "2020-01-01", "2020-12-31", page_size=3)
         finally:
             es._get_json = old
-        self.assertEqual(calls, [1, 2])
+        self.assertEqual(calls, [1, 2, 3])
         self.assertEqual(len(rows), 4)
 
 

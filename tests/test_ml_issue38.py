@@ -232,7 +232,9 @@ class TestDeferFinal(unittest.TestCase):
                    dsr_pbo=dict(n_trials=3, top1_dsr=0.0033),
                    holdout_consumed=[], final_cache={}, lineage=[],
                    status="running")
-        best = dict(ROW, label=tag, max_drawdown=None, alpha_score=0.80)
+        best = dict(ROW, label=tag, max_drawdown=None, alpha_score=0.80,
+                    cost=0.00216, excess_annual=0.05,
+                    turnover_annual=20.0)  # issue #41: 过门禁才走终判失败路径
         fin = dict(daily_mean_ret=None, excess_annual=0.01, ic_mean=-0.02,
                    max_drawdown=None)
         with mock.patch.object(auto, "_save"), \

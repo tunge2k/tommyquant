@@ -121,12 +121,17 @@ def parse_nav_list(payload: dict) -> list[dict]:
 
 
 def fetch_nav_history(code: str, start: str, end: str,
-                      page_size: int = 200, max_pages: int = 60) -> list[dict]:
+                      page_size: int = 49, max_pages: int = 200) -> list[dict]:
     """东财 ETF 单位净值历史 (code 为 6 位代码)
 
-    按时间倒序分页返回, 直到某页不足 page_size 或超出 max_pages。
+    issue #41: 实测该接口会把单页静默截到 20 行左右 (pageSize 大值不生效),
+    旧实现以「本页行数 < page_size」判定结束 → 永远只拉第一页 20 行, 这正是
+    etf_share_daily.nav 2.42% 的根因。改为按响应 TotalCount 判定翻页结束,
+    本页空行时兜底退出 (防接口改版死循环)。2020 起约 1650 个净值日,
+    20 行/页 ≈ 83 页, max_pages 上限放宽到 200。
     """
     out, page = [], 1
+    total = None
     while page <= max_pages:
         payload = _get_json(NAV_URL, NAV_REFERER, {
             "fundCode": code, "pageIndex": page, "pageSize": page_size,
@@ -134,7 +139,14 @@ def fetch_nav_history(code: str, start: str, end: str,
         })
         rows = parse_nav_list(payload)
         out.extend(rows)
-        if len(rows) < page_size:
+        if total is None:
+            try:
+                total = int((payload or {}).get("TotalCount") or 0)
+            except (TypeError, ValueError):
+                total = 0
+        if total and len(out) >= total:
+            break
+        if not rows:
             break
         page += 1
     return out

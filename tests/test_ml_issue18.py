@@ -471,6 +471,7 @@ class TestDsrPbo(unittest.TestCase):
         log = {"experiments": [
             dict(label="t", round=i + 1, alpha_score=0.5 + i / 100,
                  excess_annual=0.03, max_drawdown=-0.2,
+                 cost=0.00216, turnover_annual=20.0,  # issue #41 门禁: 须通过才进 top
                  wf_report={"2014": dict(annual_return=0.1 + i / 1000),
                             "2015": dict(annual_return=0.05)})
             for i in range(5)]}
@@ -483,6 +484,7 @@ class TestDsrPbo(unittest.TestCase):
     def test_report_n_trials_from_rows_not_handfilled(self):
         rows = [dict(label="t", round=i + 1, alpha_score=0.5 + (i % 5) / 100,
                      excess_annual=0.03, max_drawdown=-0.2,
+                     cost=0.00216, turnover_annual=20.0,
                      wf_report={str(y): dict(annual_return=0.10
                                              + ((i * 7 + y) % 5 - 2) / 200)
                                 for y in range(2014, 2018)})

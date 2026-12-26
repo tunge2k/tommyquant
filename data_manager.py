@@ -18,7 +18,7 @@ import sys
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -968,19 +968,37 @@ def backfill_etf_nav(symbols: list[str] | None = None, start: str = "2020-01-01"
                      progress_cb=None) -> dict:
     """回补 ETF 单位净值历史 (东财), 供本地计算溢价率
 
-    只处理还没有净值数据的标的。
     issue #40 P1-5: 原默认标的列表 `s.startswith("sh")` 把 sz159 系列整体排除,
     且 max_symbols=60 从未跑完 → nav 97.6% NULL。改为沪+深全量;
     max_symbols<=0 表示不限批次一次补完 (NAS 后台用)。
+    issue #41: 不再只看「有没有 nav」—— 旧实现拉到 20 行/标的就跳过, 全表
+    nav 覆盖 2.42%。改为对比「最早净值日 vs 最早份额日」: 净值起点晚于份额
+    起点 7 天以上即视为历史欠账, 重拉全区间 (upsert COALESCE 合并不覆盖)。
     """
     import exchange_source as es
     end = end or last_trading_day()
     pool = symbols or data_store.etf_share_symbols()
     conn = data_store.get_conn()
-    have = {r[0] for r in conn.execute(
-        "SELECT DISTINCT symbol FROM etf_share_daily WHERE nav IS NOT NULL")}
+    nav_min = {}
+    for sym, nmin, smin in conn.execute(
+            "SELECT symbol, MIN(CASE WHEN nav IS NOT NULL THEN date END), "
+            "MIN(date) FROM etf_share_daily GROUP BY symbol"):
+        nav_min[sym] = (nmin, smin)
     conn.close()
-    todo_all = [s for s in pool if s not in have]
+    _seven = timedelta(days=7)
+
+    def _stale(sym: str) -> bool:
+        nmin, smin = nav_min.get(sym, (None, None))
+        if nmin is None:
+            return True
+        if smin is None:
+            return False
+        try:
+            return date.fromisoformat(nmin) > date.fromisoformat(smin) + _seven
+        except ValueError:
+            return False
+
+    todo_all = [s for s in pool if _stale(s)]
     todo = todo_all if max_symbols <= 0 else todo_all[:max_symbols]
     stats = {"symbols": 0, "rows": 0, "failed": [], "remaining": len(todo_all) - len(todo)}
     for i, sym in enumerate(todo, 1):

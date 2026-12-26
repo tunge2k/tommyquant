@@ -1,0 +1,41 @@
+issue #41: 成本换手门禁(L0/L1/L2) + #40 收尾(toplist/nav/is_st)
+
+Step 2 成本换手门禁:
+- zt_ml_auto: 新增 _gate_reject_reason (G1 成本回收/G2 换手 T=25, 判据先声明);
+  门禁拒绝的候选记 reject_reason 留在 experiments 参与 DSR 分母,
+  仅 best 晋级与 DSR top 排名被过滤, top1_dsr_all_rows 留前后对照;
+  _final_judge 硬护栏: 门禁拒绝不消耗一次性留出段;
+  optuna 行同样留痕
+- sim.py: 输出 cost_drag/gross_excess_annual/net_excess_per_turnover 诊断字段
+- 异口径费率(0.0013754/0.002/None 共980行)按 L0 标注「不得晋级」保留留痕
+
+Step 1a zt_toplist (46.59% -> 100%):
+- 根因=表无唯一键+多轮重拉致 5 倍重复; NAS 已去重 939,424 行(保留含 reason 行),
+  reason 非空率 100%; DDL 加 UNIQUE(trade_date, ts_code) 防再犯(INSERT OR REPLACE 幂等)
+
+Step 1b etf nav (2.42% 根因):
+- exchange_source.fetch_nav_history: 东财 lsjz 单页静默截断 20 行,
+  旧实现按「本页<page_size」判定永不翻页 → 改按 TotalCount 翻页(实测硬顶 20 行/页);
+  data_manager.backfill_etf_nav: 改按「最早净值日 vs 最早份额日+7天」判定历史欠账,
+  补过 20 行的标的可继续深补; 数据管理页 nav<90% 时标注「溢价率仅部分可得」
+
+Step 1c is_st 一致性 (94.26% 根因):
+- zt_events.load_st_periods: namechange(YYYYMMDD) 与 bar(YYYY-MM-DD) 字符串比较
+  格式错配 —— 同年段 start<=date 恒 False 漏标 ST, date<=end 恒 True 摘帽误标;
+  统一归一 ISO 后比较
+- 商誉 NULL 10,860 行归因: 上市前 8,897(无行情, 合理放行) / 在市遗漏 1,455 / 退市后 18
+
+tests: test_issue41_gates.py 13 例 (异口径拒绝/G1/G2/开关/DSR 分母不动+排名过滤/
+nav 分页/空页兜底)
+
+Step 3 fundamental_ext (PIT 修正版 + 6 组财务字段缺口):
+- 新增 research/_i41_fund_ext.py: 独立研究表 fundamental_ext
+  (主键 symbol/report_date/ann_date/update_flag, 保留全部修正版本, 不改
+  fundamental 生产表 schema) + fundamental_audit (审计意见)
+- Tushare fina_indicator/fina_audit 按股一次拉全历史; 失败降级 AkShare
+  留痕 (source 字段区分), 禁止裸 except
+- L1 候选组与判据先声明写入注释 (单季拐点/盈利质量/应计收现/债务风险/
+  营运效率/PIT 差分); 验收 9/10 数据层, 验收 11 (L1 增量 A/B) 数据齐后执行
+- 小样本验证: 20 只 → 1924 行, update_flag='1' 1038 行 (54%, PIT 缺口实证),
+  audit 492 行, 0 失败
+

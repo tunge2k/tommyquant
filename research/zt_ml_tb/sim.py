@@ -638,6 +638,12 @@ def _sim_ctx(ctx, gate: bool, cost: float, params: dict = None):
         benchmark_total=round(bmk_total, 4),
         benchmark_annual=round(bmk_ann, 4),
         excess_annual=round(float(ann - bmk_ann), 4),
+        # issue #41 Step 2 门禁诊断字段: cost_drag = 换手×双边费率(2×COST),
+        # gross_excess = 扣费超额 + cost_drag (毛超额); G3 单位换手效率仅诊断。
+        cost_drag=round(float(turnover) * 2 * float(cost), 4),
+        gross_excess_annual=round(float(ann - bmk_ann) + float(turnover) * 2 * float(cost), 4),
+        net_excess_per_turnover=(round(float(ann - bmk_ann) / float(turnover), 5)
+                                 if turnover and float(turnover) > 0 else None),
         benchmark_pool_annual=(round(bmkp_ann, 4) if bmkp_ann is not None else None),
         excess_pool_annual=(round(float(ann - bmkp_ann), 4) if bmkp_ann is not None else None),
         gate=(gate_thresh if gate else None),

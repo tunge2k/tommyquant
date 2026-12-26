@@ -63,6 +63,12 @@ def render():
     g4.metric("华泰柏瑞配额", quota_txt, delta=f"两融 {ex['margin_bars']:,} 条")
     g5.metric("沪市官方份额", f"{ex['share_symbols']:,} 只",
               delta=f"{ex['share_bars']:,} 条 / {ex['share_last']}")
+    # issue #41: 溢价率依赖单位净值历史, 覆盖未达 90% 前显式标注「仅部分可得」
+    _nav_rate = ex.get("nav_rate") or 0.0
+    if _nav_rate < 0.9:
+        st.caption(f"⚠️ 溢价率仅部分可得：单位净值历史覆盖 {_nav_rate:.1%}，"
+                   f"缺失日期无溢价率因子（策略侧不静默、按缺因子处理不拦截）。"
+                   f"补完后此提示自动消失。")
 
     # ETF 跟踪指数估值 (蛋卷 PE/PB, 周频)
     iv = data_store.etf_index_val_stats()

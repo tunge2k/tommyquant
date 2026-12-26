@@ -71,6 +71,31 @@ TARGET_IC = float(os.environ.get("ZT_ML_TARGET_IC", "0.02"))          # 留出�
 MAX_DD_FLOOR = float(os.environ.get("ZT_ML_MAX_DD", "-0.28"))        # 回撤下限(不劣于 -28%)
 POS = float(os.environ.get("ZT_ML_POS", "0.75"))
 VAL_RATIO = float(os.environ.get("ZT_ML_VAL_RATIO", "0.10"))
+# ---- issue #41 Step 2: 成本换手门禁 ----
+# 开关与判据常量定义在 research/zt_ml_tb/config.py (COST 口径附近, 单一事实源);
+# 候选集/选用规则/证据链见该处注释与 zt_ml_auto._gate_reject_reason。
+from research.zt_ml_tb.config import (TURN_GATE_ENABLE, TURN_GATE_T,
+                                      TURN_GATE_COST, TURN_GROSS_KEEP_RATIO)
+
+
+def _gate_reject_reason(row: dict) -> str | None:
+    """成本换手门禁: 返回拒绝原因 (None=通过)。纯函数, 只读 row 字段。"""
+    if not TURN_GATE_ENABLE:
+        return None
+    c = row.get("cost")
+    if c is None or abs(float(c) - TURN_GATE_COST) > 1e-9:
+        return f"异口径费率 cost={c} ≠ {TURN_GATE_COST} (L0 统一口径, 不得晋级)"
+    ex = row.get("excess_annual")
+    tv = row.get("turnover_annual")
+    if ex is None or ex <= 0:
+        return f"扣费超额 {ex} ≤ 0 (G1 成本回收)"
+    drag = (tv or 0.0) * 2 * TURN_GATE_COST
+    if drag > TURN_GROSS_KEEP_RATIO * (ex + drag):
+        return (f"成本拖累 {drag:.1%} > {(1 - TURN_GROSS_KEEP_RATIO):.0%}毛超额 "
+                f"(G1, 换手 {tv})")
+    if tv is None or tv > TURN_GATE_T:
+        return f"换手 {tv} > T={TURN_GATE_T:g} (G2 换手上限)"
+    return None
 # ---- issue #5 出场三改（2026-12-08, val 段网格验证后固化）----
 EXIT_MODE = os.environ.get("ZT_ML_EXIT", "fixed")   # 研究循环固定 fixed; trail 已两段实测负收益, 禁用
 ROTATE = os.environ.get("ZT_ML_ROTATE", "0") == "1"  # 排名换出默认关（单项收益最大: val 67.64%→100.55%）
@@ -602,16 +627,22 @@ def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
     # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
     # 5 仓组合靠几笔运气交易刷出的日均收益不再主导排序);
     # alpha_score 缺失(旧结果无 overall 段)时退回旧口径
+    # issue #41: 门禁拒绝的候选不参与 best 竞争, 但行保留进 experiments
+    # (reject_reason 留痕) 并继续计入 DSR 分母。
+    reject = _gate_reject_reason(row)
+    row["reject_reason"] = reject
+    if reject:
+        print(f"    ✗ 门禁拒绝: {reject}", flush=True)
     a = m.get("alpha_score")
     if a is not None:
-        keep = (m.get("max_drawdown") is not None
+        keep = (m.get("max_drawdown") is not None and reject is None
                 and (best is None
                      or (a > (best.get("alpha_score") or -9e9)
                          and m["max_drawdown"] > (best.get("max_drawdown") or -9e9))))
     else:
         key_ret = ("daily_mean_ret" if TARGET_MODE == "daily"
                    else "excess_annual")
-        keep = (m.get("max_drawdown") is not None
+        keep = (m.get("max_drawdown") is not None and reject is None
                 and m.get(key_ret) is not None
                 and (best is None
                      or (m[key_ret] > (best.get(key_ret) or -9e9)
@@ -948,6 +979,15 @@ def _dsr_pbo_report(log: dict) -> dict:
                     key=lambda kv: (kv[1]["alpha_score"]
                                     if kv[1]["alpha_score"] is not None else -9e9),
                     reverse=True)
+    # issue #41: DSR 分母 (n_trials / sr_list / PBO) 用全部行不动;
+    # top 排名只保留门禁通过的候选 (晋级资格口径), 同时留全行 top1 做前后对照。
+    gate_ok = set()
+    for e in exps:
+        if _gate_reject_reason(e) is None:
+            gate_ok.add(f"{e.get('label')}#r{e.get('round')}")
+    n_gate_pass = len(gate_ok)
+    ranked_all = ranked
+    ranked = [(k, v) for k, v in ranked if k in gate_ok]
     top = []
     for label, info in ranked[:10]:
         d = _dsr(info["sr"], info["skew"], info["kurt"], info["n_years"], sr0)
@@ -966,9 +1006,16 @@ def _dsr_pbo_report(log: dict) -> dict:
                    if r else "insufficient_trials")
         except Exception as e_:                      # 报告失败不阻塞主循环
             pbo = f"error: {e_}"
+    def _dsr_of(info: dict) -> float | None:
+        return _dsr(info["sr"], info["skew"], info["kurt"], info["n_years"], sr0)
+
+    _top1_all = _dsr_of(ranked_all[0][1]) if ranked_all else None
     rep = dict(generated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                n_trials=n_trials, n_configs_with_oos=len(per_cfg),
                expected_max_sharpe=round(sr0, 4), dsr_target=0.95,
+               n_gate_pass=n_gate_pass,
+               top1_dsr_all_rows=(round(_top1_all, 4)
+                                  if _top1_all is not None else None),
                top=top, pbo=pbo)
     try:
         with open(DSR_PBO_PATH, "w", encoding="utf-8") as f:
@@ -977,7 +1024,10 @@ def _dsr_pbo_report(log: dict) -> dict:
         pass
     log["dsr_pbo"] = dict(n_trials=n_trials, configs=len(per_cfg),
                           expected_max_sharpe=round(sr0, 4),
+                          n_gate_pass=n_gate_pass,
                           top1_dsr=(top[0]["dsr"] if top else None),
+                          top1_dsr_all_rows=(round(_top1_all, 4)
+                                             if _top1_all is not None else None),
                           pbo=(pbo if isinstance(pbo, str) else pbo.get("pbo")))
     return rep
 
@@ -1107,6 +1157,10 @@ def _optuna_arm(log: dict, lb: dict, n_trials: int, cfg: dict = None,
             buffer=cfg["buffer"], tp=cfg["tp"], pos=cfg["pos"],
             cost=r.get("cost"), cost_source=r.get("cost_source"),
             fill_mode=FILL_MODE, target_mode=TARGET_MODE,
+            # issue #41: optuna 行同样过门禁留痕 (不参与 best 竞争, 但进 DSR 分母)
+            reject_reason=_gate_reject_reason(
+                dict(cost=r.get("cost"), excess_annual=m.get("excess_annual"),
+                     turnover_annual=m.get("turnover_annual"))),
             file=f"ml_tb_result_{tag}.json"))
         log["experiments"].append(row)
         _dsr_pbo_report(log)          # 试验数如实计入 DSR 分母
@@ -2247,6 +2301,21 @@ def _final_judge(log: dict, lb: dict, best: dict, champ: dict):
     tag = best["label"]
     cache = log.setdefault("final_cache", {})
     consumed = log.setdefault("holdout_consumed", [])
+    # issue #41: 门禁拒绝的候选不消耗一次性留出段 (L2 纪律: 只对通过门禁的
+    # 最终配置做 holdout 终判), 留谱系后按 deferred 处理。
+    gate_rej = _gate_reject_reason(best or {})
+    if gate_rej:
+        fin_g = dict(best)
+        fin_g["fail_reasons"] = [f"成本换手门禁: {gate_rej}"]
+        axis, action, hyp = _diagnose(fin_g, best, log.get("lineage"))
+        _append_lineage(log, fin_g, best, axis, action, hyp,
+                        kind="deferred_final", deferred=f"gate: {gate_rej}")
+        _update_blacklist(log, axis, action)
+        log["status"] = "running"
+        log["message"] = f"终判延后（门禁拒绝, 不消耗留出段）: {gate_rej}"
+        _save(log)
+        print(f"[defer] {log['message']}", flush=True)
+        return "deferred"
     if tag in cache:
         fin = dict(cache[tag])
         if fin.get("failed"):

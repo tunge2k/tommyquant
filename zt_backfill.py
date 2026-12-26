@@ -123,6 +123,10 @@ CREATE TABLE IF NOT EXISTS zt_toplist (
     reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_toplist_date ON zt_toplist(trade_date);
+-- issue #41: 历史多轮重拉(清进度未删旧行)造成 5 倍重复 (1,173,583 行 /
+-- 234,159 唯一键)。唯一键 + INSERT OR REPLACE 使重拉幂等, 防重复再犯;
+-- 建索引前须先去重 (保留含 reason 行), 由 NAS 一次性脚本完成。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_toplist_key ON zt_toplist(trade_date, ts_code);
 CREATE TABLE IF NOT EXISTS zt_day_progress (
     dataset TEXT NOT NULL, day TEXT NOT NULL, rows INTEGER,
     updated_at TEXT, PRIMARY KEY (dataset, day)
