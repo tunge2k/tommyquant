@@ -23,25 +23,28 @@
 - **当前 best 行（w10_u21_d11_triple_v3，cost=None）确属异口径且曾参与 best 竞争** → 按 L0 规格处理：代码落地 `_gate_reject_reason` 将其标注「异口径费率、不得晋级」，保留留痕不删除、不重算（重算 3280 行 sim 需数周，规格允许二选一）。
 - 门禁生效后新 best 候选：w20_u21_d11_triple_v2（cost=0.00216，扣费超额 +32.21%/年、换手 21.24、回撤 -26.88%、alpha 0.09951）。
 
-### 3. `_i40_audit.py` exit=0 ⏳（nav 补完自动重跑）
-- 本轮已过线：zt_toplist.reason 100%（修复后）、fundamental_pl 五列、is_st 100%、pick_cache。
-- nav 尚未补完（预计 ~15h 后台），审计在 nav 补完后自动重跑（`_i41_post_deploy.sh` 第 4 步），结果落 `data/zt_research/i40_audit_i41.json`。
+### 3. `_i40_audit.py` exit=0 ⏳（chain4 重跑中）
+- 本轮已过线：zt_toplist.reason 100%（修复后）、fundamental_pl 五列、is_st 100%（重建后实证 0 错配）、pick_cache。
+- nav 深补 14:07-20:13 跑至 740/989 时恰逢本次增量部署重建容器被杀（exec setns 错误被误记 rc=0）；chain4 已续补（stale 判定自动跳过已补标的，剩 ~249 只 ≈ 1.5-2h），补完后自动跑 goodwill/diag1/audit 重跑，结果落 `data/zt_research/i40_audit_i41.json`。
 
 ### 4. zt_toplist.reason / etf_share_daily.nav ✅ / ⏳
 - **toplist**：根因=表无唯一键+多轮重拉（清进度未删旧行）→ 1,173,583 行 / 234,159 唯一键（约 5 倍重复），重复 3~30 次/键。**去重（保留含 reason 行）后 reason 覆盖率 100%，按年最低也是 100%** ≥95% ✅；DDL 加 `UNIQUE(trade_date, ts_code)`（与 INSERT OR REPLACE 幂等）防再犯。非源端缺失、非代码断链。
-- **nav**：根因=**代码断链**——东财 lsjz 接口把单页静默截到 20 行（实测 pageSize=20/49/100/200 全部返回 20 行，TotalCount=1696），旧实现按「本页行数 < page_size(200)」判定永不翻页 → 每标的只有最近 20 天（2026 年 nav 18,919 ≈ 950 标的×20 天）。已改按 TotalCount 翻页（`exchange_source.fetch_nav_history`）；`backfill_etf_nav` 改按「最早净值日 vs 最早份额日+7天」判定历史欠账，可深补已「有 nav」的标的。全量深补后台执行中（~1013 标的 × ~85 页 × 0.6s 限速 ≈ 15h）。补完前数据管理页标注「溢价率仅部分可得（覆盖 X%）」，缺失日期溢价率因子为空、不静默伪装。
+- **nav**：根因=**代码断链**——东财 lsjz 接口把单页静默截到 20 行（实测 pageSize=20/49/100/200 全部返回 20 行，TotalCount=1696），旧实现按「本页行数 < page_size(200)」判定永不翻页 → 每标的只有最近 20 天（2026 年 nav 18,919 ≈ 950 标的×20 天）。已改按 TotalCount 翻页（`exchange_source.fetch_nav_history`）；`backfill_etf_nav` 改按「最早净值日 vs 最早份额日+7天」判定历史欠账，可深补已「有 nav」的标的。深补 14:07-20:13 完成 740/989（nav_bars 2.5 万→73 万，rate 3%→86.1%），因增量部署重建容器中断（持久化卷无损，chain4 续补中）。补完前数据管理页标注「溢价率仅部分可得（覆盖 86.1%）」，缺失日期溢价率因子为空、不静默伪装。
 
 ### 4b. Step 3 fundamental_ext（验收 9/10）✅
 - 新建研究表 `fundamental_ext`（zt_research.db，独立于生产 `fundamental`），主键 `(symbol, report_date, ann_date, update_flag)` 保留全部修正版本；另建 `fundamental_audit`（审计意见）。
 - 小样本验证（20 只）：1,924 行 / **update_flag='1' 修正版 1,038 行（54%，PIT 缺口实证：现表 `drop_duplicates("end_date")` 只留 last，历史修正版全部丢失）** / audit 492 行 / 0 失败、0 降级。
 - 6 组字段按年非空率（2021-2026 样本）：g1 单季拐点 0.79-1.0；g2 盈利质量 0.52-0.99（`impai_ttm` 最低，源端披露缺口）；g3 应计收现 0.42-1.0（`capitalized_to_da` ~0.47）；g4 债务风险 0.33-0.83（`ebitda_to_debt` ~0.4）；g5 营运效率 0.73-1.0。低覆盖字段为源端披露口径差异，非写入断链（每字段独立 COUNT，无列级丢弃）。
-- 全量取数（~4,113 标的 × 2 请求 ≈ 45 分钟）已排入部署后任务链；L1 增量 A/B（验收 11）候选组与判据已先声明写入脚本注释，数据齐后按「基线 vs +单组 IC/分箱 → DSR/PBO 校正」执行。
-- 全量运行两波（详见「部署后处置」）：首波 100 只后因进度表写入崩溃（`zt_backfill_progress` 为按标的 6 列结构，脚本误写 2 值）；已修复（断点续传以 fundamental_ext 内容为准，删除误写 INSERT）；第二波 chain3 14:24 起，todo=3,993，~0.64 秒/只 ≈ 43 分钟。
+- 全量取数（~4,113 标的）排入部署后任务链；**全量完成（chain3，15:05，rc=0）**：**344,629 行 / 4,113 标的全覆盖**（done 集=fundamental_ext 内容自动续传）+ fundamental_audit 75,805 行；g5 营运效率按年非空率 0.93+。
+- **PIT 抽样（验收 9，多版本前 3 组）**：sh600028 20260331 两版本并存（ann=20260422 upd=0 无修正值 / ann=20260429 upd=1 扣非增速 29.2）——修正版在现生产表 `drop_duplicates("end_date")` 口径下必丢，实证保留价值；sh600069 20260630 ann=20260812(upd=1)/20260813(upd=0) 并存。`ann_date <= T` 定位由主键 `(symbol, report_date, ann_date, update_flag)` 保证。
+- L1 增量 A/B（验收 11）候选组与判据已先声明写入脚本注释，按「基线 vs +单组 IC/分箱 → DSR/PBO 校正」执行（独立大任务，数据已就绪）。
 
 ### 部署后处置：容器缺文件根因与补跑（2026-12-26）
 - **根因**：deploy_update.py 重建的镜像文件清单不含 `zt_events.py` 与 `research/_i41_fund_ext.py`，且 `/app/.env`（TUSHARE_TOKEN，gitignore）也不在镜像里 → 首个部署后任务链前两步 `Errno 2` 空跑（rc 被误记 0），nav 深补正常启动。
 - **处置（chain2，14:12）**：docker cp `zt_events.py`、`research/_i41_fund_ext.py` 进容器 + 从 `/app/data/zt_research/.env` 补 `/app/.env` → events 重建 rc=0（269,461 事件，is_st 一致率 100%）；fund_ext 首波崩溃（进度表）→ 修复上传后 chain3（14:24）重跑全量。
 - **遗留待办**：把 `zt_events.py` 加入 deploy_update.py 部署清单（或下次部署前确认），避免下次重建镜像后再次缺文件。
+- **二次撞车（20:13）**：数据管理页崩溃修复（见下）触发增量部署重建容器，恰逢原任务链收尾——nav 深补 740/989 被杀、goodwill/diag1/audit 三步 OCI setns 空跑（rc 被误记 0）。持久化卷无损；chain4（20:2x 起）续补 nav（stale 判定自动跳过已补）→ goodwill → diag1 → audit 重跑。
+- **页面崩溃修复（e5ea5f6）**：`etf_store.etf_ext_stats` 的 `SELECT COUNT(*)` 取值误写 `[0][0]`（fetchone 已是元组，[0] 即标量）→ 数据管理页整页 TypeError（6004635 引入，etf_ext_stats 无测试覆盖故 898 全绿漏网）。修复 + 新增 `TestEtfExtStatsNavRate` 回归用例（临时库 patch db.DB_PATH，nav_rate=0.5 断言）；全量 899 例 OK。容器内实测 nav_rate=0.8614/nav_bars=730,110；浏览器实测页面 0 错误渲染完整。第二次镜像清理：latest=175b6cc9f446 / rollback=72d09b0861bb，磁盘 8.0G。
 
 ### 5. daily_bar 按年 os/turn、is_st 一致率、商誉 NULL 归属 ✅
 - **os/turn 按年（stock）**：2016:81.8% / 2017:81.6% / 2018:81.5% / 2019:82.3% / 2020:81.9% / 2021:82.4% / 2022:81.5% / 2023:73.8% / 2024:100% / 2025:100% / 2026:100%（总率 85.25%）。审计口径为「按年报告」无硬门槛；2024 起全量，2016-2023 缺口为源端历史覆盖不足。
@@ -76,8 +79,9 @@
 - 审计与补数写者串行（超参循环已停 + 顺序执行）；未重建训练窗口镜像。
 
 ## 执行记录（回填）
-- commit / push：`6004635` → origin main ✅
-- deploy_update.py / 镜像清理：部署成功，healthy、8501=200 ✅；rollback=4a45437e，prune 后磁盘 8.0G 可用 ✅
-- 容器 healthy / 8501：✅（部署后任务链前两步缺文件问题见「部署后处置」，已 docker cp 补齐并重跑）
-- 后台任务：i41_task.log（原链：nav 深补 ~15h → 商誉/diag1 → audit 重跑）；i41_task2.log（chain2：events 重建 ✅）；i41_task3.log（chain3：fund_ext 全量 ⏳）
-- 遗留待办：deploy_update.py 部署清单补 `zt_events.py`
+- commit / push：`6004635`（#41 主体）、`2232043`（fund_ext 修复+报告回填）、`e5ea5f6`（页面崩溃修复+回归用例）→ origin main ✅
+- 全量测试：898 例 OK（6004635 侧）/ 899 例 OK（e5ea5f6 侧，skipped=1）✅
+- deploy_update.py：两次部署均成功（8501=200、healthy）✅；两次镜像清理：第一次 rollback=4a45437e、第二次 rollback=72d09b0861bb + latest=175b6cc9f446，磁盘 8.0G 可用 ✅
+- 数据管理页浏览器实测：数据资产状态卡片正常、0 个 error/Traceback ✅
+- 后台任务：i41_task.log（原链：nav 740/989 后被容器重建中断）、i41_task2.log（chain2：events 重建 ✅）、i41_task3.log（chain3：fund_ext 全量 ✅ 344,629 行）、i41_task4.log（chain4：nav 续补→goodwill→diag1→audit ⏳）
+- 遗留待办：deploy_update.py 部署清单补 `zt_events.py`；验收 11（L1 增量 A/B）数据已就绪待执行
