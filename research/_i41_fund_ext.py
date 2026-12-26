@@ -233,10 +233,8 @@ def run(limit: int = 0, sleep_s: float = 0.32, progress_every: int = 100):
         if progress_every and i % progress_every == 0:
             print(f"{i}/{len(todo)} ok={stats['ok']} rows={stats['rows']} "
                   f"耗时={time.time()-t0:.0f}s", flush=True)
-            c.execute("INSERT OR REPLACE INTO zt_backfill_progress "
-                      "VALUES ('fund_ext', ?)", (json.dumps(
-                          {"done": stats["ok"]}, ensure_ascii=False),))
-            c.commit()
+            # 断点续传以 fundamental_ext 内容为准（done 集来自表本身）,
+            # 不写 zt_backfill_progress（按标的的 6 列结构, 模型不匹配）
         time.sleep(sleep_s)
     c.close()
     print(json.dumps({"ok": stats["ok"], "rows": stats["rows"],
