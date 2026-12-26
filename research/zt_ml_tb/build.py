@@ -538,15 +538,18 @@ def _load_fund_ext():
     for col in _FUND_EXT_COLS:
         if col in t.columns:
             t[col] = pd.to_numeric(t[col], errors="coerce")
-    t = t.sort_values(["symbol", "ann_date", "report_date", "update_flag"],
+    _sort_keys = [k for k in ("symbol", "ann_date", "report_date", "update_flag")
+                  if k in t.columns]
+    t = t.sort_values(_sort_keys,
                       kind="stable").drop_duplicates(["symbol", "ann_date"],
                                                      keep="last")
     t["symbol"] = t["symbol"].astype(str)
     t["_day"] = t["ann_date"].astype(str).map(_norm8)
     t = t.drop(columns=[c for c in ("report_date", "ann_date", "update_flag")
                         if c in t.columns])
+    n_num = len([x for x in _FUND_EXT_COLS if x in names])
     print(f"  fundamental_ext: {len(t)} 行 / {t['symbol'].nunique()} 标的 "
-          f"({len(sel) - 1} 个数值源列)", flush=True)
+          f"({n_num}/{len(_FUND_EXT_COLS)} 个候选数值源列)", flush=True)
     return t
 
 
