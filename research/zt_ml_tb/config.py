@@ -325,10 +325,42 @@ FEATURES = (FEATURES_V1
             + (FEATURES_V3 if FEATSET == "v3" else [])
             + (FEATURES_V4 if FEATSET == "v4" else [])
             + (FEATURES_V5_EXTRA if FEATSET == "v5" else [])
-            + (FEATURES_V6_EXTRA if FEATSET == "v6" else [])
+            + (FEATURES_V6_EXTRA if FEATSET in ("v6", "v6i42") else [])
             + (FEATURES_V7_EXTRA if FEATSET == "v7_dyn" else [])
             + (FEATURES_V8_EXTRA if FEATSET == "v8_rel" else [])
             + (FEATURES_V9_EXTRA if FEATSET == "v9_ta" else []))
+
+# ---- issue #42 Step 2: fundamental_ext L1 增量 A/B 开关（研究态, 默认关闭）----
+# FUND_EXT: 逗号分隔的扩展财务字段组, 取值 ⊆ {g2, g1}; 空 = 完全关闭（默认,
+# 冠军链路零影响）。g2=盈利质量(q_dtprofit/profit_dedt/extra_item, 按组评估,
+# q_dtprofit 与 profit_dedt 高度同源不当独立因子计数), g1=单季精选(q_roe/
+# q_sales_qoq)。开启时 build 从研究库 fundamental_ext 按 ann_date PIT 合并,
+# 并做 T 日横截面秩标准化（原始金额禁止跨期直接入模, issue #42 Simpson 悖论）。
+# v6i42 = A/B 专用 featset（v6 财务特征 + 独立底座文件名, 不覆盖冠军 v6 底座）。
+FUND_EXT = os.environ.get("ZT_ML_FUND_EXT", "").strip().lower()
+FEATURES_FUND_EXT = {
+    "g2": ["fun_q_dtprofit", "fun_profit_dedt", "fun_extra_item"],
+    "g1": ["fun_q_roe", "fun_q_sales_qoq"],
+}
+_FUND_EXT_GROUPS = [g for g in FUND_EXT.replace(" ", "").split(",") if g]
+if _FUND_EXT_GROUPS:
+    _bad = [g for g in _FUND_EXT_GROUPS if g not in FEATURES_FUND_EXT]
+    if _bad:
+        raise ValueError(f"ZT_ML_FUND_EXT 非法组 {_bad}, 可选 "
+                         f"{sorted(FEATURES_FUND_EXT)} 或留空")
+    FEATURES = FEATURES + [f for g in _FUND_EXT_GROUPS
+                           for f in FEATURES_FUND_EXT[g]
+                           if f not in FEATURES]
+# FEATURE_SUBSET: 训练特征列子集（逗号分隔）, 供多臂共享同一底座 parquet 时
+# 按臂裁剪 FEATURES（底座 feature_cols 须为超集, build._read_base_verified 校验）。
+# 默认空 = 用全部组合特征, 行为与改前一致。
+FEATURE_SUBSET = os.environ.get("ZT_ML_FEATURE_SUBSET", "").strip()
+if FEATURE_SUBSET:
+    _req = {x.strip() for x in FEATURE_SUBSET.split(",") if x.strip()}
+    _miss = sorted(_req - set(FEATURES))
+    if _miss:
+        raise RuntimeError(f"ZT_ML_FEATURE_SUBSET 含未组合特征 {_miss}")
+    FEATURES = [f for f in FEATURES if f in _req]
 
 # ---- issue #37 P1: Optuna val 段超参搜索（独立实验臂, 默认 0=关闭）----
 # 只搜模型超参, 固定 objective/metric/max_bin/seed/deterministic 与标签配置;

@@ -502,6 +502,81 @@ def _merge_fundamentals(df, fund):
     return df
 
 
+# issue #42 Step 2: fundamental_ext 候选字段（WorkBuddy 只读筛选收缩后的 5 个;
+# 其余 27 列留痕不进 A/B）。g2 与 g1 的组划分见 config.FEATURES_FUND_EXT。
+_FUND_EXT_COLS = ["q_dtprofit", "profit_dedt", "extra_item",
+                  "q_roe", "q_sales_qoq"]
+
+
+def _load_fund_ext():
+    """issue #42 Step 2: 读研究库 fundamental_ext（只取 5 个候选字段）。
+
+    PIT 口径与生产 _load_fundamentals 一致: ann_date 为空的行丢弃; 同一
+    (symbol, ann_date) 取 report_date 最新一期（更正公告以更晚 ann_date 的新行
+    生效, _ffill_spread 前向填充后 T 日取「T 日可见的最新修正版」）。
+    表不存在/源列缺失 → 优雅跳过返回空帧（覆盖率如实为 0, 不报错）。"""
+    cols = ["symbol", "report_date", "ann_date", "update_flag"] + _FUND_EXT_COLS
+    empty = pd.DataFrame({c: pd.Series(dtype="object") for c in cols})
+    try:
+        c = conn()
+        try:
+            names = {r[1] for r in
+                     c.execute("PRAGMA table_info(fundamental_ext)").fetchall()}
+            if not names:
+                print("  fundamental_ext 表不存在 → 扩展财务特征全 NaN", flush=True)
+                return empty
+            sel = [x for x in cols if x in names]
+            t = pd.read_sql(
+                f"SELECT {','.join(sel)} FROM fundamental_ext "
+                f"WHERE ann_date IS NOT NULL", c)
+        finally:
+            c.close()
+    except Exception as e:
+        print(f"  fundamental_ext 读取失败 → 扩展财务特征全 NaN: {e}", flush=True)
+        return empty
+    t = t.dropna(subset=["symbol"])
+    for col in _FUND_EXT_COLS:
+        if col in t.columns:
+            t[col] = pd.to_numeric(t[col], errors="coerce")
+    t = t.sort_values(["symbol", "ann_date", "report_date", "update_flag"],
+                      kind="stable").drop_duplicates(["symbol", "ann_date"],
+                                                     keep="last")
+    t["symbol"] = t["symbol"].astype(str)
+    t["_day"] = t["ann_date"].astype(str).map(_norm8)
+    t = t.drop(columns=[c for c in ("report_date", "ann_date", "update_flag")
+                        if c in t.columns])
+    print(f"  fundamental_ext: {len(t)} 行 / {t['symbol'].nunique()} 标的 "
+          f"({len(sel) - 1} 个数值源列)", flush=True)
+    return t
+
+
+def _merge_fund_ext(df, ext):
+    """issue #42 Step 2: fundamental_ext 合并到行情主表 + T 日横截面秩标准化。
+
+    - PIT 对齐与 _merge_fundamentals 同一口径: (symbol, ann_date) 粒度
+      _ffill_spread 前向填充, ann_date <= T 才可见;
+    - 横截面秩标准化: 全部新字段统一 rank(pct=True) − 0.5。原始金额
+      （q_dtprofit/profit_dedt/extra_item）跨年尺度混杂会造成 Simpson 悖论
+      （WorkBuddy 只读筛选实证: 年度 RankIC 为正但全样本五分位均值单调下降）,
+      禁止跨期直接入模; 秩变换对覆盖率差异天然稳健, NaN 原样保留由
+      LightGBM 原生处理;
+    - 源列缺失（空帧/表缺列）→ 目标列全 NaN, 优雅跳过。
+    """
+    m = {src: "fun_" + src for src in _FUND_EXT_COLS if src in ext.columns}
+    missing = ["fun_" + s for s in _FUND_EXT_COLS if s not in m]
+    if missing:
+        for dst in missing:
+            df[dst] = np.nan
+    if not m:
+        print("  fundamental_ext 无可用源列 → 扩展财务特征全 NaN", flush=True)
+        return df
+    df = _ffill_spread(df, ext, m)
+    for dst in m.values():
+        df[dst] = (df[dst].groupby(df["date"]).rank(pct=True)
+                   .astype("float32") - 0.5)
+    return df
+
+
 def _fin_risk_flags(df):
     """issue #18 改动二: 财务排雷标记（只标记, 不删行; 判据阈值见 config）。
 
@@ -665,7 +740,11 @@ def _db_fingerprint() -> dict:
         c = conn()
         try:
             fp = {}
-            for t, dc in _FP_TABLES:
+            # issue #42: FUND_EXT 开启时底座依赖 fundamental_ext, 一并锚定
+            tables = _FP_TABLES
+            if config.FUND_EXT:
+                tables += (("fundamental_ext", "ann_date"),)
+            for t, dc in tables:
                 if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                              "AND name=?", (t,)).fetchone() is None:
                     continue
@@ -763,8 +842,12 @@ def _read_base_verified():
     if str(bm.get("featset")) != FEATSET:
         raise RuntimeError(f"底座 featset={bm.get('featset')} ≠ 当前 {FEATSET}, "
                            f"请重跑 build --stage=feat")
-    if list(bm.get("feature_cols") or []) != list(FEATURES):
-        raise RuntimeError("特征列清单与底座 meta 不一致, 请重跑 build --stage=feat")
+    if list(bm.get("feature_cols") or []) != list(FEATURES) \
+            and not set(FEATURES) <= set(bm.get("feature_cols") or []):
+        # issue #42: 允许「当前 FEATURES ⊆ 底座 feature_cols」——多臂共享同一
+        # 底座时按 FEATURE_SUBSET 裁剪训练特征; 要求的列底座必须全有。
+        raise RuntimeError("特征列清单与底座 meta 不一致(须为底座特征子集), "
+                           "请重跑 build --stage=feat")
     if bm.get("fingerprint") != _db_fingerprint():
         raise RuntimeError("源库指纹变化, 底座失效, 请重跑 build --stage=feat")
     print("读特征底座（不触源库, issue #30 拆层）...", flush=True)
@@ -894,7 +977,7 @@ def _compute_features():
     fund = None
     # issue #18: 财报链路按需加载 —— v6/v7_dyn/v8_rel 特征、财务排雷(FIN_RISK)、
     # 行业 rank 目标(industry_rank)、行业中性化(NEUTRAL=industry/both)都需要
-    if (FEATSET in ("v6", "v7_dyn", "v8_rel") or FIN_RISK
+    if (FEATSET in ("v6", "v7_dyn", "v8_rel") or FEATSET == "v6i42" or FIN_RISK
             or TARGET_MODE == "industry_rank"
             or NEUTRAL in ("industry", "both")):
         print("读取财报数据（生产 fundamental, ann_date PIT）...", flush=True)
@@ -927,6 +1010,10 @@ def _compute_features():
         print("合并财报数据（ann_date PIT 对齐, issue #16）...", flush=True)
         df = _merge_fundamentals(df, fund)
         del fund
+    if config.FUND_EXT:
+        print("合并 fundamental_ext（研究库, ann_date PIT + 横截面秩标准化, "
+              "issue #42）...", flush=True)
+        df = _merge_fund_ext(df, _load_fund_ext())
 
 
     df["is_one_price"] = pd.to_numeric(df["is_one_price"], errors="coerce").fillna(0)
@@ -1151,11 +1238,20 @@ def _build_impl(stage="all"):
         print("事件特征覆盖率（非空率, 全空即事件链路未通）:", flush=True)
         for col in ev_cols:
             print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
-    if FEATSET == "v6":
+    if FEATSET in ("v6", "v6i42"):
         # issue #16: 财报特征非空率必须显式输出, 禁止静默全空
         print("财报特征覆盖率（非空率, 全空即财报链路未通）:", flush=True)
         for col in FEATURES_V6_EXTRA:
             print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}", flush=True)
+    if config.FUND_EXT:
+        # issue #42: 扩展财务特征覆盖率显式输出（秩标准化后 NaN 即无数据）
+        print("fund_ext 特征覆盖率（非空率, 全空即 fundamental_ext 链路未通）:",
+              flush=True)
+        for col in config.FEATURES_FUND_EXT.get("g2", []) \
+                + config.FEATURES_FUND_EXT.get("g1", []):
+            if col in df.columns:
+                print(f"  {col}: {float(df.loc[mask, col].notna().mean()):.2%}",
+                      flush=True)
     if FEATSET == "v7_dyn":
         # issue #18: 动态因子非空率显式输出, 禁止静默全空
         print("v7 动态因子覆盖率（非空率, 全空即链路未通）:", flush=True)
