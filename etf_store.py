@@ -459,7 +459,7 @@ def etf_ext_stats() -> dict:
         "WHERE shares IS NOT NULL")
     nav_n, nav_last = q(
         "SELECT COUNT(*), MAX(date) FROM etf_share_daily WHERE nav IS NOT NULL")
-    nav_tot = q("SELECT COUNT(*) FROM etf_share_daily")[0][0]
+    nav_tot = q("SELECT COUNT(*) FROM etf_share_daily")[0]
     meta_n = q("SELECT COUNT(*) FROM etf_meta")[0]
     conn.close()
     return {"meta_symbols": meta_n or 0,

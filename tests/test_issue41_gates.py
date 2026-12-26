@@ -2,6 +2,7 @@
 """issue #41: 成本换手门禁 + 异口径费率拒绝 + DSR 排名过滤 + nav 分页修复"""
 import sys
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -124,6 +125,38 @@ class TestNavPagination(unittest.TestCase):
             rows = es.fetch_nav_history("159915", "2020-01-01", "2026-12-26")
         # 第 2 页空行兜底退出, 不死循环
         self.assertEqual(len(rows), 1)
+
+
+class TestEtfExtStatsNavRate(unittest.TestCase):
+    """回归: 6004635 曾把 COUNT(*) 取值写成 [0][0] → 'int' object is not
+    subscriptable, 数据管理页整页崩溃（etf_ext_stats 无库交互测试漏网）。"""
+
+    def test_nav_rate_and_no_crash(self):
+        import sqlite3
+        import db
+        from etf_store import etf_ext_stats
+        tmp = tempfile.mkdtemp()
+        p = os.path.join(tmp, "stock.db")
+        conn = sqlite3.connect(p)
+        conn.executescript("""
+        CREATE TABLE etf_quote_ext(symbol TEXT, date TEXT);
+        CREATE TABLE etf_capital(symbol TEXT, date TEXT);
+        CREATE TABLE etf_margin(date TEXT);
+        CREATE TABLE etf_market_flow(date TEXT);
+        CREATE TABLE etf_share_daily(symbol TEXT, date TEXT, shares REAL, nav REAL);
+        CREATE TABLE etf_meta(symbol TEXT);
+        INSERT INTO etf_share_daily VALUES
+            ('sh510050','2026-01-05',1.0,2.5),
+            ('sh510050','2026-01-06',1.0,2.6),
+            ('sh510300','2026-01-05',1.0,NULL),
+            ('sh510300','2026-01-06',1.0,NULL);
+        """)
+        conn.commit()
+        conn.close()
+        with mock.patch.object(db, "DB_PATH", p):
+            s = etf_ext_stats()
+        self.assertEqual(s["nav_bars"], 2)
+        self.assertEqual(s["nav_rate"], 0.5)
 
 
 if __name__ == "__main__":
