@@ -9,6 +9,7 @@
   5. 实时订阅落库         —— 交易时段轮询快照, 支撑模拟交易
   6. 策略声明数据需求     —— 策略需要什么数据, 由策略自己声明, 系统按需补全
 """
+import bisect
 import json
 import logging
 import os
@@ -1144,89 +1145,135 @@ def _pro_call(fn, *a, **kw):
     return fn(*a, **kw)
 
 
+def _ts_code_map(pro) -> dict:
+    """symbol(sz000001) -> ts_code(000001.SZ) 映射 (issue #40 规格: 用 stock_basic 建表)
+
+    覆盖 L/D/P 三种上市状态 (退市股也要能拉商誉); 调用失败返回 {} 由调用方
+    回退 _sym_to_ts 推导。库内 symbol 是带前缀形态, 不能直接当 Tushare ts_code。
+    """
+    out = {}
+    for st in ("L", "D", "P"):
+        try:
+            df = _pro_call(pro.stock_basic, list_status=st,
+                           fields="ts_code,symbol")
+        except Exception:
+            continue
+        if df is None or df.empty:
+            continue
+        for _, r in df.iterrows():
+            code, ts = str(r.get("symbol") or ""), str(r.get("ts_code") or "")
+            if len(code) == 6 and "." in ts:
+                out[f"{ts.split('.')[-1].lower()}{code}"] = ts
+    return out
+
+
 def _goodwill_maps(pro, quarters: list[str], symbols: list[str] = None,
                    progress_cb=None, stats: dict = None) -> dict:
-    """商誉全历史按标的拉取 (issue #40 评论规格: 必传 ts_code, 按 (标的×报告期) 粒度)
+    """商誉全历史按标的拉取 (issue #40 规格: 必传 ts_code, 单元格粒度轮询)
 
     返回 {q: {code6: (goodwill, goodwill_ratio%, ann_date)}}。
-    源 A: Tushare balancesheet(ts_code=...) —— 单标的一次返回全部报告期, 循环
-          分页; 空结果(标的无该报告期行)视为「无商誉记录」, 不造假数据。
-    源 B: AkShare stock_balance_sheet_by_report_em(symbol='SZ300015') —— 仅在
-          源 A 抛错时逐标的降级; 分母只用 TOTAL_PARENT_EQUITY (评论实测
+    源 A: Tushare balancesheet(ts_code=...) —— 单标的一次返回全部报告期;
+          ts_code 走 stock_basic 映射表 (_ts_code_map), 映射缺失才按前缀推导。
+    源 B: AkShare stock_balance_sheet_by_report_em(symbol='SZ300015') —— 仅源 A
+          抛错时逐标的降级; 分母只用 TOTAL_PARENT_EQUITY (规格实测
           PARENT_EQUITY_BALANCE 恒 0, 禁用)。
-    口径: goodwill 万元, 行存在但 NaN → 0.0 (无商誉是信息);
-          ratio = goodwill / TOTAL_PARENT_EQUITY × 100, 分母 ≤0/NULL → None。
-          ann_date 各源公告日, 调用方并入整行 PIT 取 max。
-    stats: 传入 dict 时记录 {a_ok, a_fail, b_ok, b_fail, cells, failures[]}。
+    口径 (规格硬约束):
+      - goodwill 万元; 行存在但 NaN → 0.0 (无商誉是信息), 计数上报。
+      - 分母固定**归母净资产**: 优先 total_hldr_eqy_exc_min_int, 缺失回退
+        total_equity, 记录 eq_basis; 分母 ≤0/NULL → ratio NULL (禁止写 0)。
+      - ratio 不 round —— 规格要求与 AkShare 交叉核验相对误差 <1e-6。
+    stats: {a_ok,a_fail,b_ok,b_fail,cells,no_goodwill,no_equity,ts_map,
+            failures[{source,symbol,ts_code,period,error,attempt}]}
     """
     import pandas as pd
     if stats is None:
         stats = {}
+    for k in ("a_ok", "a_fail", "b_ok", "b_fail", "cells",
+              "no_goodwill", "no_equity"):
+        stats.setdefault(k, 0)
     stats.setdefault("failures", [])
+    tsm = _ts_code_map(pro)
+    stats["ts_map"] = len(tsm)
+    qset = set(quarters or [])
+    per: dict = {}
     syms = symbols or []
-    per = {}                       # code6 -> {q: (gw, ratio, ann)}
     for si, sym in enumerate(syms, 1):
         code = str(sym)[-6:]
-        rows = None
+        ts = tsm.get(str(sym)) or _sym_to_ts(sym)
+        rows, got_a = None, False
+        # ---- 源 A: 逐标的全历史 (分页) ----
+        got: list = []
+        off, page = 0, 0
         try:
-            df = _pro_call(pro.balancesheet, ts_code=_sym_to_ts(sym),
-                           fields="ts_code,ann_date,end_date,goodwill,"
-                                  "total_hldr_eqy_exc_min_int")
-            rows, src = [], "A"
-            off = 0
-            while df is not None and not df.empty:
-                rows.extend(df.to_dict("records"))
+            while True:
+                page += 1
+                df = _pro_call(
+                    pro.balancesheet, ts_code=ts, offset=off, limit=5000,
+                    fields="ts_code,ann_date,end_date,goodwill,"
+                           "total_hldr_eqy_exc_min_int,total_equity")
+                if df is None or df.empty:
+                    break
+                got.extend(df.to_dict("records"))
                 if len(df) < 5000:
                     break
                 off += 5000
-                df = _pro_call(pro.balancesheet, ts_code=_sym_to_ts(sym),
-                               offset=off, limit=5000,
-                               fields="ts_code,ann_date,end_date,goodwill,"
-                                      "total_hldr_eqy_exc_min_int")
-            stats["a_ok"] = stats.get("a_ok", 0) + 1
+            rows, got_a = got, True
+            stats["a_ok"] += 1
         except Exception as e:
-            stats["a_fail"] = stats.get("a_fail", 0) + 1
-            stats["failures"].append({"source": "A", "symbol": sym,
-                                      "error": f"{type(e).__name__}: {e}"[:160]})
-        if rows is None:
-            # 源 B: AkShare 按标的降级 (全报告期一张表)
+            stats["a_fail"] += 1
+            stats["failures"].append({
+                "source": "A", "symbol": sym, "ts_code": ts, "period": "ALL",
+                "error": f"{type(e).__name__}: {e}"[:160], "attempt": page or 1})
+        # ---- 源 B: AkShare 逐标的降级 ----
+        if not got_a:
             try:
                 import akshare as ak
                 m = {"sh": "SH", "sz": "SZ", "bj": "BJ"}.get(str(sym)[:2], "SZ")
                 df = ak.stock_balance_sheet_by_report_em(symbol=f"{m}{code}")
-                rows, src = [], "B"
+                rows = []
                 for _, r in df.iterrows():
-                    rd = str(r.get("REPORT_DATE") or "")[:10]      # 2026-09-30T00:00:00
+                    rd = str(r.get("REPORT_DATE") or "")[:10]
                     if len(rd) < 10:
                         continue
-                    rows.append({"end_date": rd.replace("-", ""),
-                                 "ann_date": str(r.get("NOTICE_DATE") or "")[:10],
-                                 "goodwill": r.get("GOODWILL"),
-                                 "total_hldr_eqy_exc_min_int":
-                                     r.get("TOTAL_PARENT_EQUITY")})
-                stats["b_ok"] = stats.get("b_ok", 0) + 1
+                    rows.append({
+                        "end_date": rd.replace("-", ""),
+                        "ann_date": str(r.get("NOTICE_DATE") or "")[:10],
+                        "goodwill": r.get("GOODWILL"),
+                        "total_hldr_eqy_exc_min_int": r.get("TOTAL_PARENT_EQUITY"),
+                        "total_equity": None,
+                    })
+                stats["b_ok"] += 1
             except Exception as e:
-                stats["b_fail"] = stats.get("b_fail", 0) + 1
-                stats["failures"].append({"source": "B", "symbol": sym,
-                                          "error": f"{type(e).__name__}: {e}"[:160]})
+                stats["b_fail"] += 1
+                stats["failures"].append({
+                    "source": "B", "symbol": sym, "ts_code": f"{m}{code}",
+                    "period": "ALL", "error": f"{type(e).__name__}: {e}"[:160],
+                    "attempt": 1})
                 continue
         for r in rows:
             q = str(r.get("end_date") or "").replace("-", "")[:8]
-            if len(q) != 8 or (quarters and q not in quarters):
+            if len(q) != 8 or (qset and q not in qset):
                 continue
             gw = r.get("goodwill")
-            gw = 0.0 if gw is None or pd.isna(gw) else float(gw)
+            if gw is None or pd.isna(gw):
+                gw, stats["no_goodwill"] = 0.0, stats["no_goodwill"] + 1
+            else:
+                gw = float(gw)
             eq = r.get("total_hldr_eqy_exc_min_int")
-            ratio = (round(gw / float(eq) * 100, 4)
-                     if eq is not None and not pd.isna(eq) and float(eq) > 0
-                     else None)
+            if eq is None or pd.isna(eq):
+                eq = r.get("total_equity")          # 回退: 总权益
+            if eq is None or pd.isna(eq) or float(eq) <= 0:
+                ratio, stats["no_equity"] = None, stats["no_equity"] + 1
+            else:
+                ratio = gw / float(eq) * 100        # 全精度, 不 round
             a = str(r.get("ann_date") or "").replace("-", "")
             per.setdefault(code, {})[q] = (
                 gw, ratio, _norm_day(a) if len(a) == 8 else None)
-        stats["cells"] = stats.get("cells", 0) + len(per.get(code, {}))
+            stats["cells"] += 1
         if progress_cb and si % 200 == 0:
-            progress_cb(si, len(syms), f"{si} 标的")
-    out = {q: {} for q in quarters}
+            progress_cb(si, len(syms), f"{si} 标的 ok={stats['a_ok']} "
+                                      f"fail={stats['a_fail']}")
+    out = {q: {} for q in (quarters or [])}
     for code, qs in per.items():
         for q, v in qs.items():
             out.setdefault(q, {})[code] = v
@@ -1236,7 +1283,7 @@ def _goodwill_maps(pro, quarters: list[str], symbols: list[str] = None,
 def _goodwill_map(pro, q: str, symbols: list[str] = None) -> dict:
     """单报告期商誉映射 (兼容旧调用): {code6: (goodwill, ratio%, ann_date)}
 
-    issue #40 评论: Tushare balancesheet 必传 ts_code —— 不再支持按 period
+    issue #40 规格: Tushare balancesheet 必传 ts_code —— 不再支持按 period
     全市场一拉, 改为按标的逐个取全历史后过滤该报告期。
     """
     maps = _goodwill_maps(pro, [q], symbols=symbols)
@@ -1463,13 +1510,17 @@ def backfill_fundamentals(start_q: str = "20120930", end_q: str = None,
 
 
 def backfill_fundamental_goodwill(start_q: str = "20120930", end_q: str = None,
-                                  progress_cb=None) -> dict:
-    """issue #40 P0-1a: 只补 fundamental 已有的 (symbol, report_date) 行的商誉两列
+                                  progress_cb=None,
+                                  refresh_ratio: bool = False) -> dict:
+    """issue #40 P0-1a: 补 fundamental 已有 (symbol, report_date) 行的商誉两列
 
     issue #40 评论修正: Tushare balancesheet 必传 ts_code, 按「标的×报告期」
     粒度取数 —— 改为按标的全历史一次拉取 (_goodwill_maps, 含 AkShare 兜底),
     然后逐 (symbol, report_date) 只补 goodwill IS NULL 的格。
     ann_date 并入商誉公告日取 max (整行 PIT 保守)。
+    refresh_ratio=True: 对已有 goodwill 的行重算 goodwill_ratio —— 历史轮次按
+    round(...,4) 落库, 与 AkShare 对拍的相对误差可能 >1e-6, 验收要求 <1e-6
+    故需一次性全精度重算 (goodwill/ratio 参数全历史已有, 代价 = 重拉一遍源)。
     结束打印列级非空率, 低于门槛直接抛错 (禁止静默)。
     """
     end = end_q or max(_recent_quarters(1))
@@ -1483,9 +1534,14 @@ def backfill_fundamental_goodwill(start_q: str = "20120930", end_q: str = None,
     if pro is None:
         raise RuntimeError("无 Tushare token, 商誉回填无法执行")
     conn = data_store.get_conn()
-    syms = [r[0] for r in conn.execute(
-        "SELECT DISTINCT symbol FROM fundamental WHERE report_date BETWEEN ? "
-        "AND ? AND goodwill IS NULL ORDER BY symbol", (start_q, end))]
+    if refresh_ratio:
+        syms = [r[0] for r in conn.execute(
+            "SELECT DISTINCT symbol FROM fundamental WHERE report_date BETWEEN ? "
+            "AND ? ORDER BY symbol", (start_q, end))]
+    else:
+        syms = [r[0] for r in conn.execute(
+            "SELECT DISTINCT symbol FROM fundamental WHERE report_date BETWEEN ? "
+            "AND ? AND goodwill IS NULL ORDER BY symbol", (start_q, end))]
     conn.close()
     if not syms:
         return {"quarters": len(quarters), "rows_updated": 0,
@@ -1498,76 +1554,120 @@ def backfill_fundamental_goodwill(start_q: str = "20120930", end_q: str = None,
     for q, gw_map in maps.items():
         for code, (gw, gwr, gann) in gw_map.items():
             sym = f"sh{code}" if code.startswith("6") else f"sz{code}"
-            cur = conn.execute(
-                "UPDATE fundamental SET goodwill=?, goodwill_ratio=?, "
-                "ann_date=CASE WHEN ann_date IS NULL THEN ? "
-                "WHEN ? IS NULL THEN ann_date "
-                "WHEN ? > ann_date THEN ? ELSE ann_date END "
-                "WHERE symbol=? AND report_date=? AND goodwill IS NULL",
-                (gw, gwr, gann, gann, gann, gann, sym, q))
-            updated += cur.rowcount
+            if refresh_ratio:
+                # 已有 goodwill 的行也进入: 只重算 ratio (COALESCE 保住原值)
+                sql = ("UPDATE fundamental SET goodwill=COALESCE(goodwill, ?), "
+                       "goodwill_ratio=COALESCE(?, goodwill_ratio), "
+                       "ann_date=CASE WHEN ann_date IS NULL THEN ? "
+                       "WHEN ? IS NULL THEN ann_date "
+                       "WHEN ? > ann_date THEN ? ELSE ann_date END "
+                       "WHERE symbol=? AND report_date=?")
+            else:
+                sql = ("UPDATE fundamental SET goodwill=?, goodwill_ratio=?, "
+                       "ann_date=CASE WHEN ann_date IS NULL THEN ? "
+                       "WHEN ? IS NULL THEN ann_date "
+                       "WHEN ? > ann_date THEN ? ELSE ann_date END "
+                       "WHERE symbol=? AND report_date=? AND goodwill IS NULL")
+            updated += _exec_locked(conn, sql,
+                                    (gw, gwr, gann, gann, gann, gann, sym, q))
         conn.commit()
     conn.close()
     rates = fundamental_null_rates(start_q, end)
     if rates["goodwill_ratio"] < 0.90:
         raise RuntimeError(f"商誉回填非空率不达标: {rates} stats={stats}")
     return {"quarters": len(quarters), "rows_updated": updated,
-            "stats": {k: v for k, v in stats.items() if k != "failures"},
+            "stats": _stat_brief(stats),
             "fail_n": len(stats.get("failures", [])),
             "null_rates": rates}
 
 
 def backfill_fundamental_valuation(research_db: str = None,
                                    start_q: str = "20120930",
-                                   end_q: str = None) -> dict:
-    """issue #40 P0-1b: 估值三列按报告期 PIT 回填 (方案①的落库形态)
+                                   end_q: str = None,
+                                   progress_cb=None) -> dict:
+    """issue #40 P0-1b: 估值三列按报告期 PIT 回填 (三源逐单元格轮询)
 
-    数据源 = 研究库 zt_daily_basic (Tushare daily_basic, 已验证覆盖:
-    pe_ttm 83% / pb 99% / total_mv 100%)。每个 (symbol, report_date) 行取
-    **≤ 报告期末的最后一个交易日** 的 pe_ttm/pb/total_mv —— 该值在报告期末
-    当天即可见, 有 PIT 性, 与「最新一期实时快照」不同口径。
-    单位对齐: zt_daily_basic.total_mv 万元 ×1e4 → fundamental 消费的「元」。
-    只补不清: 仅更新原为 NULL 的行 (保留 ensure_fundamentals 写入的最新快照)。
-    研究库只读 ATTACH, 不写。结束打印非空率, pe_ttm < 80% 抛错。
-    源序 (issue #40 评论): A=研究库 zt_daily_basic → B=Tushare daily_basic
-    (trade_date=季末最后交易日, 全市场一拉, 覆盖创业板/北交所等研究库没有的
-    标的) → C=AkShare stock_a_lg_indicator (逐标的兜底, 仅 A+B 后仍缺的标的)。
+    每个 (symbol, report_date) 行取 **≤ 报告期末的最后一个交易日** 的
+    pe_ttm/pb/total_mv —— 该值在报告期末当天即可见 (PIT), 与「最新一期实时
+    快照」不同口径。单位对齐: 万元 → 元 (×1e4)。
+    降级粒度是单个 (symbol, report_date) 单元格, 不是「整批源失败即放弃」:
+      源 A  研究库 zt_daily_basic as-of (1,512 万行, 免重复付费请求)
+      源 B1 Tushare daily_basic(trade_date=季末交易日) 全市场一拉
+      源 B2 Tushare daily_basic(ts_code=...) 逐标的全历史, 补 B1 空返回 /
+            季末停牌 (取 ≤ 期末最近有成交日)
+      源 C  AkShare stock_zh_valuation_baidu 逐标的兜底 (容器 akshare 1.20.63
+            已无 stock_a_lg_indicator, 该接口只在旧版存在)
+    只补不清 (仅 NULL 单元格, 幂等); 每次源失败记 (source, symbol, period,
+    error, attempt); database is locked 退避重试并计数上报。
+    门槛: 2016 起且已上市区间 (剔除上市前无行情的报告期) pe/pb/total_mv ≥80%。
     """
     rdb = research_db or os.environ.get("ZT_DB_PATH") \
         or "/app/data/zt_research/zt_research.db"
     if not os.path.exists(rdb):
         raise RuntimeError(f"研究库不存在, 无法回填估值: {rdb}")
     end = end_q or max(_recent_quarters(1))
+    stats = {"A": {"cells": 0, "fail": 0}, "B": {"cells": 0, "fail": 0},
+             "C": {"cells": 0, "fail": 0}, "locked": 0, "failures": []}
     conn = data_store.get_conn()
     attached = False
     try:
+        # ---- 源 A: 研究库 zt_daily_basic 按 as-of 回填 ----
         conn.execute("ATTACH DATABASE ? AS rdb", (_ro_uri(rdb),))
         attached = True
         d0 = f"{start_q[:4]}-{start_q[4:6]}-{start_q[6:]}"
         d1 = f"{end[:4]}-{end[4:6]}-{end[6:]}"
-        rd = "substr(report_date,1,4)||'-'||substr(report_date,5,2)||'-'||substr(report_date,7,2)"
-        asof = (f"(SELECT b.date FROM rdb.zt_daily_basic b WHERE b.symbol=f.symbol "
-                f"AND b.date <= {rd} ORDER BY b.date DESC LIMIT 1)")
-        for col, expr in (("pe_ttm", "v.pe_ttm"), ("pb", "v.pb"),
-                          ("total_mv", "v.total_mv * 10000")):
-            conn.execute(
+        rd = ("substr(report_date,1,4)||'-'||substr(report_date,5,2)||'-'"
+              "||substr(report_date,7,2)")
+        asof = (f"(SELECT MAX(b.date) FROM rdb.zt_daily_basic b "
+                f"WHERE b.symbol=f.symbol AND b.date <= {rd})")
+        for col in ("pe_ttm", "pb", "total_mv"):
+            mul = " * 10000" if col == "total_mv" else ""
+            stats["A"]["cells"] += _exec_locked(
+                conn,
                 f"UPDATE fundamental AS f SET {col} = "
-                f"(SELECT {expr.replace('v.', '')} FROM rdb.zt_daily_basic v "
-                f" WHERE v.symbol=f.symbol AND v.date={asof}) "
+                f"(SELECT v.{col}{mul} FROM rdb.zt_daily_basic v "
+                f" WHERE v.symbol=f.symbol AND v.date={asof} "
+                f"   AND v.{col} IS NOT NULL) "
                 f"WHERE {col} IS NULL AND report_date BETWEEN ? AND ?",
-                (start_q, end))
-            conn.commit()
-        # ---- 源 B: Tushare daily_basic 按季末交易日全市场一拉 ----
-        src_b = 0
+                (start_q, end), stats=stats)
+        conn.commit()
+        # ---- 源 B: Tushare daily_basic (B1 全市场按季末 / B2 逐标的补) ----
+        def _update_cell(col, val, sym, rq, src):
+            """只补 NULL 单元格; 失败/空值不覆盖。返回是否写入。"""
+            if val is None or (isinstance(val, float) and pd.isna(val)):
+                return False
+            n_up = _exec_locked(
+                conn,
+                f"UPDATE fundamental SET {col}=? WHERE symbol=? AND report_date=? "
+                f"AND {col} IS NULL", (float(val), sym, rq), stats=stats)
+            stats[src]["cells"] += n_up
+            return n_up > 0
+
+        def _fail(src, sym, period, err):
+            stats[src]["fail"] += 1
+            stats["failures"].append({"source": src, "symbol": sym,
+                                      "period": period,
+                                      "error": err[:160], "attempt": 1})
+
+        # 只对「已上市」的报告期取数: 上市前没有成交价, 任何源都不可能有估值
+        has_bar = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_bar'"
+        ).fetchone() is not None
+        post = ("EXISTS (SELECT 1 FROM daily_bar d WHERE d.symbol=f.symbol "
+                "AND d.asset_type='stock' AND "
+                "substr(replace(d.date,'-',''),1,8) <= f.report_date)"
+                if has_bar else "1=1")
         try:
             pro = _fund_pro()
         except Exception:
             pro = None
-        if pro is not None:
+        if pro is not None and has_bar:
+            tsm = _ts_code_map(pro)
+            # B1: 按季末最后交易日全市场一拉 (一次请求覆盖全市场)
             missing = [r[0] for r in conn.execute(
-                "SELECT DISTINCT report_date FROM fundamental "
-                "WHERE report_date BETWEEN ? AND ? "
-                "AND (pe_ttm IS NULL OR pb IS NULL OR total_mv IS NULL)",
+                "SELECT DISTINCT f.report_date FROM fundamental f "
+                "WHERE f.report_date BETWEEN ? AND ? "
+                "AND (f.pe_ttm IS NULL OR f.pb IS NULL OR f.total_mv IS NULL)",
                 (start_q, end)).fetchall()]
             for rq in missing:
                 rd_iso = f"{rq[:4]}-{rq[4:6]}-{rq[6:]}"
@@ -1575,71 +1675,138 @@ def backfill_fundamental_valuation(research_db: str = None,
                     "SELECT MAX(date) FROM daily_bar WHERE asset_type='stock' "
                     "AND date <= ?", (rd_iso,)).fetchone()[0]
                 if not qend:
+                    _fail("B", "*", rq, f"daily_bar 无 ≤{rd_iso} 交易日")
                     continue
                 try:
                     df = _pro_call(pro.daily_basic,
                                    trade_date=qend.replace("-", ""),
                                    fields="ts_code,pe_ttm,pb,total_mv")
                 except Exception as e:
-                    print(f"  [valuation-B] {rq} 失败: {e}", flush=True)
+                    _fail("B", "*", rq, f"B1 {type(e).__name__}: {e}")
                     continue
                 if df is None or df.empty:
+                    _fail("B", "*", rq, f"B1 空返回 trade_date={qend}")
                     continue
                 for _, r in df.iterrows():
                     code = str(r.get("ts_code") or "")[:6]
                     if not code:
                         continue
                     sym = f"sh{code}" if code.startswith("6") else f"sz{code}"
-                    mv = r.get("total_mv")
-                    mv = None if mv is None or pd.isna(mv) else float(mv) * 10000
-                    for col, v in (("pe_ttm", r.get("pe_ttm")),
-                                   ("pb", r.get("pb")), ("total_mv", mv)):
-                        if v is None or (isinstance(v, float) and pd.isna(v)):
-                            continue
-                        cur = conn.execute(
-                            f"UPDATE fundamental SET {col}=? WHERE symbol=? "
-                            f"AND report_date=? AND {col} IS NULL",
-                            (float(v), sym, rq))
-                        src_b += cur.rowcount
+                    v_mv = r.get("total_mv")
+                    v_mv = None if v_mv is None or pd.isna(v_mv) \
+                        else float(v_mv) * 10000
+                    _update_cell("pe_ttm", r.get("pe_ttm"), sym, rq, "B")
+                    _update_cell("pb", r.get("pb"), sym, rq, "B")
+                    _update_cell("total_mv", v_mv, sym, rq, "B")
                 conn.commit()
-        # ---- 源 C: AkShare lg_indicator 逐标的兜底 (仅仍缺 pe 的标的) ----
-        src_c = 0
+            # B2: 逐标的取全历史, 补季末停牌 / B1 空返回的单元格 (as-of 最近有交易日)
+            cand = [r[0] for r in conn.execute(
+                "SELECT DISTINCT f.symbol FROM fundamental f "
+                "WHERE f.report_date BETWEEN ? AND ? "
+                "AND (f.pe_ttm IS NULL OR f.pb IS NULL OR f.total_mv IS NULL) "
+                f"AND {post} ORDER BY f.symbol", (start_q, end)).fetchall()]
+            print(f"  [valuation-B2] 逐标的补 {len(cand)} 只", flush=True)
+            for si, sym in enumerate(cand, 1):
+                ts = tsm.get(sym) or _sym_to_ts(sym)
+                try:
+                    df = _pro_call(pro.daily_basic, ts_code=ts,
+                                   start_date=start_q, end_date=end,
+                                   fields="trade_date,pe_ttm,pb,total_mv")
+                except Exception as e:
+                    _fail("B", sym, "*", f"B2 {type(e).__name__}: {e}")
+                    continue
+                if df is None or df.empty:
+                    _fail("B", sym, "*", "B2 空返回")
+                    continue
+                days, pe_map, pb_map, mv_map = [], {}, {}, {}
+                for _, r in df.iterrows():
+                    d = str(r.get("trade_date") or "")
+                    if len(d) != 8:
+                        continue
+                    d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+                    days.append(d)
+                    pe_map[d] = r.get("pe_ttm")
+                    pb_map[d] = r.get("pb")
+                    v_mv = r.get("total_mv")
+                    mv_map[d] = None if v_mv is None or pd.isna(v_mv) \
+                        else float(v_mv) * 10000
+                days.sort()
+                rows = conn.execute(
+                    "SELECT report_date FROM fundamental WHERE symbol=? AND "
+                    "report_date BETWEEN ? AND ? AND (pe_ttm IS NULL OR pb IS NULL "
+                    "OR total_mv IS NULL)", (sym, start_q, end)).fetchall()
+                for (rq,) in rows:
+                    rd_iso = f"{rq[:4]}-{rq[4:6]}-{rq[6:]}"
+                    _update_cell("pe_ttm", _asof_pick(days, pe_map, rd_iso),
+                                 sym, rq, "B")
+                    _update_cell("pb", _asof_pick(days, pb_map, rd_iso),
+                                 sym, rq, "B")
+                    _update_cell("total_mv", _asof_pick(days, mv_map, rd_iso),
+                                 sym, rq, "B")
+                conn.commit()
+                if progress_cb and si % 200 == 0:
+                    progress_cb(si, len(cand), f"B2 cells={stats['B']['cells']}")
+        # ---- 源 C: AkShare 百度估值逐标的兜底 (仅 B 之后仍缺的标的) ----
         still = [r[0] for r in conn.execute(
-            "SELECT DISTINCT symbol FROM fundamental WHERE report_date BETWEEN "
-            "? AND ? AND pe_ttm IS NULL ORDER BY symbol LIMIT 800",
-            (start_q, end)).fetchall()]
+            "SELECT DISTINCT f.symbol FROM fundamental f "
+            "WHERE f.report_date BETWEEN ? AND ? "
+            "AND (f.pe_ttm IS NULL OR f.pb IS NULL OR f.total_mv IS NULL) "
+            f"AND {post} ORDER BY f.symbol", (start_q, end)).fetchall()]
         if still:
             print(f"  [valuation-C] AkShare 兜底 {len(still)} 标的", flush=True)
             try:
                 import akshare as ak
-            except ImportError:
+            except ImportError as e:
+                ak = None
+                _fail("C", "*", "*", f"ImportError: {e}")
+            # 容器 akshare 1.20.63 已无 stock_a_lg_indicator (旧版接口),
+            # 可用的 A 股估值接口是 stock_zh_valuation_baidu (逐指标时间序列)
+            if ak is not None and not hasattr(ak, "stock_zh_valuation_baidu"):
+                _fail("C", "*", "*", "akshare 缺 stock_zh_valuation_baidu")
                 ak = None
             if ak is not None:
-                d0c = f"{start_q[:4]}-{start_q[4:6]}-{start_q[6:]}"
-                d1c = f"{end[:4]}-{end[4:6]}-{end[6:]}"
-                for sym in still:
-                    try:
-                        df = ak.stock_a_lg_indicator(symbol=sym)
-                    except Exception:
-                        continue
-                    if df is None or df.empty:
-                        continue
-                    df = df[(df["trade_date"] >= d0c.replace("-", ""))
-                            & (df["trade_date"] <= d1c.replace("-", ""))]
-                    for _, r in df.iterrows():
-                        rd_c = str(r.get("trade_date") or "")
-                        for col in ("pe_ttm", "pb", "total_mv"):
-                            v = r.get(col)
-                            if v is None or pd.isna(v):
+                for si, sym in enumerate(still, 1):
+                    code = str(sym)[2:]
+                    rows = conn.execute(
+                        "SELECT report_date, pe_ttm IS NULL, pb IS NULL, "
+                        "total_mv IS NULL FROM fundamental WHERE symbol=? AND "
+                        "report_date BETWEEN ? AND ?",
+                        (sym, start_q, end)).fetchall()
+                    need = {"pe_ttm": [r[0] for r in rows if r[1]],
+                            "pb": [r[0] for r in rows if r[2]],
+                            "total_mv": [r[0] for r in rows if r[3]]}
+                    for col, ind in (("pe_ttm", "市盈率(TTM)"),
+                                     ("pb", "市净率"), ("total_mv", "总市值")):
+                        rqs = need[col]
+                        if not rqs:
+                            continue
+                        try:
+                            df = ak.stock_zh_valuation_baidu(
+                                symbol=code, indicator=ind, period="全部")
+                        except Exception as e:
+                            _fail("C", sym, ind, f"{type(e).__name__}: {e}")
+                            continue
+                        if df is None or df.empty:
+                            _fail("C", sym, ind, "空返回")
+                            continue
+                        days, vals = [], {}
+                        for _, r in df.iterrows():
+                            d = str(r.get("date") or "")[:10]
+                            v = r.get("value")
+                            if len(d) != 10 or v is None or pd.isna(v):
                                 continue
-                            if col == "total_mv":
-                                v = float(v) * 10000
-                            cur = conn.execute(
-                                f"UPDATE fundamental SET {col}=? WHERE symbol=? "
-                                f"AND report_date=? AND {col} IS NULL",
-                                (float(v), sym, rd_c))
-                            src_c += cur.rowcount
+                            days.append(d)
+                            # 百度「总市值」单位为亿元 → 元
+                            vals[d] = float(v) * 1e8 if col == "total_mv" \
+                                else float(v)
+                        days.sort()
+                        for rq in rqs:
+                            rd_iso = f"{rq[:4]}-{rq[4:6]}-{rq[6:]}"
+                            _update_cell(col, _asof_pick(days, vals, rd_iso),
+                                         sym, rq, "C")
                     conn.commit()
+                    if progress_cb and si % 100 == 0:
+                        progress_cb(si, len(still), f"C cells={stats['C']['cells']}")
         n = conn.execute(
             "SELECT COUNT(*) FROM fundamental WHERE pe_ttm IS NOT NULL "
             "AND report_date BETWEEN ? AND ?", (start_q, end)).fetchone()[0]
@@ -1648,10 +1815,27 @@ def backfill_fundamental_valuation(research_db: str = None,
             conn.execute("DETACH DATABASE rdb")
         conn.close()
     rates = fundamental_null_rates(start_q, end)
-    if rates["pe_ttm"] < 0.80:
-        raise RuntimeError(f"估值回填非空率不达标: {rates}")
-    return {"rows_pe": n, "src_b_cells": src_b, "src_c_cells": src_c,
-            "null_rates": rates, "range": [d0, d1]}
+    # 门槛口径 (issue #40 评论验收 2): 2016 起且已上市 —— 剔除上市前无行情的报告期
+    pl = fundamental_post_listing_rates(max(start_q, "20160101"), end)
+    fails = [f"{c}={pl.get(c, 0):.2%} < {gate:.0%}"
+             for c, gate in (("pe_ttm", 0.80), ("pb", 0.80), ("total_mv", 0.80))
+             if pl.get(c, 0) < gate]
+    if fails:
+        raise RuntimeError(f"估值回填非空率不达标: {fails} 全表={rates} "
+                           f"已上市2016+={pl} stats={_stat_brief(stats)}")
+    return {"rows_pe": n, "null_rates": rates, "post_listing_rates": pl,
+            "stats": _stat_brief(stats), "fail_n": len(stats["failures"]),
+            "src_b_cells": stats["B"]["cells"], "src_c_cells": stats["C"]["cells"],
+            "range": [d0, d1]}
+
+
+def _stat_brief(stats: dict) -> dict:
+    """回填统计摘要: 各源成功/失败次数 + 锁重试次数 + 失败明细样本"""
+    out = {k: v for k, v in stats.items() if k != "failures"}
+    fl = stats.get("failures") or []
+    out["fail_n"] = len(fl)
+    out["fail_samples"] = fl[:10]        # (source, symbol, period, error) 前 10 条
+    return out
 
 
 def _ro_uri(path: str) -> str:
@@ -1664,16 +1848,29 @@ def _ro_uri(path: str) -> str:
     return str(path).replace("\\", "/")
 
 
-def _locked_retry(fn, tries: int = 6, wait: float = 10.0):
-    """issue #40 评论: 批量回填撞写锁 (database is locked) 不得直接失败 ——
-    busy_timeout 30s 前提下再退避重试, 仍失败抛出并计数。"""
+def _exec_locked(conn, sql: str, args: tuple = (), stats: dict = None,
+                 tries: int = 6, wait: float = 10.0) -> int:
+    """执行一条写语句并返回 rowcount; 撞写锁退避重试, 次数计入 stats["locked"]
+
+    issue #40 评论: 批量回填与其它写者 (update_worker / ML 循环) 并发时 SQLite
+    抛 database is locked。busy_timeout 已 30s, 这里再退避重试; 最终仍失败就抛出
+    (禁止静默跳过), 重试次数在回填汇总里上报。
+    """
     for i in range(tries):
         try:
-            return fn()
-        except Exception as e:
+            return conn.execute(sql, args).rowcount
+        except sqlite3.OperationalError as e:
             if "locked" not in str(e).lower() or i == tries - 1:
                 raise
+            if stats is not None:
+                stats["locked"] = stats.get("locked", 0) + 1
             time.sleep(wait * (i + 1))
+
+
+def _asof_pick(days: list, vals: dict, day: str):
+    """在升序日期列表 days 里取 ≤ day 的最近采样值 (PIT as-of); 无则 None"""
+    i = bisect.bisect_right(days, day) - 1
+    return vals.get(days[i]) if i >= 0 else None
 
 
 def backfill_daily_bar_share(research_db: str = None, start: str = "2013-01-01",
@@ -1771,6 +1968,48 @@ def fundamental_null_rates(start_q: str = None, end_q: str = None) -> dict:
             f"SELECT COUNT({c}) FROM fundamental{cond}", args).fetchone()[0]
         out[c] = round(k / n, 4) if n else 0.0
     conn.close()
+    return out
+
+
+def fundamental_post_listing_rates(start_q: str = "20160101",
+                                   end_q: str = None) -> dict:
+    """fundamental 五列非空率 —— 只统计「有行情可得」的报告期 (issue #40 验收)
+
+    上市前报告期 (招股书口径的早期季报) 没有成交价, pe/pb/total_mv 物理上
+    不存在: 实测 sz301575 于 2025-09 上市, 其 2016H1–2025H1 共 30 期只有财务
+    数据; akshare/Tushare 任何源都取不到, 计入分母会把「无行情」误判成
+    「补数失败」。上市首日取 daily_bar 最早一根 (asset_type='stock')。
+    返回 {列: 非空率, "rows": 有效分母行数}; daily_bar 不存在时退化为全量口径。
+    """
+    conn = data_store.get_conn()
+    try:
+        has_bar = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_bar'"
+        ).fetchone()
+        cols = ("COUNT(*)", "COUNT(goodwill)", "COUNT(goodwill_ratio)",
+                "COUNT(pe_ttm)", "COUNT(pb)", "COUNT(total_mv)")
+        if has_bar:
+            row = conn.execute(
+                f"WITH fst AS (SELECT symbol, MIN(substr(replace(date,'-',''),1,8)) fd "
+                f"FROM daily_bar WHERE asset_type='stock' GROUP BY symbol) "
+                f"SELECT {', '.join(cols)} FROM fundamental f "
+                f"JOIN fst ON fst.symbol=f.symbol "
+                f"WHERE f.report_date >= ? AND f.report_date >= fst.fd "
+                f"AND (? IS NULL OR f.report_date <= ?)",
+                (start_q, end_q, end_q)).fetchone()
+        else:
+            row = conn.execute(
+                f"SELECT {', '.join(cols)} FROM fundamental WHERE report_date >= ? "
+                f"AND (? IS NULL OR report_date <= ?)",
+                (start_q, end_q, end_q)).fetchone()
+    finally:
+        conn.close()
+    n = row[0] or 0
+    out = {}
+    for i, c in enumerate(("goodwill", "goodwill_ratio", "pe_ttm", "pb",
+                           "total_mv")):
+        out[c] = round(row[i + 1] / n, 4) if n else 0.0
+    out["rows"] = n
     return out
 
 

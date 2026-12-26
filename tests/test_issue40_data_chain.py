@@ -261,6 +261,171 @@ class TestBackfillDailyBarShare(unittest.TestCase):
         self.assertIn("2020", out["coverage_by_year"])
 
 
+class TestPostListingRates(unittest.TestCase):
+    """门槛口径 (issue #40 评论验收 2): 上市前报告期无行情, 不计入分母"""
+
+    def test_pre_ipo_excluded(self):
+        import data_manager as dm
+        db = os.path.join(tempfile.mkdtemp(), "stock.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE fundamental (symbol TEXT, report_date TEXT, "
+                  "ann_date TEXT, goodwill REAL, goodwill_ratio REAL, "
+                  "pe_ttm REAL, pb REAL, total_mv REAL, "
+                  "PRIMARY KEY(symbol, report_date))")
+        c.execute("CREATE TABLE daily_bar (symbol TEXT, date TEXT, close REAL, "
+                  "outstanding_share REAL, turnover REAL, asset_type TEXT)")
+        # 2025-09 上市: 上市前两期只有财务无估值 (招股书口径), 上市后一期有估值
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sz301575','20200630',NULL,1.0,2.0,NULL,NULL,NULL)")
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sz301575','20210630',NULL,1.0,2.0,NULL,NULL,NULL)")
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sz301575','20251231',NULL,1.0,2.0,20.0,3.0,1e9)")
+        c.execute("INSERT INTO daily_bar VALUES "
+                  "('sz301575','2025-09-10',10.0,1e8,0.01,'stock')")
+        c.commit(); c.close()
+        with mock.patch("data_store.get_conn", lambda: sqlite3.connect(db)):
+            r = dm.fundamental_post_listing_rates("20160101")
+            all_rows = dm.fundamental_null_rates("20160101", "20261231")
+        self.assertEqual(r["rows"], 1)                  # 仅上市后那期
+        self.assertAlmostEqual(r["pe_ttm"], 1.0)
+        self.assertAlmostEqual(all_rows["pe_ttm"], 1 / 3, places=3)
+
+
+class TestGoodwillRefreshRatio(unittest.TestCase):
+    """refresh_ratio: 已写入的 ratio (旧轮次 4 位小数) 按全精度重算"""
+
+    def test_refresh_ratio_full_precision(self):
+        import data_manager as dm
+        db = os.path.join(tempfile.mkdtemp(), "stock.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE fundamental (symbol TEXT, report_date TEXT, "
+                  "ann_date TEXT, goodwill REAL, goodwill_ratio REAL, "
+                  "pe_ttm REAL, pb REAL, total_mv REAL, "
+                  "PRIMARY KEY(symbol, report_date))")
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sh600690','20200930',NULL,700.0,3.6512,NULL,NULL,NULL)")
+        c.commit(); c.close()
+        pro = _FakePro({"600690.SH": pd.DataFrame({
+            "ts_code": ["600690.SH"], "ann_date": ["20201030"],
+            "end_date": ["20200930"], "goodwill": [700.0],
+            "total_hldr_eqy_exc_min_int": [19171.1]})})
+        with mock.patch("data_store.get_conn", lambda: sqlite3.connect(db)), \
+             mock.patch.object(dm, "_fund_pro", lambda: pro):
+            out = dm.backfill_fundamental_goodwill(
+                start_q="20200930", end_q="20200930", refresh_ratio=True)
+        c = sqlite3.connect(db)
+        gw, ratio = c.execute("SELECT goodwill, goodwill_ratio FROM fundamental "
+                              "WHERE symbol='sh600690'").fetchone()
+        c.close()
+        self.assertAlmostEqual(gw, 700.0)                 # 已有值不被覆盖
+        self.assertAlmostEqual(ratio, 700.0 / 19171.1 * 100, places=10)
+        self.assertNotAlmostEqual(ratio, 3.6512, places=8)
+        self.assertEqual(out["fail_n"], 0)
+
+
+class TestExecLocked(unittest.TestCase):
+    """database is locked → 退避重试并计数 (issue #40 评论硬约束)"""
+
+    def test_locked_retries_and_counts(self):
+        import data_manager as dm
+
+        class _Cur:
+            rowcount = 5
+
+        class _Conn:
+            def __init__(self):
+                self.n = 0
+
+            def execute(self, sql, args=()):
+                self.n += 1
+                if self.n < 3:
+                    raise sqlite3.OperationalError("database is locked")
+                return _Cur()
+
+        stats = {}
+        with mock.patch("time.sleep", lambda s: None):
+            rc = dm._exec_locked(_Conn(), "UPDATE t SET a=1", stats=stats)
+        self.assertEqual(rc, 5)
+        self.assertEqual(stats["locked"], 2)
+
+
+class TestValuationSourceC(unittest.TestCase):
+    """源 C = 容器可用的 stock_zh_valuation_baidu (无 stock_a_lg_indicator)"""
+
+    def _db(self):
+        dirp = tempfile.mkdtemp()
+        prod = os.path.join(dirp, "stock.db")
+        res = os.path.join(dirp, "zt.db")
+        c = sqlite3.connect(prod)
+        c.execute("CREATE TABLE fundamental (symbol TEXT, report_date TEXT, "
+                  "ann_date TEXT, goodwill REAL, goodwill_ratio REAL, "
+                  "pe_ttm REAL, pb REAL, total_mv REAL, "
+                  "PRIMARY KEY(symbol, report_date))")
+        c.execute("INSERT INTO fundamental VALUES "
+                  "('sz301575','20251231',NULL,1.0,2.0,NULL,NULL,NULL)")
+        c.execute("CREATE TABLE daily_bar (symbol TEXT, date TEXT, close REAL, "
+                  "outstanding_share REAL, turnover REAL, asset_type TEXT)")
+        c.execute("INSERT INTO daily_bar VALUES "
+                  "('sz301575','2025-09-10',10.0,1e8,0.01,'stock')")
+        c.commit(); c.close()
+        r = sqlite3.connect(res)
+        r.execute("CREATE TABLE zt_daily_basic (symbol TEXT, date TEXT, "
+                  "pe_ttm REAL, pb REAL, total_mv REAL, circ_mv REAL, "
+                  "turnover_rate REAL)")
+        r.commit(); r.close()
+        return prod, res
+
+    @staticmethod
+    def _ak(values, boom=()):
+        """伪 akshare: 只有 stock_zh_valuation_baidu (容器 1.20.63 的形态)"""
+        import datetime as _dt
+        import types
+
+        def _baidu(symbol=None, indicator=None, period=None):
+            if indicator in boom:
+                raise RuntimeError("boom")
+            return pd.DataFrame({"date": [_dt.date(2025, 12, 25)],
+                                 "value": [values[indicator]]})
+        mod = types.ModuleType("akshare")
+        mod.stock_zh_valuation_baidu = _baidu
+        return mod
+
+    def test_baidu_fills_and_units(self):
+        import sys as _sys
+        import data_manager as dm
+        prod, res = self._db()
+        ak = self._ak({"市盈率(TTM)": 20.0, "市净率": 3.0, "总市值": 100.0})
+        with mock.patch("data_store.get_conn", lambda: sqlite3.connect(prod)), \
+             mock.patch.object(dm, "_fund_pro", lambda: None), \
+             mock.patch.dict(_sys.modules, {"akshare": ak}):
+            dm.backfill_fundamental_valuation(
+                research_db=res, start_q="20251231", end_q="20251231")
+        c = sqlite3.connect(prod)
+        pe, pb, mv = c.execute("SELECT pe_ttm, pb, total_mv FROM fundamental "
+                              "WHERE symbol='sz301575'").fetchone()
+        c.close()
+        self.assertAlmostEqual(pe, 20.0)
+        self.assertAlmostEqual(pb, 3.0)
+        self.assertAlmostEqual(mv, 100.0 * 1e8)      # 亿元 → 元
+
+    def test_source_failure_recorded_not_silent(self):
+        import sys as _sys
+        import data_manager as dm
+        prod, res = self._db()
+        ak = self._ak({"市盈率(TTM)": 20.0, "市净率": 3.0, "总市值": 100.0},
+                      boom=("市净率",))
+        with mock.patch("data_store.get_conn", lambda: sqlite3.connect(prod)), \
+             mock.patch.object(dm, "_fund_pro", lambda: None), \
+             mock.patch.dict(_sys.modules, {"akshare": ak}):
+            with self.assertRaises(RuntimeError) as ctx:
+                dm.backfill_fundamental_valuation(
+                    research_db=res, start_q="20251231", end_q="20251231")
+        msg = str(ctx.exception)
+        self.assertIn("pb", msg)                       # 门槛点名缺 pb
+        self.assertIn("'fail': 1", msg)                # 源 C 失败有记录
+
+
 class TestPickCacheFingerprint(unittest.TestCase):
     def test_snapshot_passes_fingerprint(self):
         import engine.picks_snapshot as ps

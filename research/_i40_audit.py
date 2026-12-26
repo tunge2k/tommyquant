@@ -25,12 +25,14 @@ PROD = os.environ.get("ZT_PROD_DB", "/app/data/stock.db")
 RES = os.environ.get("ZT_DB_PATH", "/app/data/zt_research/zt_research.db")
 
 # 硬门槛 (issue #40 验收线); None = 只报告不断言
+# fundamental 用 fundamental_pl = 2016 起且已上市 (剔除上市前无行情的报告期),
+# 全表口径 (含招股书早期季报) 只作参考: 上市前没有成交价, pe/pb/total_mv 无解。
 GATES = {
-    ("fundamental", "goodwill"): 0.90,
-    ("fundamental", "goodwill_ratio"): 0.90,
-    ("fundamental", "pe_ttm"): 0.80,
-    ("fundamental", "pb"): 0.80,
-    ("fundamental", "total_mv"): 0.80,
+    ("fundamental_pl", "goodwill"): 0.90,
+    ("fundamental_pl", "goodwill_ratio"): 0.90,
+    ("fundamental_pl", "pe_ttm"): 0.80,
+    ("fundamental_pl", "pb"): 0.80,
+    ("fundamental_pl", "total_mv"): 0.80,
     ("zt_daily_bar", "is_st"): 0.999,
     ("zt_toplist", "reason"): 0.95,
     ("etf_share_daily", "nav"): 0.90,
@@ -73,20 +75,61 @@ def _by_year(db: str, table: str, col: str, date_col="date",
 
 
 def _is_st_consistency(res_db: str) -> dict:
-    """is_st 与 zt_limit_up_events.is_st 交叉一致率 (issue #40 评论验收 3)"""
+    """is_st 与 zt_limit_up_events.is_st 交叉一致率 (issue #40 评论验收 3)
+
+    注: 两表的日期列都叫 date (zt_limit_up_events 没有 trade_date 列),
+    早期版本误写 b.trade_date 直接 OperationalError。
+    """
     c = sqlite3.connect(f"file:{res_db}?mode=ro", uri=True)
     try:
         n = c.execute(
             "SELECT COUNT(*) FROM zt_daily_bar a JOIN zt_limit_up_events b "
-            "ON a.symbol=b.symbol AND a.date=b.trade_date "
+            "ON a.symbol=b.symbol AND a.date=b.date "
             "WHERE a.is_st IS NOT NULL AND b.is_st IS NOT NULL").fetchone()[0]
         agree = c.execute(
             "SELECT COUNT(*) FROM zt_daily_bar a JOIN zt_limit_up_events b "
-            "ON a.symbol=b.symbol AND a.date=b.trade_date "
+            "ON a.symbol=b.symbol AND a.date=b.date "
             "WHERE a.is_st=b.is_st AND a.is_st IS NOT NULL "
             "AND b.is_st IS NOT NULL").fetchone()[0]
         return {"joined": n, "agree": agree,
                 "rate": round(agree / n, 4) if n else None}
+    finally:
+        c.close()
+
+
+def _fund_post_listing(db: str, start: str = "20160101") -> dict:
+    """fundamental 五列 2016 起「有行情可得」区间非空率 (issue #40 评论验收 2)
+
+    分母剔除上市前报告期: 上市前无成交价, pe/pb/total_mv 物理上不存在
+    (实测 sz301575 2025-09 上市, 2016H1–2025H1 共 30 期只有财务数据),
+    计入分母会把「无行情」误判成「补数失败」。
+    """
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        cols = ("COUNT(*)", "COUNT(goodwill)", "COUNT(goodwill_ratio)",
+                "COUNT(pe_ttm)", "COUNT(pb)", "COUNT(total_mv)")
+        has_bar = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_bar'"
+        ).fetchone()
+        if has_bar:
+            row = c.execute(
+                f"WITH fst AS (SELECT symbol, "
+                f"MIN(substr(replace(date,'-',''),1,8)) fd FROM daily_bar "
+                f"WHERE asset_type='stock' GROUP BY symbol) "
+                f"SELECT {', '.join(cols)} FROM fundamental f "
+                f"JOIN fst ON fst.symbol=f.symbol "
+                f"WHERE f.report_date >= ? AND f.report_date >= fst.fd",
+                (start,)).fetchone()
+        else:
+            row = c.execute(
+                f"SELECT {', '.join(cols)} FROM fundamental "
+                f"WHERE report_date >= ?", (start,)).fetchone()
+        n = row[0] or 0
+        out = {"rows": n}
+        for i, col in enumerate(("goodwill", "goodwill_ratio", "pe_ttm", "pb",
+                                 "total_mv")):
+            out[col] = round(row[i + 1] / n, 4) if n else 0.0
+        return out
     finally:
         c.close()
 
@@ -122,13 +165,22 @@ def main():
     out["fundamental"] = _rates(PROD, "fundamental",
                                 ["goodwill", "goodwill_ratio", "pe_ttm", "pb",
                                  "total_mv"])
+    # 门槛口径: 2016 起且已上市 (见 _fund_post_listing 注释)
+    out["fundamental_pl"] = _fund_post_listing(PROD)
     out["daily_bar_os_by_year"] = _by_year(PROD, "daily_bar", "outstanding_share")
     out["daily_bar_turn_by_year"] = _by_year(PROD, "daily_bar", "turnover")
     # 商誉/估值按年覆盖 2016 起 (issue #40 评论验收 2)
     out["goodwill_by_year"] = _by_year(PROD, "fundamental", "goodwill",
                                        "report_date", "report_date >= '20160101'")
+    out["goodwill_ratio_by_year"] = _by_year(
+        PROD, "fundamental", "goodwill_ratio", "report_date",
+        "report_date >= '20160101'")
     out["pe_by_year"] = _by_year(PROD, "fundamental", "pe_ttm",
                                  "report_date", "report_date >= '20160101'")
+    out["pb_by_year"] = _by_year(PROD, "fundamental", "pb",
+                                 "report_date", "report_date >= '20160101'")
+    out["total_mv_by_year"] = _by_year(PROD, "fundamental", "total_mv",
+                                       "report_date", "report_date >= '20160101'")
     db_total = _rates(PROD, "daily_bar", ["outstanding_share", "turnover"],
                       "asset_type='stock'")
     out["daily_bar_stock_total"] = db_total
