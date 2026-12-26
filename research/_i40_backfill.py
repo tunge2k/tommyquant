@@ -188,7 +188,11 @@ def _print_src_table(name: str, stats: dict):
 def main():
     t0 = time.time()
     failed = []
-    for name, fn in STEPS:
+    # 可选步骤过滤: python _i40_backfill.py goodwill valuation ...
+    want = set(sys.argv[1:])
+    steps = [(n, f) for n, f in STEPS if not want or n in want]
+    print(f"执行步骤: {[n for n, _ in steps]}", flush=True)
+    for name, fn in steps:
         print(f"===== [{name}] 开始 {time.strftime('%H:%M:%S')} =====", flush=True)
         try:
             fn()
