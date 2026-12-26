@@ -398,6 +398,7 @@ def render():
 | **缓存** | `backtest_cache` | 回测中间缓存, 数据指纹变化自动失效 |
 | **回测结果** | `backtest_result` | 按「策略+参数」保存最近一次结果(含成交/持仓), 参数不变时页面直接回显 |
 | **ETF 估值** | `etf_index_map` / `etf_index_val` | ETF→跟踪指数映射 + 蛋卷 PE/PB 周频历史(跟踪指数口径) |
+| **基本面(研究库)** | `fundamental_ext` / `fundamental_audit`（`zt_research.db`） | 季报 PIT 修正版全量（35 列, 主键含 ann_date/update_flag, 同报告期多版本并存）+ 审计意见, ML 特征研究用; 生产库 `fundamental` 仍为 10 字段口径 |
 
 > 数据流: 策略声明需求 → `data_task` 入队 → Worker 按覆盖索引补缺口 → 落库 → 回测/选股读取。
 
@@ -483,7 +484,8 @@ _RO_TABLES = {
                         "pick_record", "news", "etf_share_daily", "stock_info"],
     "研究库 zt_research.db": ["zt_daily_bar", "zt_daily_basic", "zt_limit_up_events",
                               "zt_toplist", "zt_namechange", "zt_stock_basic",
-                              "zt_adj_factor", "zt_suspend_d"],
+                              "zt_adj_factor", "zt_suspend_d",
+                              "fundamental_ext", "fundamental_audit"],
 }
 _RO_PAGE = 50
 

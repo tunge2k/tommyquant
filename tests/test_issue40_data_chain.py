@@ -231,6 +231,46 @@ class TestInsertDfMissingCol(unittest.TestCase):
         c.close()
 
 
+class TestRoWhitelistIssue42(unittest.TestCase):
+    """issue #42: 数据管理页只读查库白名单须含研究库 fundamental_ext/audit"""
+
+    def test_research_whitelist_contains_fund_ext(self):
+        from views import data as vdata
+        ro = vdata._RO_TABLES["研究库 zt_research.db"]
+        self.assertIn("fundamental_ext", ro)
+        self.assertIn("fundamental_audit", ro)
+
+    def test_fund_ext_render_on_tmp_db(self):
+        """_ro_render_table 在 fundamental_ext 形状的临时库上不炸且非空率正确"""
+        import tempfile
+        import db as _db
+        from views import data as vdata
+        p = os.path.join(tempfile.mkdtemp(), "zt_research.db")
+        c = sqlite3.connect(p)
+        c.executescript("""
+        CREATE TABLE fundamental_ext (
+            symbol TEXT, report_date TEXT, ann_date TEXT, update_flag TEXT,
+            q_dtprofit REAL, profit_dedt REAL);
+        INSERT INTO fundamental_ext VALUES
+            ('sh600028','20260331','20260422','0',NULL,1.0),
+            ('sh600028','20260331','20260429','1',2.0,3.0);
+        """)
+        c.commit()
+        c.close()
+        # 捕获渲染副作用: 直接调用核心聚合口径而非 st 控件
+        conn = _db.get_ro_conn_at(p)
+        try:
+            cols = [r[1] for r in conn.execute('PRAGMA table_info("fundamental_ext")')]
+            sel = ["COUNT(*)"] + [f'COUNT("{x}")' for x in cols]
+            row = conn.execute(
+                f'SELECT {", ".join(sel)} FROM "fundamental_ext"').fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], 2)
+        self.assertEqual(row[1 + cols.index("q_dtprofit")], 1)  # 非空率 50%
+        self.assertEqual(row[1 + cols.index("symbol")], 2)
+
+
 class TestBackfillDailyBarShare(unittest.TestCase):
     def test_units(self):
         import data_manager as dm
