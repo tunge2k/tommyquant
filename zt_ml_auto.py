@@ -113,8 +113,16 @@ FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")
 LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"
 # issue #43 Step1.4: sim-grid 开关(同标签 EXEC_GRID 单进程 ctx 复用), =0 回退旧路径
 SIMGRID = os.environ.get("ZT_ML_SIMGRID", "1") != "0"
-# issue #43 Step2.1: 单 worker 内存预算(GB), env 可调; 旧硬编码 4.5
-MEM_PER_WORKER_GB = float(os.environ.get("ZT_ML_MEM_PER_WORKER_GB", "4.5"))
+# issue #43 Step2.1: 单 worker 内存预算(GB), env 可调。
+# 容器实测(2026-12-27, i43ab 标签): sim worker(列裁剪+面板缓存) 3.68GB,
+# train worker(全列底座+LightGBM 12 年 walk-forward) RSS 峰值 15.23GB,
+# build 侧画像同量级(~14GB)。旧默认 4.5 严重低估 train——6 路并发同时进
+# train 段 = 6×15.2≈91GB > 宿主可用(~75GB), 即 rc=-9(OOM kill) 的根因。
+# 预算必须覆盖批次内最重 worker(train), 校准为 15.5:
+#   p_mem = ⌊(可用-保留)/15.5⌋ ≈ 4(可用 75GB 时), 并行度由 6 降到 4,
+#   4×15.2=61GB 留有裕量; sim 段轻(3.68GB)不受影响。
+# 只想调并行度用 ZT_ML_NJOBS / ZT_ML_PARALLEL_MAX, 不要用此值凑数。
+MEM_PER_WORKER_GB = float(os.environ.get("ZT_ML_MEM_PER_WORKER_GB", "15.5"))
 
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]
@@ -2201,9 +2209,9 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             log["cycle"] = cycle
             # P/threads 来自 env_probe（issue #22 T2）; ZT_ML_AUTO_ENV=0 → (1,8)
             # 完全回退旧串行行为（池内 p=1 即逐配置阻塞执行）
-            # issue #43 Step2.1: 单 worker 内存预算可配; 旧固定 4.5 低于 profile
-            # 实测(RSS 5.5~11.1GB), 列裁剪+ctx 复用后单 worker 预期 ~2-3GB,
-            # 按实测回填默认值（验收 #2/#6 给前后数字）
+            # issue #43 Step2.1: 单 worker 内存预算可配; 实测 train 15.23GB /
+            # sim 3.68GB(列裁剪+面板缓存后), 默认按最重 worker 校准为 15.5
+            # （旧 4.5 低估 train, 并发同时进 train 段会 OOM → rc=-9 根因）
             p, threads = _env_plan(mem_per_worker_gb=MEM_PER_WORKER_GB,
                                    want_n=min(len(batch), PARALLEL_MAX))
             prof = _env_probe()
