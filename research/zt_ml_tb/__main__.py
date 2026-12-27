@@ -6,7 +6,7 @@ import sys
 
 from .build import build
 from .train import train, holdout, feat
-from .sim import sim, sweep, roll, cv
+from .sim import sim, sim_grid, sweep, roll, cv
 
 
 def main():
@@ -34,6 +34,16 @@ def main():
     elif cmd == "sim":
         sim(True)
         sim(False)
+    elif cmd == "simgrid":
+        # issue #43 Step1.4: 同标签 EXEC_GRID 一次 ctx × 多组执行参数
+        gp = None
+        for a in sys.argv[2:]:
+            if a.startswith("--grid="):
+                gp = a.split("=", 1)[1].strip()
+        if not gp:
+            print("用法: python -m research.zt_ml_tb simgrid --grid <grid.json>")
+            sys.exit(2)
+        sim_grid(gp)
     elif cmd == "sweep":
         argv = sys.argv[2:]
 

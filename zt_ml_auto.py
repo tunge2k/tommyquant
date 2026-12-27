@@ -111,6 +111,10 @@ TP_GRID = [float(x) for x in os.environ.get("ZT_ML_TP_GRID", "0").split(",") if 
 # 注意: 2026-12-12 之前的历史实验行是在 close 口径下跑的, 与新口径不可直接横向比较。
 FILL_MODE = os.environ.get("ZT_ML_FILL_MODE", "barrier")
 LIMIT_FILTER = os.environ.get("ZT_ML_LIMIT_FILTER", "0") == "1"
+# issue #43 Step1.4: sim-grid 开关(同标签 EXEC_GRID 单进程 ctx 复用), =0 回退旧路径
+SIMGRID = os.environ.get("ZT_ML_SIMGRID", "1") != "0"
+# issue #43 Step2.1: 单 worker 内存预算(GB), env 可调; 旧硬编码 4.5
+MEM_PER_WORKER_GB = float(os.environ.get("ZT_ML_MEM_PER_WORKER_GB", "4.5"))
 
 # ---- 自动扩展的配置池 ----
 WINDOWS = [20, 10, 5, 30, 3]
@@ -529,23 +533,44 @@ def _plan_steps(lb: dict, tag: str, rebuild: bool, tried: set):
     if not _val_done(tag, data):
         steps.append(dict(args=["train"], env=dict(env), kind="train",
                           label=f"wf {tag} (12 个年度 OOS 段)"))
+    # issue #43 Step1.4: 同标签未试 EXEC_GRID 合并为一个 sim-grid 子进程
+    # （ctx/_load_ctx 只付一次加载成本, 预期消除 15/16 的重复 3.5GB 加载）;
+    # 逐组仍独立记账（_grid_done → _record_result, DSR 分母不变）。
+    # ZT_ML_SIMGRID=0 回退旧「每组一个 sim 子进程」路径。
+    pend = []
     for cfg in EXEC_GRID:
         key = f"{tag}|{_exec_key(cfg)}"
         if key in tried:
             continue
-        sim_env = dict(env)
-        sim_env.update(
-            ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
-            ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
-            ZT_ML_POS=cfg["pos"], ZT_ML_EXIT=EXIT_MODE,
-            ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
-            ZT_ML_FILL_MODE=FILL_MODE,
-            ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
         name = (f"{tag} gate={cfg['gate']:.2f} top{cfg['topn']} "
                 f"hold{cfg['minhold']} buf{cfg['buffer']} "
                 f"tp{cfg['tp']:.2f} pos{cfg['pos']:.0%}")
-        steps.append(dict(args=["sim"], env=sim_env, kind="sim", cfg=cfg,
-                          key=key, name=name, label=f"sim {name}"))
+        pend.append((cfg, key, name))
+    if not pend:
+        return steps, data, needs_build
+    if SIMGRID and len(pend) > 1:
+        grid_path = os.path.join(OUT_DIR, f"ml_tb_grid_{tag}.json")
+        man = {"tag": tag, "items": [dict(cfg=c, key=k, name=n)
+                                     for c, k, n in pend]}
+        tmp = grid_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(man, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, grid_path)
+        steps.append(dict(args=["simgrid", f"--grid={grid_path}"],
+                          env=dict(env), kind="simgrid",
+                          label=f"sim-grid {tag} ({len(pend)} 组执行参数, ctx 复用)"))
+    else:
+        for cfg, key, name in pend:
+            sim_env = dict(env)
+            sim_env.update(
+                ZT_ML_TOPN=cfg["topn"], ZT_ML_GATE=cfg["gate"],
+                ZT_ML_MINHOLD=cfg["minhold"], ZT_ML_BUFFER=cfg["buffer"],
+                ZT_ML_POS=cfg["pos"], ZT_ML_EXIT=EXIT_MODE,
+                ZT_ML_ROTATE=int(ROTATE), ZT_ML_TP=cfg["tp"],
+                ZT_ML_FILL_MODE=FILL_MODE,
+                ZT_ML_LIMIT_FILTER=int(LIMIT_FILTER))
+            steps.append(dict(args=["sim"], env=sim_env, kind="sim", cfg=cfg,
+                              key=key, name=name, label=f"sim {name}"))
     return steps, data, needs_build
 
 
@@ -580,13 +605,14 @@ def _mark_cont_result(tag: str):
         pass
 
 
-def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
-              best: dict, cycle: int):
-    """sim 成功后父进程单点记账: 读结果 → 指标 → 实验行 → 最优判定 → tried/
-    DSR 报告 → 落盘。逻辑与旧串行循环一致（issue #22 T2 仅搬移, 口径不变）。
-    返回新的 best。"""
-    cfg = job["cfg"]
-    r_json = _read(tag)
+def _record_result(lb: dict, tag: str, data: str, log: dict, tried: set,
+                   best: dict, cycle: int, r_json: dict, cfg: dict,
+                   key: str, name: str):
+    """sim 成功后父进程单点记账: 指标 → 实验行 → 最优判定 → tried/DSR 报告 →
+    落盘。逻辑与旧串行循环一致（issue #22 T2 仅搬移, 口径不变）。
+    issue #43 Step1.4: 从 _sim_done 抽出本函数 —— r_json/cfg/key/name 参数化,
+    供 sim-grid 逐组记账复用, 每组仍独立写 experiments/reject_reason/tried
+    （DSR 分母语义不变）。返回新的 best。"""
     if lb["label"] == "cont":
         # issue #28: cont 产物打标 (已证伪基线/A0 对照), 不参与 best 与冠军候选
         _mark_cont_result(tag)
@@ -623,7 +649,7 @@ def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
                win_rate=m.get("win_rate"), trades=m.get("trades"),
                turnover_annual=m.get("turnover_annual"),
                wf_report=m.get("wf_report"))
-    print(f"[{row['round']}] {job['name']}", flush=True)
+    print(f"[{row['round']}] {name}", flush=True)
     # 排序键: 复合 alpha 分数优先(比日均净值收益稳健,
     # 5 仓组合靠几笔运气交易刷出的日均收益不再主导排序);
     # alpha_score 缺失(旧结果无 overall 段)时退回旧口径
@@ -670,9 +696,47 @@ def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
               f"(日均 {_fmt_daily(m.get('daily_mean_ret'))}), "
               f"回撤 {dd_s}", flush=True)
     log["experiments"].append(row)
-    tried.add(job["key"])
+    tried.add(key)
     _dsr_pbo_report(log)          # issue #18 3.3: 每个实验后刷新 DSR/PBO 报告
     _save(log)
+    return best
+
+
+def _sim_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
+              best: dict, cycle: int):
+    """单步 sim 记账（issue #43 前的原路径, 保留作 ZT_ML_SIMGRID=0 回退开关）:
+    读 RESULT → _record_result 记账。"""
+    return _record_result(lb, tag, data, log, tried, best, cycle,
+                          r_json=_read(tag), cfg=job["cfg"], key=job["key"],
+                          name=job["name"])
+
+
+def _grid_done(lb: dict, tag: str, data: str, job: dict, log: dict, tried: set,
+               best: dict, cycle: int):
+    """issue #43 Step1.4: sim-grid 完成后逐组记账, 每组与 _sim_done 完全同一
+    口径（experiments/reject_reason/tried/DSR 分母逐位一致, 无静默丢行）。
+    grid json 由子进程逐组原子回写: rc≠0 时已完成组照常回收（断点续跑）,
+    未完成组不进 tried → 下轮 _plan_steps 自动重试, 不从头重跑整批。"""
+    gp = os.path.join(OUT_DIR, f"ml_tb_grid_{tag}.json")
+    try:
+        with open(gp, encoding="utf-8") as f:
+            man = json.load(f)
+    except Exception as e:
+        print(f"[error] grid 结果读取失败 {tag}: {e}", flush=True)
+        return best
+    base = _read(tag)             # wf 段(train 写入), 供 alpha_score/overall 口径
+    n_rec = 0
+    for it in man["items"]:
+        if not it.get("sim_gated") and not it.get("sim"):
+            continue              # 未完成组(进程中断) → 不记账, 下轮重试
+        r_json = dict(base) if base else {}
+        r_json["sim_gated"] = it.get("sim_gated")
+        r_json["sim"] = it.get("sim")
+        best = _record_result(lb, tag, data, log, tried, best, cycle,
+                              r_json=r_json, cfg=it["cfg"], key=it["key"],
+                              name=it["name"])
+        n_rec += 1
+    print(f"[grid-done] {tag}: {n_rec}/{len(man['items'])} 组记账", flush=True)
     return best
 
 
@@ -703,6 +767,11 @@ def _pool_run(batch: list, p: int, threads: int, log: dict, tried: set,
             job = st["steps"][st["i"]]
             if rc != 0:
                 log["last_error"] = f"{job['kind']} {st['tag']} 失败 (rc={rc})"
+                if job["kind"] == "simgrid":
+                    # issue #43 Step1.4: grid 由子进程逐组原子回写, rc≠0(如 rc=-9
+                    # OOM)时已完成组照常记账, 未完成组不进 tried → 下轮单独重试
+                    best = _grid_done(st["lb"], st["tag"], st["data"], job,
+                                      log, tried, best, cycle)
                 _save(log)
                 print(f"[error] {log['last_error']}", flush=True)
                 st["finished"] = True
@@ -710,6 +779,9 @@ def _pool_run(batch: list, p: int, threads: int, log: dict, tried: set,
             if job["kind"] == "sim":
                 best = _sim_done(st["lb"], st["tag"], st["data"], job,
                                  log, tried, best, cycle)
+            elif job["kind"] == "simgrid":
+                best = _grid_done(st["lb"], st["tag"], st["data"], job,
+                                  log, tried, best, cycle)
             st["i"] += 1
             if st["i"] >= len(st["steps"]):
                 st["finished"] = True
@@ -2129,7 +2201,10 @@ def main(plan_only: bool = False, rebuild: bool = False, once: bool = False,
             log["cycle"] = cycle
             # P/threads 来自 env_probe（issue #22 T2）; ZT_ML_AUTO_ENV=0 → (1,8)
             # 完全回退旧串行行为（池内 p=1 即逐配置阻塞执行）
-            p, threads = _env_plan(mem_per_worker_gb=4.5,
+            # issue #43 Step2.1: 单 worker 内存预算可配; 旧固定 4.5 低于 profile
+            # 实测(RSS 5.5~11.1GB), 列裁剪+ctx 复用后单 worker 预期 ~2-3GB,
+            # 按实测回填默认值（验收 #2/#6 给前后数字）
+            p, threads = _env_plan(mem_per_worker_gb=MEM_PER_WORKER_GB,
                                    want_n=min(len(batch), PARALLEL_MAX))
             prof = _env_probe()
             try:                      # R7 防御: 记录本批数据集口径版本（当前恒单源）

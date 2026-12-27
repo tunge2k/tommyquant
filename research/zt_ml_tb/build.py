@@ -858,57 +858,83 @@ def _read_base_verified():
     return df.sort_values(["symbol", "date"], kind="stable").reset_index(drop=True)
 
 
-def load_out():
+def load_out(columns=None):
     """issue #30 Stage2 双路径数据读取(train/sim 统一入口):
     窄标签存在 → 底座+窄标签拼接(强制校验)返回, 列名/列序/排序/dtype 与旧宽表
     完全一致; 否则回退读旧宽表 DATA_PARQ(过渡兼容)。拼接结果不落盘。
-    路径经 config 模块属性动态取, 保证测试 patch config.DATA_PARQ 生效。"""
+    路径经 config 模块属性动态取, 保证测试 patch config.DATA_PARQ 生效。
+    issue #43: columns 传列白名单时按 parquet schema 交集只读所需列
+    (sim 路径列裁剪, 97 列全量 → 数列; train 调用方不传 → 行为与旧版一致)。"""
     if os.path.exists(config.LBL_PARQ):
-        base = pd.read_parquet(config.FEAT_PARQ)
+        if columns:
+            avail = set(_parquet_schema(config.FEAT_PARQ))
+            base = pd.read_parquet(config.FEAT_PARQ,
+                                   columns=[c for c in columns if c in avail])
+        else:
+            base = pd.read_parquet(config.FEAT_PARQ)
         lbl = pd.read_parquet(config.LBL_PARQ)
-        return _join_base_label(base, lbl)
+        return _join_base_label(base, lbl, columns=columns)
+    if columns:
+        avail = set(_parquet_schema(config.DATA_PARQ))
+        return pd.read_parquet(config.DATA_PARQ,
+                               columns=[c for c in columns if c in avail])
     return pd.read_parquet(config.DATA_PARQ)
 
 
-def _join_base_label(base, lbl):
+def _parquet_schema(path) -> list:
+    """读 parquet schema 列名(只触 footer 元数据, 不读数据块)——列裁剪交集用"""
+    import pyarrow.parquet as _pq
+    return list(_pq.read_schema(path).names)
+
+
+def _join_base_label(base, lbl, columns=None):
     """底座×窄标签拼接 + 强制校验: 键唯一/行数一致/entry_open=open.shift(-1)
-    抽样一致; 任一失败直接报错退出, 禁止静默继续。"""
+    抽样一致; 任一失败直接报错退出, 禁止静默继续。
+    issue #43: columns 传白名单时只保留这些列(sim 路径), 跳过 _wide_keep 全列
+    要求; 三项强校验与全列路径完全一致。"""
     for d, name in ((base, "底座"), (lbl, "窄标签")):
         if d.duplicated(["symbol", "date"]).any():
             raise RuntimeError(f"{name} (symbol,date) 键不唯一, 拒绝拼接")
     if not len(lbl):
         raise RuntimeError("窄标签为空, 拒绝拼接")
-    lkeys = set(map(tuple, lbl[["symbol", "date"]].to_numpy()))
-    bkeys = set(map(tuple, base[["symbol", "date"]].to_numpy()))
-    if lkeys - bkeys:
-        raise RuntimeError(f"窄标签含底座缺失键 {len(lkeys - bkeys)} 条, 拒绝拼接")
+    # issue #43: 删除 set(map(tuple,...)) 全量键集合校验(profile 实测 69.86s 瓶颈),
+    # 同一保证由已存在的向量化链承担: duplicated 双查(上方) + inner merge
+    # validate="one_to_one"(键唯一) + 下方行数守恒检查(缺失键会被 inner 丢弃 →
+    # 行数不等 → 报错, 报错文案保留「缺失键」)。校验强度不降, 纯 O(n) 向量化。
     b = base.sort_values(["symbol", "date"], kind="stable")
-    b = b.assign(_entry_chk=b.groupby("symbol", sort=False)["open"].shift(-1))
     # 与「完整底座」合并(保留全部特征/sim 列), 而非只取校验用的 3 列切片;
     # 窄标签只含标签列, 与底座除键外无重名, dup 兜底防呆。
     dup = [c for c in lbl.columns if c in b.columns and c not in ("symbol", "date")]
+    if "open" in b.columns and "entry_open" in lbl.columns:
+        b = b.assign(_entry_chk=b.groupby("symbol", sort=False)["open"].shift(-1))
     merged = lbl.drop(columns=dup).merge(
         b, on=["symbol", "date"], how="inner", validate="one_to_one")
     if len(merged) != len(lbl):
-        raise RuntimeError("拼接后行数与窄标签不一致, 拒绝拼接")
-    ok = merged["_entry_chk"].notna()
-    if int(ok.sum()):
-        sub = merged[ok].sample(n=min(1000, int(ok.sum())), random_state=0)
-        bad = (sub["entry_open"].astype("float32")
-               != sub["_entry_chk"].astype("float32"))
-        if bool(bad.any()):
-            raise RuntimeError(f"entry_open 与底座 open.shift(-1) 抽样不一致 "
-                               f"{int(bad.sum())} 条, 拒绝拼接")
-    merged = merged.drop(columns=["_entry_chk"])
-    keep = _wide_keep()
-    req = [c for c in keep if c not in ("fun_industry", "fin_risk_flag",
-                                        "fin_risk_reason")]
-    miss = [c for c in req if c not in merged.columns]
-    if miss:
-        raise RuntimeError(f"拼接缺少必需列 {miss[:8]}, 拒绝拼接")
-    out = merged[[c for c in keep if c in merged.columns]].copy()
+        miss = len(lbl) - len(merged)
+        raise RuntimeError(f"窄标签含底座缺失键 {miss} 条, 拒绝拼接")
+    if "_entry_chk" in merged.columns:
+        ok = merged["_entry_chk"].notna()
+        if int(ok.sum()):
+            sub = merged[ok].sample(n=min(1000, int(ok.sum())), random_state=0)
+            bad = (sub["entry_open"].astype("float32")
+                   != sub["_entry_chk"].astype("float32"))
+            if bool(bad.any()):
+                raise RuntimeError(f"entry_open 与底座 open.shift(-1) 抽样不一致 "
+                                   f"{int(bad.sum())} 条, 拒绝拼接")
+        merged = merged.drop(columns=["_entry_chk"])
+    if columns is not None:
+        out = merged[[c for c in columns if c in merged.columns]].copy()
+    else:
+        keep = _wide_keep()
+        req = [c for c in keep if c not in ("fun_industry", "fin_risk_flag",
+                                            "fin_risk_reason")]
+        miss = [c for c in req if c not in merged.columns]
+        if miss:
+            raise RuntimeError(f"拼接缺少必需列 {miss[:8]}, 拒绝拼接")
+        out = merged[[c for c in keep if c in merged.columns]].copy()
     for col in FEATURES:
-        out[col] = out[col].astype("float32")
+        if col in out.columns:
+            out[col] = out[col].astype("float32")
     for col in ("entry_open", "exit_price", "ret_tb", "max_ret", "label_ret",
                 "close", "amount_ma20", "env_up_ma5", "env_up_ratio", "t1_gap"):
         if col in out.columns:

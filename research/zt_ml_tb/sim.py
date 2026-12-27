@@ -6,6 +6,7 @@ sweep/roll/cv: 网格批处理 / 滚动重训 / Purged K 折 (ctx 只读一次)�
 """
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import re
@@ -119,6 +120,51 @@ def _read_any(src, default_path):
     return default_path() if callable(default_path) else pd.read_parquet(default_path)
 
 
+# issue #43 Step1.1: sim 路径列裁剪白名单 —— sim 全链路(_load_ctx 派生面板 /
+# _sim_ctx 逐日循环 / 组合基准)只消费这些列, 其余 80+ 列为 train 专用特征。
+# open/键列必须保留: _join_base_label 的 entry_open=open.shift(-1) 抽样强校验要用;
+# ret_20/pos60 为 POS_CAP 高位票过滤, fin_risk_flag 为排雷(列缺失时自动降级)。
+SIM_COLS = ["symbol", "date", "open", "close", "pct", "env_up_ratio",
+            "entry_date", "exit_date", "entry_open", "exit_price", "max_ret",
+            "ret_20", "pos60", "fin_risk_flag"]
+
+
+def _panel_cache_path(data, oos):
+    """issue #43 Step1.3: sim 面板缓存路径。
+    键 = (data, FEAT/LBL 源, oos) 各文件 路径+mtime_ns+size 指纹;
+    指纹不匹配 → 路径不同 → 自动重建。测试注入(DataFrame)返回 None 跳过缓存。"""
+    if isinstance(data, pd.DataFrame) or isinstance(oos, pd.DataFrame):
+        return None
+    parts = []
+    if data:
+        parts.append(str(data))
+    else:
+        parts += [str(config.FEAT_PARQ), str(config.LBL_PARQ)]
+    parts.append(str(oos or OOS_PARQ))
+    h = hashlib.md5()
+    for p in parts:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None                      # 源文件缺失 → 不缓存
+        h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode())
+    return os.path.join(config.OUT_DIR, f"ml_tb_simpanel_{h.hexdigest()[:16]}.parquet")
+
+
+def _panel_cache_keep(path: str, cap: int = 2):
+    """面板缓存 LRU 上限(按 mtime, 保留最近 cap 份): 防多 tag 面板堆积撑爆磁盘。
+    只删本项目 ml_tb_simpanel_*.parquet, 不碰任何 result/oos/experiments 文件。"""
+    try:
+        panels = [os.path.join(config.OUT_DIR, f) for f in os.listdir(config.OUT_DIR)
+                  if f.startswith("ml_tb_simpanel_") and f.endswith(".parquet")]
+        panels.sort(key=os.path.getmtime)
+        for old in panels[:-cap] if cap > 0 else []:
+            if old != path:
+                os.remove(old)
+    except OSError:
+        pass
+
+
 def _exit_breakdown(tr):
     """离场原因诊断（P13.5）: 每类原因的笔数/占比/平均单笔收益/平均持有/PnL 合计"""
     if tr is None or not len(tr):
@@ -139,16 +185,42 @@ def _load_ctx(data=None, oos=None, bars=None):
     P13: sweep 进程内只调一次, 所有配置共用同一个 ctx——2GB 数据集 parquet
     与 DB 日线（_load_bars 模块级缓存）都不重复读。data/oos 可传 DataFrame
     （测试注入）或路径 str; 缺省经 _read_any 用 load_out()（底座+窄标签拼接,
-    回退旧宽表）。"""
-    df = _read_any(data, load_out)
-    oosdf = _read_any(oos, OOS_PARQ)
-    df = df.merge(oosdf, on=["date", "symbol"], how="inner")
-    if not len(df):
-        raise RuntimeError("样本外打分为空: 请先运行 holdout 生成 OOS")
+    回退旧宽表）。
+    issue #43: 默认走 sim 列裁剪(SIM_COLS) + 面板缓存(指纹命中直接读面板,
+    不再读 3.5GB 底座; 指纹不匹配自动重建并原子落盘; LRU 保留最近 2 份)。
+    注入 DataFrame 的调用方(测试)完全不受影响。"""
+    cache_p = _panel_cache_path(data, oos)
+    df = None
+    oosdf = None
+    if cache_p and os.path.exists(cache_p):
+        try:
+            df = pd.read_parquet(cache_p)
+            print(f"[panel-cache] 命中: {os.path.basename(cache_p)} "
+                  f"({os.path.getsize(cache_p) / 1e6:.0f} MB)", flush=True)
+        except Exception as e:               # 半截/损坏缓存 → 重建
+            print(f"[panel-cache] 读取失败, 重建: {e}", flush=True)
+            df = None
+    if df is None:
+        df = _read_any(data, lambda: load_out(columns=SIM_COLS))
+        oosdf = _read_any(oos, OOS_PARQ)
+        df = df.merge(oosdf, on=["date", "symbol"], how="inner")
+        if not len(df):
+            raise RuntimeError("样本外打分为空: 请先运行 holdout 生成 OOS")
+        # 当日横截面排名（分数越高排名越靠前）, 用于排名轮换
+        df["rank"] = df.groupby("date")["score"].rank(ascending=False, method="min")
+        if cache_p:
+            try:
+                tmp = cache_p + ".tmp"
+                df[[c for c in SIM_COLS + ["score", "rank"] if c in df.columns]] \
+                    .to_parquet(tmp, index=False)
+                os.replace(tmp, cache_p)     # 原子落盘, 读者只会见完整版
+                _panel_cache_keep(cache_p)
+                print(f"[panel-cache] 已落盘: {os.path.basename(cache_p)} "
+                      f"({os.path.getsize(cache_p) / 1e6:.0f} MB)", flush=True)
+            except OSError as e:
+                print(f"[panel-cache] 写入失败(不影响模拟): {e}", flush=True)
     print(f"模拟样本 {len(df)} 行, {df['date'].min()} ~ {df['date'].max()}", flush=True)
     env = df.groupby("date")["env_up_ratio"].first().to_dict()
-    # 当日横截面排名（分数越高排名越靠前）, 用于排名轮换
-    df["rank"] = df.groupby("date")["score"].rank(ascending=False, method="min")
     rank_map = df.set_index(["date", "symbol"])["rank"].to_dict()
 
     dates = np.array(sorted(
@@ -232,7 +304,11 @@ def _load_ctx(data=None, oos=None, bars=None):
                 env=env, rank_map=rank_map, pending=pending, fin_risk=fin_stats,
                 pos_cap=pos_cap_stats,
                 symbols=symbols, sym_idx=sym_idx, bars=bars,
-                oos_path=oos_path, oos_rows=int(len(oosdf)),
+                oos_path=oos_path,
+                # issue #43: 面板缓存命中时不加载 oosdf, oos 行数只读 1 列统计
+                oos_rows=(int(len(oosdf)) if oosdf is not None
+                          else int(pd.read_parquet(str(oos or OOS_PARQ),
+                                                   columns=["symbol"]).shape[0])),
                 oos_dmin=str(dates[0]), oos_dmax=str(dates[-1]))
 
 
@@ -662,14 +738,20 @@ def _sim_once(gate: bool, cost: float, data: pd.DataFrame = None,
     return _sim_ctx(_load_ctx(data=data, oos=oos, bars=bars), gate, cost)
 
 
-def sim(gate: bool = True):
+def sim(gate: bool = True, ctx: dict = None, params: dict = None):
+    """组合模拟并追加写 RESULT。
+    issue #43 Step1.4: ctx/params 可注入 —— sim_grid 同进程复用 ctx + 逐组
+    执行参数(与单步 sim 完全同口径); 缺省 None 时行为与旧版完全一致。"""
     _status(running=True, stage="sim", progress=5, message="加载样本外打分")
-    ctx = _load_ctx()                               # issue #18: sim() 自身要用 ctx 报告排雷统计
-    net, eq, equity_dates, tr = _sim_ctx(ctx, gate, COST)
-    gross, _, _, _ = _sim_ctx(ctx, gate, 0.0)       # 零成本(gross)只跑这一次, 敏感性档复用
+    if ctx is None:
+        ctx = _load_ctx()                           # issue #18: sim() 自身要用 ctx 报告排雷统计
+    net, eq, equity_dates, tr = _sim_ctx(ctx, gate, COST, params)
+    gross, _, _, _ = _sim_ctx(ctx, gate, 0.0, params)   # 零成本(gross)只跑这一次, 敏感性档复用
+    pr = params or {}
     out = dict(net)
     out["benchmark_annual_etf"] = _benchmark_etf(min(equity_dates), max(equity_dates))
-    # 成本敏感性: 每档各跑一遍 _sim_once; 主成本档与零成本档复用已有结果, 不重复跑
+    # 成本敏感性: 每档各跑一遍 _sim_ctx; 主成本档与零成本档复用已有结果, 不重复跑
+    # (issue #43: 复用已加载 ctx, 不再经 _sim_once 重复加载)
     sens = []
     for c in COST_SENS:
         if c == COST:
@@ -677,7 +759,7 @@ def sim(gate: bool = True):
         elif c == 0.0:
             m = gross
         else:
-            m = _sim_once(gate, c)[0]
+            m = _sim_ctx(ctx, gate, c, params)[0]
         sens.append(dict(cost=round(c, 4),
                          annual_return=m["annual_return"],
                          excess_annual=m["excess_annual"],
@@ -698,12 +780,12 @@ def sim(gate: bool = True):
     out["label"] = config.LABEL_NAME
     out["up"] = config.UP_PCT
     out["dn"] = config.DN_PCT
-    out["target_pos"] = TARGET_POS
-    out["min_hold"] = config.MIN_HOLD
-    out["rank_buffer"] = config.RANK_BUFFER
+    out["target_pos"] = pr.get("target_pos", TARGET_POS)
+    out["min_hold"] = pr.get("minhold", config.MIN_HOLD)
+    out["rank_buffer"] = pr.get("buffer", config.RANK_BUFFER)
     out["rotate"] = config.ROTATE
     out["cooldown"] = config.COOLDOWN
-    out["entry_rank"] = config.ENTRY_RANK or config.TOP_N
+    out["entry_rank"] = config.ENTRY_RANK or pr.get("topn", config.TOP_N)
     out["tag"] = TAG
     # issue #18: 报告口径补全（成本来源/目标变体/中性化/排雷）
     out["cost_source"] = config.COST_SOURCE
@@ -729,7 +811,7 @@ def sim(gate: bool = True):
     print(f"  成本口径: COST={COST:.6f} 单边（买入 ×(1+cost), 卖出 ×(1-cost), "
           f"双边合计 {2 * COST:.2%}）· 来源: {COST_SOURCE}")
     if COST_DIAG:
-        b = _sim_once(gate, 0.001)[0]
+        b = _sim_ctx(ctx, gate, 0.001, params)[0]   # issue #43: 复用 ctx, 不重复加载
         out["cost_diag"] = dict(
             effective_cost=COST,
             convention="单边: 买入×(1+cost), 卖出×(1-cost), 双边合计2×cost",
@@ -770,9 +852,54 @@ def sim(gate: bool = True):
     print(f"\n结果已写入 {RESULT}", flush=True)
     _status(running=False, stage="sim_done", progress=100,
             message="组合模拟完成", **{"sim_gated" if gate else "sim": out})
+    return out    # issue #43: sim_grid 需要返回值逐组回收(旧调用方忽略返回值, 无影响)
 
 
 SWEEP_MAX = 200          # 网格展开上限（超过报错退出, 防闷头跑几小时; --force 可越过）
+
+
+def _cfg_params(cfg: dict) -> dict:
+    """issue #43 Step1.4: EXEC_GRID cfg → _sim_ctx params 映射。
+    与单步 sim 环境变量路径(ZT_ML_TOPN/GATE/MINHOLD/BUFFER/POS/TP)完全同口径;
+    entry_rank 显式跟随 topn(单步模式里 config.ENTRY_RANK 未设时即为 TOP_N)。
+    cand/pending 在 ctx 层构建: pool_n = max(config.TOP_N + config.RANK_BUFFER + 5, 14),
+    EXEC_GRID 全组合该值恒为 14 → ctx 共享不改变候选池宽度。"""
+    return dict(topn=int(cfg["topn"]), minhold=int(cfg["minhold"]),
+                buffer=int(cfg["buffer"]), gate=float(cfg["gate"]),
+                target_pos=float(cfg["pos"]), tp_pct=float(cfg["tp"]),
+                entry_rank=int(cfg["topn"]))
+
+
+def sim_grid(grid_path: str):
+    """issue #43 Step1.4: 同标签 EXEC_GRID 一次 ctx × 多组执行参数。
+    ctx/_load_ctx 只付一次加载成本(列裁剪+面板缓存), 逐组 sim(True)+sim(False)
+    与单步 `sim` 命令(sim(True)+sim(False))完全同口径, 结果指标必须逐位一致。
+    每组完成即原子回写 grid json(父进程 rc≠0 也能回收已完成组, 未完成组下轮
+    重试——断点续跑); RESULT 逐组覆盖写(与单步一致, 终态=最后一组)。"""
+    with open(grid_path, encoding="utf-8") as f:
+        man = json.load(f)
+    items = man["items"]
+    print(f"[sim-grid] {len(items)} 组执行参数, ctx 只加载一次", flush=True)
+    _status(running=True, stage="sim", progress=5, message="加载样本外打分")
+    ctx = _load_ctx()
+    for i, it in enumerate(items):
+        t0 = time.time()
+        pr = _cfg_params(it["cfg"])
+        out_g = sim(True, ctx=ctx, params=pr)    # gated
+        out_u = sim(False, ctx=ctx, params=pr)   # ungated
+        it["sim_gated"] = out_g
+        it["sim"] = out_u
+        it["seconds"] = round(time.time() - t0, 1)
+        # 原子回写: tmp+replace, 父进程任何时刻读到的都是完整 JSON
+        tmp = grid_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(man, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, grid_path)
+        print(f"[sim-grid] {i + 1}/{len(items)} 完成 {it['name']} "
+              f"({it['seconds']}s)", flush=True)
+    _status(running=False, stage="sim_done", progress=100,
+            message=f"grid {len(items)} 组完成")
+    print(f"[sim-grid] 全部完成, 结果回写 {grid_path}", flush=True)
 
 
 def sweep(grid_path: str, oos_path: str, out_path: str, force: bool = False):
