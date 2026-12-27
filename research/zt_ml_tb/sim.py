@@ -223,8 +223,11 @@ def _load_ctx(data=None, oos=None, bars=None):
     env = df.groupby("date")["env_up_ratio"].first().to_dict()
     rank_map = df.set_index(["date", "symbol"])["rank"].to_dict()
 
-    dates = np.array(sorted(
-        set(df["date"]) | set(df["entry_date"].dropna()) | set(df["exit_date"].dropna())))
+    # issue #43 二轮: set() 逐元素 Python 哈希 np.str_ 实测 9.14s,
+    # pd.unique 向量化等价(concat 去重 + dropna ≈ 三个集合的并), ~1.5s。
+    dates = np.array(sorted(pd.unique(pd.concat(
+        [df["date"], df["entry_date"], df["exit_date"]],
+        ignore_index=True).dropna())))
     # 真实交易日索引: config.MIN_HOLD / config.COOLDOWN 按交易日计数（busday_count 是工作日, 会高估约 4%）
     date_idx = {d: i for i, d in enumerate(dates)}
     close_wide = df.pivot_table(index="date", columns="symbol", values="close",

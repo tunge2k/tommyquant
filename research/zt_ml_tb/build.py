@@ -892,23 +892,49 @@ def _join_base_label(base, lbl, columns=None):
     抽样一致; 任一失败直接报错退出, 禁止静默继续。
     issue #43: columns 传白名单时只保留这些列(sim 路径), 跳过 _wide_keep 全列
     要求; 三项强校验与全列路径完全一致。"""
-    for d, name in ((base, "底座"), (lbl, "窄标签")):
-        if d.duplicated(["symbol", "date"]).any():
-            raise RuntimeError(f"{name} (symbol,date) 键不唯一, 拒绝拼接")
     if not len(lbl):
         raise RuntimeError("窄标签为空, 拒绝拼接")
-    # issue #43: 删除 set(map(tuple,...)) 全量键集合校验(profile 实测 69.86s 瓶颈),
-    # 同一保证由已存在的向量化链承担: duplicated 双查(上方) + inner merge
-    # validate="one_to_one"(键唯一) + 下方行数守恒检查(缺失键会被 inner 丢弃 →
-    # 行数不等 → 报错, 报错文案保留「缺失键」)。校验强度不降, 纯 O(n) 向量化。
-    b = base.sort_values(["symbol", "date"], kind="stable")
+    # issue #43 二轮: 键校验/排序全程整数化向量化(容器实测 1294 万行底座)。
+    # factorize(sort=True) 把 symbol/date 各映成「字典序秩」, 合成整数 comp =
+    # sc*(dc.max()+1)+dc —— comp 是 (symbol,date) 字典序的双射编码:
+    #   comp 单调不减 ⇔ 已按 (symbol,date) 有序(可跳过 sort_values, 实测省 3.2s);
+    #   排序后相邻 comp 相等 ⇔ 键重复(等价 duplicated, 实测 8.1s→~2.5s)。
+    # 未有序时 base 用 argsort(comp, kind="stable") 重排(与
+    # sort_values(kind="stable") 等价); lbl 无需重排——np.sort(comp_l) 后
+    # 相邻等值即可判重(合成编码是双射, 等值 ⇔ 键相同)。
+    def _key_comp(d):
+        sc = pd.factorize(d["symbol"], sort=True)[0].astype(np.int64)
+        dc = pd.factorize(d["date"], sort=True)[0].astype(np.int64)
+        return sc * (int(dc.max()) + 1 if len(dc) else 1) + dc
+
+    comp_b = _key_comp(base)
+    mono = bool((comp_b[1:] >= comp_b[:-1]).all()) if len(comp_b) > 1 else True
+    if not mono:
+        order = np.argsort(comp_b, kind="stable")
+        base = base.iloc[order]
+        comp_b = comp_b[order]
+    if len(comp_b) > 1 and bool((comp_b[1:] == comp_b[:-1]).any()):
+        raise RuntimeError("底座 (symbol,date) 键不唯一, 拒绝拼接")
+    comp_l = np.sort(_key_comp(lbl))
+    if len(comp_l) > 1 and bool((comp_l[1:] == comp_l[:-1]).any()):
+        raise RuntimeError("窄标签 (symbol,date) 键不唯一, 拒绝拼接")
+    if columns is not None:
+        # 列裁剪路径: 拼接前先把窄标签缩到白名单(键列必留), merge 右侧列数
+        # 减半(14→7, 实测 merge 是拼接剩余大头); 最终列序由下方白名单选择统一。
+        lbl = lbl[["symbol", "date"] + [c for c in columns
+                                        if c in lbl.columns
+                                        and c not in ("symbol", "date")]]
     # 与「完整底座」合并(保留全部特征/sim 列), 而非只取校验用的 3 列切片;
     # 窄标签只含标签列, 与底座除键外无重名, dup 兜底防呆。
+    # issue #43 二轮: 去掉 validate="one_to_one"(实测 +5.3s)——键唯一已由
+    # 上方 comp 相邻等值检查对两表分别保证, 缺失键由下方行数守恒承担,
+    # 校验强度不降。
+    b = base
     dup = [c for c in lbl.columns if c in b.columns and c not in ("symbol", "date")]
     if "open" in b.columns and "entry_open" in lbl.columns:
         b = b.assign(_entry_chk=b.groupby("symbol", sort=False)["open"].shift(-1))
     merged = lbl.drop(columns=dup).merge(
-        b, on=["symbol", "date"], how="inner", validate="one_to_one")
+        b, on=["symbol", "date"], how="inner")
     if len(merged) != len(lbl):
         miss = len(lbl) - len(merged)
         raise RuntimeError(f"窄标签含底座缺失键 {miss} 条, 拒绝拼接")

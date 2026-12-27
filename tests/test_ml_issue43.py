@@ -130,6 +130,31 @@ class TestJoinPruned(unittest.TestCase):
             self.build._join_base_label(base, lbl, columns=SIM_COLS)
         self.assertIn("entry_open", str(cm.exception))
 
+    def test_unsorted_base_same_result(self):
+        """issue #43 二轮: 乱序底座经 argsort(comp) 重排后, 输出与有序底座
+        逐位一致（跳过 sort_values 的快路径与慢路径等价）; 非相邻重复键
+        在重排后相邻, 仍能检出"""
+        from research.zt_ml_tb.sim import SIM_COLS
+        base = pd.read_parquet(self.config.FEAT_PARQ)
+        lbl = pd.read_parquet(self.config.LBL_PARQ)
+        ordered = self.build._join_base_label(base, lbl, columns=SIM_COLS)
+        shuffled = base.sample(frac=1.0, random_state=7).reset_index(drop=True)
+        got = self.build._join_base_label(shuffled, lbl, columns=SIM_COLS)
+        self.assertEqual(len(got), len(ordered))
+        a = ordered.sort_values(["date", "symbol"]).reset_index(drop=True)
+        b = got.sort_values(["date", "symbol"]).reset_index(drop=True)
+        for c in a.columns:
+            self.assertTrue(
+                (a[c].to_numpy() == b[c].to_numpy()).all()
+                or np.allclose(a[c].to_numpy("float32"), b[c].to_numpy("float32"),
+                               equal_nan=True),
+                f"乱序路径列 {c} 与有序路径不一致")
+        # 非相邻重复（追加首行到底座末尾, 与其原位置隔着其他键）仍报不唯一
+        with self.assertRaises(RuntimeError) as cm:
+            self.build._join_base_label(
+                pd.concat([shuffled, shuffled.iloc[:1]]), lbl, columns=SIM_COLS)
+        self.assertIn("不唯一", str(cm.exception))
+
 
 class TestPanelCache(unittest.TestCase):
     """issue #43 Step1.3: 面板缓存指纹校验 + 命中结果与重建逐位一致"""
