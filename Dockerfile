@@ -56,6 +56,7 @@ COPY custom_strategy.py .
 COPY ml_limit_up.py .
 COPY prod_export.py .
 COPY ml_monitor.py .
+COPY ml_achievement.py .
 COPY research/zt_ml_tb ./research/zt_ml_tb
 COPY research/env_probe.py ./research/env_probe.py
 COPY research/i34_repair_turnover.py ./research/i34_repair_turnover.py
