@@ -622,8 +622,10 @@ def render(lang: str = "zh"):
                 f"n_trials {_dsr_all.get('n_trials', '-')} · "
                 f"top1_dsr {_dsr_top0.get('dsr', '-')} · "
                 f"pbo {_dsr_top0.get('pbo', '-')}"))
-            # 净值图读 current 来源实验自己的净值产物（_artifact_name 派生, 不串数）
-            _aeq = _artifact_name(_ach_cur.get("label") or "",
+            # 净值图读 current 来源实验自己的净值产物（_artifact_name 派生, 不串数）。
+            # 注意: _artifact_name 首参须是结果文件名(剥 ml_tb_result 前缀派生 tag),
+            # state 里的 label 是裸 tag, 必须先拼回结果文件名再派生。
+            _aeq = _artifact_name(f"ml_tb_result_{_ach_cur.get('label') or ''}.json",
                                   "ml_tb_equity", "_gated", ".csv")
             _aeq_df = _load(_aeq)
             if _aeq_df is not None and {"date", "equity"}.issubset(_aeq_df.columns):

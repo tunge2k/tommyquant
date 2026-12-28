@@ -256,5 +256,27 @@ class TestHookIntegration(unittest.TestCase):
         self.assertIn("except Exception", src)
 
 
+class TestEquityArtifactDerivation(unittest.TestCase):
+    """净值图文件名派生: state 的 label 是裸 tag, 必须拼回结果文件名再过
+    _artifact_name, 否则 _tag_of 认不出 → 拼出无 tag 的 ml_tb_equity_gated.csv
+    （2026-12-28 页面实测「无净值产物」的根因）"""
+
+    def test_tagged_equity_name(self):
+        import ml_monitor
+        label = "w20_u19_d9_triple_v3"
+        # 模拟 ml_monitor 展示层的派生方式
+        aeq = ml_monitor._artifact_name(f"ml_tb_result_{label}.json",
+                                        "ml_tb_equity", "_gated", ".csv")
+        self.assertEqual(aeq, "ml_tb_equity_w20_u19_d9_triple_v3_gated.csv")
+
+    def test_bare_label_fails_recognition(self):
+        # 反例: 直接传裸 tag 会丢 tag（记录此行为防回归理解）
+        import ml_monitor
+        self.assertEqual(
+            ml_monitor._artifact_name("w20_u19_d9_triple_v3",
+                                      "ml_tb_equity", "_gated", ".csv"),
+            "ml_tb_equity_gated.csv")
+
+
 if __name__ == "__main__":
     unittest.main()
