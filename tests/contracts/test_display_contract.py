@@ -103,7 +103,10 @@ class TestDisplaySemanticsContract(unittest.TestCase):
     def test_stage_banner_and_folded_latest_experiment(self):
         src = open(os.path.join(ROOT, "ml_monitor.py"), encoding="utf-8").read()
         for token in ("阶段性研究成果", "sim_gated", "终判", "非实盘",
-                      "最新实验（研究态，不覆盖主展示）", "unverified_fallback"):
+                      # issue #44: 折叠区更名「最新成果」高水位; 原「最新实验」
+                      # 降级为「最近一次实验」一行小字, 仍须保留排障可见性
+                      "最新成果（研究态高水位 · 非可交付冠军）",
+                      "最近一次实验", "unverified_fallback"):
             self.assertIn(token, src, f"展示语义标识缺失: {token}")
 
     def test_caliber_badge_single_source(self):

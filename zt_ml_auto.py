@@ -707,6 +707,14 @@ def _record_result(lb: dict, tag: str, data: str, log: dict, tried: set,
     tried.add(key)
     _dsr_pbo_report(log)          # issue #18 3.3: 每个实验后刷新 DSR/PBO 报告
     _save(log)
+    # issue #44: 「最新成果」高水位单点更新（合格且严格优于 current 才刷新;
+    # 基线只在状态文件缺失时回放初始化一次）。try 包裹, 任何异常不影响主循环。
+    try:
+        import ml_achievement as _ach
+        _ach.ensure_state(OUT_DIR, log.get("experiments") or [])
+        _ach.update(OUT_DIR, row)
+    except Exception as e:
+        print(f"[warn] issue#44 成果高水位更新失败(不影响研究循环): {e}", flush=True)
     return best
 
 

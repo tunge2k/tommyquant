@@ -581,54 +581,94 @@ def render(lang: str = "zh"):
                 f"{_d0 if _d0 is not None else '-'} < 目标 {_tgt} → "
                 f"当前无达标模型，上方年化数字不构成可交付收益",
                 f"Max DSR {_d0} < {_tgt} → no production-ready model"))
-    # ---- issue #32: 最新实验折叠区(研究态) —— 不覆盖主展示, 所有产物一律保留 ----
+    # ---- issue #44: 最新成果折叠区(研究态高水位, 只增不减) —— 不覆盖主展示 ----
+    # 状态文件由 zt_ml_auto._record_result 挂钩维护; 本处只读, 不初始化不写盘。
+    # hero 主展示/75/25 归档红条/_pick_hero_result anti-bias 纪律一行不动。
+    import ml_achievement as _ach
+    _ach_state = _ach.load_state(_research_dir()) or {}
+    _ach_cur = _ach_state.get("current")
+    _ach_stale = _ach_state.get("stale") or {}
     lat_name = _pick_main_result(cands)
-    with st.expander(T("🧪 最新实验（研究态，不覆盖主展示）",
-                       "🧪 Latest experiment (research, not hero)"), expanded=False):
-        if not lat_name:
-            st.caption(T("暂无实验产物", "No experiment artifacts yet"))
+    with st.expander(T("🏆 最新成果（研究态高水位 · 非可交付冠军）",
+                       "🏆 Best achievement (research high-water mark, "
+                       "not deliverable)"), expanded=True):
+        if not _ach_cur:
+            st.caption(T("成果状态尚未初始化（等待研究循环写入）",
+                         "Achievement state not initialized yet"))
         else:
+            _dsr_all = _load("ml_dsr_pbo.json") or {}
+            _dsr_top0 = (_dsr_all.get("top") or [{}])[0]
+            st.caption(T(
+                f"{_ach_cur.get('label')} · round {_ach_cur.get('round')} · "
+                f"刷新于 {_ach_cur.get('first_seen_at', '-')} · "
+                f"来源 {_ach_cur.get('file') or '-'}",
+                f"{_ach_cur.get('label')} · round {_ach_cur.get('round')} · "
+                f"refreshed {_ach_cur.get('first_seen_at', '-')} · "
+                f"source {_ach_cur.get('file') or '-'}"))
+            st.caption(T(
+                f"年化 {_pct(_ach_cur.get('annual_return'))} · "
+                f"超额 {_pct(_ach_cur.get('excess_annual'))} · "
+                f"回撤 {_pct(_ach_cur.get('max_drawdown'))} · "
+                f"换手 {_ach_cur.get('turnover_annual', '-')} 倍/年 · "
+                f"成交 {_ach_cur.get('trades', '-')} 笔 · "
+                f"n_trials {_dsr_all.get('n_trials', '-')} · "
+                f"top1_dsr {_dsr_top0.get('dsr', '-')} · "
+                f"pbo {_dsr_top0.get('pbo', '-')}",
+                f"annual {_pct(_ach_cur.get('annual_return'))} · "
+                f"excess {_pct(_ach_cur.get('excess_annual'))} · "
+                f"DD {_pct(_ach_cur.get('max_drawdown'))} · "
+                f"turnover {_ach_cur.get('turnover_annual', '-')}x · "
+                f"trades {_ach_cur.get('trades', '-')} · "
+                f"n_trials {_dsr_all.get('n_trials', '-')} · "
+                f"top1_dsr {_dsr_top0.get('dsr', '-')} · "
+                f"pbo {_dsr_top0.get('pbo', '-')}"))
+            # 净值图读 current 来源实验自己的净值产物（_artifact_name 派生, 不串数）
+            _aeq = _artifact_name(_ach_cur.get("label") or "",
+                                  "ml_tb_equity", "_gated", ".csv")
+            _aeq_df = _load(_aeq)
+            if _aeq_df is not None and {"date", "equity"}.issubset(_aeq_df.columns):
+                import plotly.graph_objects as go
+                _afig = go.Figure(go.Scatter(x=_aeq_df["date"], y=_aeq_df["equity"],
+                                             mode="lines"))
+                _afig.update_layout(height=280, margin=dict(l=10, r=10, t=20, b=10),
+                                    yaxis_title=T("净值", "Equity"), xaxis_title="")
+                st.plotly_chart(_afig, width="stretch")
+            else:
+                st.caption(T(f"该实验无净值产物（{_aeq} 不存在）",
+                             f"No equity artifact ({_aeq})"))
+        # 停滞检测: 连续 N 个新完工实验未刷新高水位 → 诊断提示（不自动放宽门槛）
+        _sn = int(_ach_state.get("stale_n") or _ach.STALE_N)
+        _sc = int(_ach_stale.get("count") or 0)
+        if _sc >= _sn:
+            _dist = _ach_stale.get("reject_dist") or {}
+            _dist_s = " · ".join(f"{k}={v}" for k, v in
+                                 sorted(_dist.items(), key=lambda kv: -kv[1]))
+            st.warning(T(
+                f"⚠️ 成果停滞待检讨: 已连续 {_sc} 个新完工实验未刷新高水位"
+                f"（阈值 N={_sn}）。拒因分布: {_dist_s or '-'}。"
+                f"本提示仅为诊断, 不自动放宽 L0 门槛",
+                f"⚠️ Stale: {_sc} new experiments without a record refresh "
+                f"(N={_sn}). Reject dist: {_dist_s or '-'}"))
+        else:
+            st.caption(T(
+                f"停滞计数: {_sc}/{_sn}（连续 N 个新完工实验未刷新时提示检讨）",
+                f"Stale counter: {_sc}/{_sn}"))
+        # 原「最新实验」降级为一行小字, 保留排障可见性
+        if lat_name:
             lres = dict(cands).get(lat_name) or _load(lat_name) or {}
             lsim = lres.get("sim_gated") or lres.get("sim") or {}
-            lbdg = _caliber_badge(lres, lat_name, lsim)
             st.caption(T(
-                f"{lat_name} · {_mtime(lat_name)} · label={lbdg['label'] or '-'} · "
-                f"featset={lbdg['featset'] or '-'} · mode={lbdg['mode']} · "
-                f"fill_mode={lbdg['fill_mode'] or '-'}",
-                f"{lat_name} · {_mtime(lat_name)} · label={lbdg['label'] or '-'} · "
-                f"featset={lbdg['featset'] or '-'} · mode={lbdg['mode']} · "
-                f"fill_mode={lbdg['fill_mode'] or '-'}"))
-            if lsim:
-                st.caption(T(
-                    f"年化 {_pct(lsim.get('annual_return'))} · "
-                    f"超额 {_pct(lsim.get('excess_annual'))} · "
-                    f"回撤 {_pct(lsim.get('max_drawdown'))} · "
-                    f"日均 {_pct(lsim.get('daily_mean_ret'), 3)}",
-                    f"annual {_pct(lsim.get('annual_return'))} · "
-                    f"excess {_pct(lsim.get('excess_annual'))} · "
-                    f"DD {_pct(lsim.get('max_drawdown'))} · "
-                    f"daily {_pct(lsim.get('daily_mean_ret'), 3)}"))
-                _leq = lsim.get("equity_file") or _artifact_name(
-                    lat_name, "ml_tb_equity", "_gated", ".csv")
-                _leq_df = _load(_leq)
-                if _leq_df is not None and {"date", "equity"}.issubset(_leq_df.columns):
-                    import plotly.graph_objects as go
-                    _lfig = go.Figure(go.Scatter(x=_leq_df["date"], y=_leq_df["equity"],
-                                                 mode="lines"))
-                    _lfig.update_layout(height=280, margin=dict(l=10, r=10, t=20, b=10),
-                                        yaxis_title=T("净值", "Equity"), xaxis_title="")
-                    st.plotly_chart(_lfig, width="stretch")
-                else:
-                    st.caption(T(f"该实验无净值产物（{_leq} 不存在）",
-                                 f"No equity artifact ({_leq})"))
-            else:
-                st.caption(T("该实验尚无组合回测结果", "No simulation yet"))
-            if _is_refuted(lres, lat_name):
-                # issue #28: cont 结果照常列出, 但打已证伪标 + 警示, 不参与主 KPI
-                st.warning(T("⚠️ 已证伪基线（label=cont, 仅作 A0 对照）: "
-                             "issue #24 实测无增量且有害, 不参与主 KPI 与冠军展示",
-                             "Refuted baseline (label=cont, A0 control only): "
-                             "no incremental value per issue #24, excluded from KPIs"))
+                f"最近一次实验: {lat_name} · 年化 {_pct(lsim.get('annual_return'))}"
+                f" · 超额 {_pct(lsim.get('excess_annual'))}",
+                f"Latest experiment: {lat_name} · annual "
+                f"{_pct(lsim.get('annual_return'))} · excess "
+                f"{_pct(lsim.get('excess_annual'))}"))
+        st.caption(T(
+            "⚠️ 研究态历史最高 ≠ 可交付策略; DSR≥0.95 未达标前不构成收益承诺。"
+            "高水位只增不减: 仅同口径 L0 合格且严格优于记录的实验才刷新",
+            "Research high-water mark ≠ deliverable; not a return promise "
+            "before DSR>=0.95. Monotonic: only L0-qualified strictly-better "
+            "experiments refresh it"))
         st.caption(T("口径: 差结果不物理删除（删了会破坏 DSR 分母与 OOS 统计完整性），"
                      "只做主次分栏展示",
                      "Poor results are kept (deleting them breaks DSR/OOS statistics)"))
