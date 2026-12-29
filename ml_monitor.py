@@ -599,10 +599,10 @@ def render(lang: str = "zh"):
             _dsr_all = _load("ml_dsr_pbo.json") or {}
             _dsr_top0 = (_dsr_all.get("top") or [{}])[0]
             st.caption(T(
-                f"{_ach_cur.get('label')} · round {_ach_cur.get('round')} · "
+                f"{_ach_cur.get('label')} · "
                 f"刷新于 {_ach_cur.get('first_seen_at', '-')} · "
                 f"来源 {_ach_cur.get('file') or '-'}",
-                f"{_ach_cur.get('label')} · round {_ach_cur.get('round')} · "
+                f"{_ach_cur.get('label')} · "
                 f"refreshed {_ach_cur.get('first_seen_at', '-')} · "
                 f"source {_ach_cur.get('file') or '-'}"))
             st.caption(T(
