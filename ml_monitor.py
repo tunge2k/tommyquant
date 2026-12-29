@@ -622,11 +622,13 @@ def render(lang: str = "zh"):
                 f"n_trials {_dsr_all.get('n_trials', '-')} · "
                 f"top1_dsr {_dsr_top0.get('dsr', '-')} · "
                 f"pbo {_dsr_top0.get('pbo', '-')}"))
-            # 净值图读 current 来源实验自己的净值产物（_artifact_name 派生, 不串数）。
-            # 注意: _artifact_name 首参须是结果文件名(剥 ml_tb_result 前缀派生 tag),
-            # state 里的 label 是裸 tag, 必须先拼回结果文件名再派生。
-            _aeq = _artifact_name(f"ml_tb_result_{_ach_cur.get('label') or ''}.json",
-                                  "ml_tb_equity", "_gated", ".csv")
+            # 净值图读 current 来源实验自己的净值产物, 不串数: 优先用状态文件
+            # 记录的 equity_file(来自 sim_gated); 缺失时按结果文件名派生兜底
+            # （_artifact_name 首参须是结果文件名, 裸 tag 会丢 tag）
+            _aeq = (_ach_cur.get("equity_file")
+                    or _artifact_name(
+                        f"ml_tb_result_{_ach_cur.get('label') or ''}.json",
+                        "ml_tb_equity", "_gated", ".csv"))
             _aeq_df = _load(_aeq)
             if _aeq_df is not None and {"date", "equity"}.issubset(_aeq_df.columns):
                 import plotly.graph_objects as go
@@ -655,16 +657,21 @@ def render(lang: str = "zh"):
             st.caption(T(
                 f"停滞计数: {_sc}/{_sn}（连续 N 个新完工实验未刷新时提示检讨）",
                 f"Stale counter: {_sc}/{_sn}"))
-        # 原「最新实验」降级为一行小字, 保留排障可见性
+        # 原「最新实验」降级为一行小字, 保留排障可见性 + 门禁透明化
+        # （纠偏评论: 附 L0 拒因, 如「回撤 -55.27% < -28%, L0 拒入」）
         if lat_name:
             lres = dict(cands).get(lat_name) or _load(lat_name) or {}
             lsim = lres.get("sim_gated") or lres.get("sim") or {}
+            lnorm = _ach.normalize_result(lat_name, lres)
+            lwhy = _ach.human_reason(lnorm) if lnorm else _ach.REASON_INCOMPLETE
             st.caption(T(
                 f"最近一次实验: {lat_name} · 年化 {_pct(lsim.get('annual_return'))}"
-                f" · 超额 {_pct(lsim.get('excess_annual'))}",
+                f" · 超额 {_pct(lsim.get('excess_annual'))}"
+                + (f" · {lwhy}" if lwhy else ""),
                 f"Latest experiment: {lat_name} · annual "
                 f"{_pct(lsim.get('annual_return'))} · excess "
-                f"{_pct(lsim.get('excess_annual'))}"))
+                f"{_pct(lsim.get('excess_annual'))}"
+                + (f" · {lwhy}" if lwhy else "")))
         st.caption(T(
             "⚠️ 研究态历史最高 ≠ 可交付策略; DSR≥0.95 未达标前不构成收益承诺。"
             "高水位只增不减: 仅同口径 L0 合格且严格优于记录的实验才刷新",
