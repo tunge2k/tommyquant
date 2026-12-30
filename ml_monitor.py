@@ -392,12 +392,18 @@ def render(lang: str = "zh"):
     if st.button(T("🔄 刷新状态", "🔄 Refresh")):
         st.rerun()
 
-    # 方案 A v2 (2026-12-13): 主进度条改为「当前实验阶段进度」, 按时间估算,
-    # 5 秒刷新内必有可见变化 (已进行 X 分 Y 秒 每次都跳动)。
-    # 批次总进度 (1440 组, 一组实验 20-40 分钟 ≈ 0.07%) 粒度太粗, 降级为 caption;
-    # 顺带保留心跳时间——本次就是靠它发现循环被 ml_tb_paused 暂停了 19 小时。
-    _STAGE_SECONDS = {"build": 420, "holdout": 900, "sim": 300, "val": 600, "cv": 900,
-                      "wf": 2700}     # issue #10: walk-forward 12 个年度段 ≈ 45 分钟
+    # 方案 A v2 (2026-12-13): 主进度条改为「当前实验阶段进度」。
+    # issue #45 Step 2: 诚实计时——running=True 优先用子进程真实 progress
+    # (sim/build/train 已写 5/15/25/85/100), 无 progress 的旧状态文件才退到
+    # 按阶段历史耗时估计; 未知阶段显示「耗时统计中」, 禁止 300s 万能兜底;
+    # running=False(*_done) 不再画进度条(旧版 0.0%/预计约5分钟 是误导读数)。
+    # 批次总进度降级为 caption; 保留心跳时间。
+    _STAGE_SECONDS = {"build": 420, "holdout": 900, "sim": 300, "val": 600,
+                      "cv": 900, "roll": 900, "wf": 2700,
+                      # issue #10: walk-forward 12 个年度段 ≈ 45 分钟
+                      "build_done": 420, "holdout_done": 900, "sim_done": 300,
+                      "val_done": 600, "cv_done": 900, "roll_done": 900,
+                      "wf_done": 2700}
 
     @st.fragment(run_every="5s")
     def _live_progress():
@@ -416,9 +422,12 @@ def render(lang: str = "zh"):
             elapsed = max(0.0, (datetime.now() - t0).total_seconds())
         except Exception:
             pass
-        typ = float(_STAGE_SECONDS.get(stage, 300.0))
-        frac = min(elapsed / typ, 0.95) if running else 0.0
         mins, secs = divmod(int(elapsed), 60)
+        try:
+            prog = (float(status["progress"])
+                    if status.get("progress") is not None else None)
+        except (TypeError, ValueError):
+            prog = None
 
         head = T(f"阶段: {stage} · {msg}", f"Stage: {stage} · {msg}")
         if paused:
@@ -428,11 +437,33 @@ def render(lang: str = "zh"):
             st.success(head)
         else:
             st.info(head)
-        st.progress(frac, text=T(
-            f"当前实验 {stage}: 已进行 {mins}分{secs:02d}秒 / 预计约 {typ / 60:.0f} 分钟"
-            f"（{frac * 100:.1f}%）",
-            f"Current run {stage}: {mins}m{secs:02d}s elapsed / ~{typ / 60:.0f}min"
-            f" expected ({frac * 100:.1f}%)"))
+        if not running:
+            # issue #45: *_done 阶段给客观状态行, 不再画 0% 进度条
+            st.caption(T(
+                f"上次阶段完成于 {upd} · 当前处于记账/下一阶段排队",
+                f"Last stage finished {upd} · accounting / queued for next"))
+        elif prog is not None:
+            frac = min(max(prog, 0.0), 100.0) / 100.0
+            st.progress(frac, text=T(
+                f"当前实验 {stage} · {msg} · 进度 {prog:.0f}%"
+                f" · 已进行 {mins}分{secs:02d}秒",
+                f"Current run {stage} · {msg} · progress {prog:.0f}%"
+                f" · elapsed {mins}m{secs:02d}s"))
+        elif stage in _STAGE_SECONDS:
+            # 旧状态文件无 progress 字段: 退到按阶段历史耗时估计
+            typ = float(_STAGE_SECONDS[stage])
+            frac = min(elapsed / typ, 0.95)
+            st.progress(frac, text=T(
+                f"当前实验 {stage}: 已进行 {mins}分{secs:02d}秒"
+                f" · 按历史阶段耗时约 {typ / 60:.0f} 分钟（{frac * 100:.1f}%）",
+                f"Current run {stage}: {mins}m{secs:02d}s elapsed"
+                f" · ~{typ / 60:.0f}min by stage history ({frac * 100:.1f}%)"))
+        else:
+            # 未知阶段: 只报已进行时间, 不编造预计值
+            st.caption(T(
+                f"当前实验 {stage}: 已进行 {mins}分{secs:02d}秒 · 耗时统计中",
+                f"Current run {stage}: {mins}m{secs:02d}s elapsed"
+                f" · stage timing stats pending"))
         # 批次总进度: 只作说明性小字
         cycle = int(auto.get("cycle", 1) or 1)
         exps = auto.get("experiments") or []

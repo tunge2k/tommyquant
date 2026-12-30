@@ -705,7 +705,11 @@ def _record_result(lb: dict, tag: str, data: str, log: dict, tried: set,
               f"回撤 {dd_s}", flush=True)
     log["experiments"].append(row)
     tried.add(key)
+    _t_dp = time.perf_counter()
     _dsr_pbo_report(log)          # issue #18 3.3: 每个实验后刷新 DSR/PBO 报告
+    # issue #45 Step 3: 父进程记账耗时打点, 区分「卡死」与「记账」
+    print(f"[parent] dsr_pbo_report {time.perf_counter() - _t_dp:.2f}s"
+          f" · n_trials={len(log.get('experiments') or [])}", flush=True)
     _save(log)
     # issue #44: 「最新成果」高水位单点更新（判定源=结果文件顶层口径+sim_gated,
     # 纠偏评论 issuecomment-8174157742; 合格且严格优于 current 才刷新;
@@ -1022,14 +1026,22 @@ def _pbo_cscv(year_matrix):
     from itertools import combinations
     K = len(labels)
     n_over = n_tot = 0
+    # issue #45 Step 1: 等价向量化（206s→0.56s）。np.where(sd>0, m/sd, -1e9)
+    # 与原「r.std(ddof=1)>0 才算, 否则 -1e9」边界语义一致; 结果四元组逐字段不变。
     for combo in combinations(range(S), S // 2):
         is_idx = np.concatenate([blocks[i] for i in combo])
         oos_idx = np.concatenate([blocks[i] for i in range(S) if i not in combo])
-        is_sh = [r.mean() / r.std(ddof=1) if r.std(ddof=1) > 0 else -1e9
-                 for r in M[:, is_idx]]
+        a = M[:, is_idx]
+        sd = a.std(axis=1, ddof=1)
+        # np.divide(where=) 只对 sd>0 行做除法, 与旧「std>0 才算否则 -1e9」
+        # 语义一致, 且避免 np.where 双分支求值带来的 divide-by-zero 告警
+        is_sh = np.divide(a.mean(axis=1), sd,
+                          out=np.full(K, -1e9), where=sd > 0)
         i_best = int(np.argmax(is_sh))
-        oos_sh = np.array([r.mean() / r.std(ddof=1) if r.std(ddof=1) > 0 else -1e9
-                           for r in M[:, oos_idx]])
+        b = M[:, oos_idx]
+        sd2 = b.std(axis=1, ddof=1)
+        oos_sh = np.divide(b.mean(axis=1), sd2,
+                           out=np.full(K, -1e9), where=sd2 > 0)
         order = np.argsort(oos_sh)[::-1]           # OOS 从优到劣的配置下标
         rank_of = np.empty(K, dtype=int)
         rank_of[order] = np.arange(1, K + 1)       # 1=最好
@@ -1253,7 +1265,11 @@ def _optuna_arm(log: dict, lb: dict, n_trials: int, cfg: dict = None,
                      turnover_annual=m.get("turnover_annual"))),
             file=f"ml_tb_result_{tag}.json"))
         log["experiments"].append(row)
+        _t_dp = time.perf_counter()
         _dsr_pbo_report(log)          # 试验数如实计入 DSR 分母
+        # issue #45 Step 3: optuna 臂同样打点
+        print(f"[parent] dsr_pbo_report {time.perf_counter() - _t_dp:.2f}s"
+              f" · n_trials={len(log.get('experiments') or [])}", flush=True)
         _save(log)
         a = m.get("alpha_score")
         logger(f"[optuna] trial {k} alpha_score={a} "
